@@ -27,29 +27,29 @@ func (r Runner) IsWindows() bool {
 // WindowsCodexReady requires the complete capability, never just a binary
 // discovered on PATH or the presence of a non-disabled runtime.
 func (r Runner) WindowsCodexReady() bool {
-	if !r.IsWindows() || r.Arch != "amd64" ||
-		r.OwnerUserID <= 0 || r.Status != RunnerStatusOnline || r.NativeSandboxAvailable ||
-		r.MaxConcurrency != 1 || r.RunLimit != 1 || len(r.Runtimes) != 1 {
-		return false
+	return r.CanProbeWindowsCodex() && r.Runtimes[0].Status == RuntimeStatusOnline
+}
+
+// WindowsCodexCapability is an exact protocol match, not a minimum version.
+func WindowsCodexCapability(version string) string {
+	switch version {
+	case RunnerVersionWindowsCodex:
+		return RuntimeCapabilityWindowsCodex
+	case RunnerVersionWindowsRoles:
+		return RuntimeCapabilityWindowsRoles
 	}
-	return r.Runtimes[0].WindowsCodexReady() && r.Runtimes[0].windowsRunnerVersion() == r.RunnerVersion
+	return ""
 }
 
 func (rt RunnerRuntime) WindowsCodexReady() bool {
-	return rt.Provider == "codex" && rt.Status == RuntimeStatusOnline && rt.AuthMode == RuntimeAuthLocal &&
-		rt.WindowsIdentity.Valid() && rt.Version == WindowsCodexVersion && rt.windowsRunnerVersion() != ""
+	return rt.WindowsCodexReadyFor(RunnerVersionWindowsCodex) || rt.WindowsCodexReadyFor(RunnerVersionWindowsRoles)
 }
 
-func (rt RunnerRuntime) windowsRunnerVersion() string {
-	if len(rt.Capabilities) == 1 {
-		switch rt.Capabilities[0] {
-		case RuntimeCapabilityWindowsCodex:
-			return RunnerVersionWindowsCodex
-		case RuntimeCapabilityWindowsRoles:
-			return RunnerVersionWindowsRoles
-		}
-	}
-	return ""
+func (rt RunnerRuntime) WindowsCodexReadyFor(version string) bool {
+	capability := WindowsCodexCapability(version)
+	return capability != "" && len(rt.Capabilities) == 1 && rt.Capabilities[0] == capability &&
+		rt.Provider == "codex" && rt.Status == RuntimeStatusOnline && rt.AuthMode == RuntimeAuthLocal &&
+		rt.WindowsIdentity.Valid() && rt.Version == WindowsCodexVersion
 }
 
 // WindowsCodexSelection is frozen in the Run and carried by its invocation.
@@ -162,7 +162,7 @@ func (t RunnerTask) CheckWindowsCodexTask(runnerID string, runtimes []RunnerRunt
 		return errors.New("Windows 仅接受使用本机登录、含内置 Gate 的全新 Codex 调用")
 	}
 	s, ex := inv.WindowsCodex, inv.Executor
-	if s.WorkflowID == "" || s.WorkflowRevision < 1 || s.RunnerVersion != runtimes[0].windowsRunnerVersion() ||
+	if s.WorkflowID == "" || s.WorkflowRevision < 1 || !runtimes[0].WindowsCodexReadyFor(s.RunnerVersion) ||
 		s.AuthMode != RuntimeAuthLocal || s.SandboxProfileID != t.Sandbox.Profile.ID || t.Sandbox.Profile.ProjectID != s.ProjectID ||
 		t.Sandbox.Profile.Shared {
 		return errors.New("Windows 任务的流程、执行器、沙箱或登录未冻结")

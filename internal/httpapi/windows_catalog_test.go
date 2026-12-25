@@ -58,7 +58,17 @@ func TestWindowsCodexRefuseExecutionCapability(t *testing.T) {
 // The HTTP owner endpoint talks to the real control hub over a loopback
 // WebSocket. Only the CLI catalog reply is synthetic.
 func TestWindowsCodexOwnerCatalogSocket(t *testing.T) {
-	f, wf, headers := windowsCodexFixture(t, false)
+	t.Run("v1", func(t *testing.T) {
+		checkWindowsOwnerCatalog(t, domain.RunnerVersionWindowsCodex, domain.RuntimeCapabilityWindowsCodex)
+	})
+	t.Run("v2", func(t *testing.T) {
+		checkWindowsOwnerCatalog(t, domain.RunnerVersionWindowsRoles, domain.RuntimeCapabilityWindowsRoles)
+	})
+}
+
+func checkWindowsOwnerCatalog(t *testing.T, version, capability string) {
+	t.Helper()
+	f, wf, headers := windowsCodexVersionFixture(t, version, false)
 	server := httptest.NewServer(f.h)
 	defer server.Close()
 	socket, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/runners/connect", http.Header{"Authorization": []string{headers["Authorization"]}})
@@ -67,6 +77,10 @@ func TestWindowsCodexOwnerCatalogSocket(t *testing.T) {
 	}
 	defer socket.Close()
 	id := wf.Nodes[0].ExecutionRunnerID
+	bound, ok := f.s.Runner(id)
+	if !ok || bound.RunnerVersion != version || !bound.CanProbeWindowsCodex() || bound.WindowsCodexReady() || len(bound.LoginModels) != 0 {
+		t.Fatal("binding did not start with just an unverified installation")
+	}
 	path := "/api/runners/" + id + "/models"
 	body := map[string]any{"provider": "codex", "useSaved": true}
 	member := f
@@ -109,8 +123,19 @@ func TestWindowsCodexOwnerCatalogSocket(t *testing.T) {
 	}
 	runner, _ := f.s.Runner(id)
 	if !runner.Runtimes[0].WindowsCodexReady() || runner.Runtimes[0].WindowsIdentity != c.Identity || len(runner.LoginModels["codex"]) != 1 || runner.LoginModels["codex"][0].ID != "live" ||
-		!runner.WindowsCodexReady() || !runner.SupportsProvider("codex") {
+		!runner.WindowsCodexReady() || !runner.SupportsProvider("codex") || runner.RunnerVersion != version ||
+		len(runner.Runtimes[0].Capabilities) != 1 || runner.Runtimes[0].Capabilities[0] != capability {
 		t.Fatal("incorrect catalog or unavailable verified runner")
+	}
+	beat := domain.RunnerHeartbeat{Version: version, Runtimes: runner.Runtimes}
+	if rec := requestWithHeaders(t, f.h, "POST", "/api/runners/heartbeat", beat, headers); rec.Code != 200 {
+		t.Fatalf("verified heartbeat returned %d", rec.Code)
+	}
+	list := cvBRequest(t, f, "GET", "/api/runners?mine=1", nil, true)
+	var machines []domain.Runner
+	if list.Code != 200 || json.Unmarshal(list.Body.Bytes(), &machines) != nil || len(machines) != 1 || machines[0].ID != id ||
+		machines[0].RunnerVersion != version || !machines[0].WindowsCatalog().Valid() || machines[0].Runtimes[0].Capabilities[0] != capability {
+		t.Fatal("owner could not read back the matching catalog after a heartbeat")
 	}
 	if r := runnerViewForUser(runner, 602); r.LoginModels != nil || r.Runtimes[0].WindowsIdentity.Valid() {
 		t.Fatal("non-owner received account metadata")
@@ -140,11 +165,89 @@ func TestWindowsCodexOwnerCatalogSocket(t *testing.T) {
 	}
 }
 
+func TestWindowsCodexCatalogVersionChange(t *testing.T) {
+	f, wf, headers := windowsCodexFixture(t, true)
+	id, owner := wf.Nodes[0].ExecutionRunnerID, f.user.ID
+	c := windowsTestCatalog()
+	beat := func(version string, rt domain.RunnerRuntime, want int) {
+		t.Helper()
+		req := domain.RunnerHeartbeat{Version: version, Runtimes: []domain.RunnerRuntime{rt}}
+		rec := requestWithHeaders(t, f.h, "POST", "/api/runners/heartbeat", req, headers)
+		if rec.Code != want {
+			t.Fatalf("heartbeat %s %v returned %d, want %d", version, rt.Capabilities, rec.Code, want)
+		}
+	}
+	begin := func(revision string) {
+		t.Helper()
+		if err := f.s.BeginWindowsCatalogProbe(id, owner, revision); err != nil {
+			t.Fatal(err)
+		}
+	}
+	revoked := func(version, revision string) {
+		t.Helper()
+		if err := f.s.FinishWindowsCatalogProbe(id, owner, revision, c); err == nil {
+			t.Fatal("old probe survived a protocol change")
+		}
+		r, _ := f.s.Runner(id)
+		if r.RunnerVersion != version || r.WindowsCodexReady() || len(r.LoginModels) != 0 ||
+			len(r.Runtimes) > 0 && (r.Runtimes[0].WindowsIdentity.Valid() || len(r.Runtimes[0].Capabilities) > 0) {
+			t.Fatal("old catalog survived a protocol change")
+		}
+	}
+	for _, version := range []string{domain.RunnerVersionWindowsRoles, domain.RunnerVersionWindowsCodex} {
+		old, _ := f.s.Runner(id)
+		selection := domain.WindowsCodexSelection{RunnerID: id, OwnerUserID: owner, ProjectID: wf.ProjectID, RunnerVersion: old.RunnerVersion,
+			CLIVersion: c.Version, Identity: c.Identity, AuthMode: domain.RuntimeAuthLocal, Model: "live", Effort: "high"}
+		if err := old.CheckWindowsCodexSelection(&selection); err != nil {
+			t.Fatal(err)
+		}
+		// Same installation and account, different runner build. A heartbeat
+		// alone cannot confer either protocol, even with a valid capability.
+		rt := c.RuntimeForRunner("codex.exe", version)
+		begin("before-update")
+		beat(version, rt, 200)
+		revoked(version, "before-update")
+		begin("new-build")
+		beat(version, domain.WindowsCodexCatalog{}.Runtime("codex.exe"), 200)
+		if err := f.s.FinishWindowsCatalogProbe(id, owner, "new-build", c); err != nil {
+			t.Fatal(err)
+		}
+		current, _ := f.s.Runner(id)
+		if !current.WindowsCatalog().Valid() || current.CheckWindowsCodexSelection(&selection) == nil {
+			t.Fatal("new probe did not require a fresh selection")
+		}
+		begin("mismatch")
+		beat(version, old.Runtimes[0], 409)
+		revoked(version, "mismatch")
+		mixed := rt
+		mixed.Capabilities = []string{domain.RuntimeCapabilityWindowsCodex, domain.RuntimeCapabilityWindowsRoles}
+		beat(version, mixed, 409)
+		beat(version, rt, 200)
+		begin("reconnected")
+		if err := f.s.FinishWindowsCatalogProbe(id, owner, "reconnected", c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Also invalidate a discovery that started before any login was verified.
+	offline := domain.WindowsCodexCatalog{}.Runtime("codex.exe")
+	beat(domain.RunnerVersionWindowsCodex, offline, 200)
+	begin("first-login")
+	beat(domain.RunnerVersionWindowsRoles, offline, 200)
+	revoked(domain.RunnerVersionWindowsRoles, "first-login")
+}
+
 func TestWindowsCodexStaleCatalogResponse(t *testing.T) {
-	f, wf, _ := windowsCodexFixture(t, false)
+	for _, version := range []string{domain.RunnerVersionWindowsCodex, domain.RunnerVersionWindowsRoles} {
+		t.Run(version, func(t *testing.T) { checkWindowsStaleCatalog(t, version) })
+	}
+}
+
+func checkWindowsStaleCatalog(t *testing.T, version string) {
+	f, wf, _ := windowsCodexVersionFixture(t, version, false)
 	id := wf.Nodes[0].ExecutionRunnerID
 	owner := f.user.ID
 	c := windowsTestCatalog()
+	live := c.RuntimeForRunner("codex.exe", version)
 	begin := func(rev string) {
 		if err := f.s.BeginWindowsCatalogProbe(id, owner, rev); err != nil {
 			t.Fatal(err)
@@ -152,7 +255,7 @@ func TestWindowsCodexStaleCatalogResponse(t *testing.T) {
 	}
 	beat := func(rt domain.RunnerRuntime) {
 		now := time.Now().UTC()
-		if err := f.s.RunnerHeartbeat(id, domain.RunnerHeartbeat{Version: domain.RunnerVersionWindowsCodex, Runtimes: []domain.RunnerRuntime{rt}}, now, now.Add(time.Minute)); err != nil {
+		if err := f.s.RunnerHeartbeat(id, domain.RunnerHeartbeat{Version: version, Runtimes: []domain.RunnerRuntime{rt}}, now, now.Add(time.Minute)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -164,17 +267,17 @@ func TestWindowsCodexStaleCatalogResponse(t *testing.T) {
 	if err := f.s.FinishWindowsCatalogProbe(id, owner, "old", c); err == nil {
 		t.Fatal("previous response revived catalog")
 	}
-	beat(c.Runtime("codex.exe"))
+	beat(live)
 	r, _ := f.s.Runner(id)
 	if r.Runtimes[0].WindowsCodexReady() || len(r.LoginModels) != 0 {
 		t.Fatal("delayed heartbeat revived a revoked catalog")
 	}
 	begin("current")
-	beat(c.Runtime("codex.exe"))
+	beat(live)
 	if err := f.s.FinishWindowsCatalogProbe(id, owner, "current", c); err != nil {
 		t.Fatal(err)
 	}
-	beat(c.Runtime("codex.exe"))
+	beat(live)
 	r, _ = f.s.Runner(id)
 	if !r.Runtimes[0].WindowsCodexReady() || len(r.LoginModels) != 1 {
 		t.Fatal("ordinary heartbeat dropped a valid catalog")
@@ -190,7 +293,7 @@ func TestWindowsCodexStaleCatalogResponse(t *testing.T) {
 		if r.Status != domain.RunnerStatusOffline || len(r.LoginModels) != 0 || r.Runtimes[0].WindowsIdentity.Valid() || len(r.Runtimes[0].Capabilities) != 0 {
 			t.Fatal("offline machine retained login")
 		}
-		beat(c.Runtime("codex.exe"))
+		beat(live)
 		if err := f.s.FinishWindowsCatalogProbe(id, owner, disconnection, c); err == nil {
 			t.Fatal("delayed probe restored offline catalog")
 		}
@@ -203,6 +306,17 @@ func TestWindowsCodexStaleCatalogResponse(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	begin("switched")
+	changed := live
+	changed.WindowsIdentity.AccountAlias = strings.Repeat("a", 24)
+	beat(changed)
+	if err := f.s.FinishWindowsCatalogProbe(id, owner, "switched", c); err == nil {
+		t.Fatal("account switch did not invalidate an outstanding probe")
+	}
+	begin("recovered")
+	if err := f.s.FinishWindowsCatalogProbe(id, owner, "recovered", c); err != nil {
+		t.Fatal(err)
+	}
 	begin("lost")
 	beat(domain.WindowsCodexCatalog{}.Runtime("codex.exe"))
 	if err := f.s.FinishWindowsCatalogProbe(id, owner, "lost", c); err == nil {
@@ -214,5 +328,9 @@ func TestWindowsCodexStaleCatalogResponse(t *testing.T) {
 	}
 	if err := f.s.FinishWindowsCatalogProbe(id, owner, "disabled", c); err == nil {
 		t.Fatal("disabled identity restored by delayed response")
+	}
+	beat(live)
+	if err := f.s.BeginWindowsCatalogProbe(id, owner, "still-disabled"); err == nil {
+		t.Fatal("heartbeat re-enabled disabled login")
 	}
 }

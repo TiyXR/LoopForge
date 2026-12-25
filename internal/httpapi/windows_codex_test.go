@@ -16,6 +16,11 @@ const windowsTestBrief = "Read 材料 A/库存.txt once. Call submit_gate_result
 
 func windowsCodexFixture(t *testing.T, verified bool) (cvBHTTPFixture, domain.WorkflowDefinition, map[string]string) {
 	t.Helper()
+	return windowsCodexVersionFixture(t, domain.RunnerVersionWindowsCodex, verified)
+}
+
+func windowsCodexVersionFixture(t *testing.T, version string, verified bool) (cvBHTTPFixture, domain.WorkflowDefinition, map[string]string) {
+	t.Helper()
 	f := cvBNewHTTPFixture(t)
 	rt := domain.RunnerRuntime{Provider: "codex", BinaryPath: "codex.exe", Status: domain.RuntimeStatusOffline, AuthMode: domain.RuntimeAuthLocal}
 	bind := cvBRequest(t, f, http.MethodPost, "/api/runners/bind-codes", map[string]any{}, true)
@@ -24,7 +29,7 @@ func windowsCodexFixture(t *testing.T, verified bool) (cvBHTTPFixture, domain.Wo
 		t.Fatalf("bind status %d", bind.Code)
 	}
 	reg := requestWithHeaders(t, f.h, http.MethodPost, "/api/runners/register", map[string]any{
-		"name": "personal", "os": "windows", "arch": "amd64", "version": domain.RunnerVersionWindowsCodex,
+		"name": "personal", "os": "windows", "arch": "amd64", "version": version,
 		"maxConcurrency": 5, "runtimes": []domain.RunnerRuntime{rt},
 	}, map[string]string{"X-Bootstrap-Token": issued.Code})
 	var bound struct {

@@ -90,7 +90,7 @@ func (r *RunnersRepo) FinishWindowsCatalogProbe(id string, ownerID int64, revisi
 		}
 		now := time.Now().UTC()
 		if err := tx.Model(&runnerRow{}).Where("id = ?", id).Updates(map[string]any{
-			"runtimes":             jsonBytes([]domain.RunnerRuntime{catalog.Runtime("codex.exe")}),
+			"runtimes":             jsonBytes([]domain.RunnerRuntime{catalog.RuntimeForRunner("codex.exe", runner.RunnerVersion)}),
 			"login_model_catalogs": jsonBytes(models), "updated_at": now,
 		}).Error; err != nil {
 			return err
@@ -108,14 +108,17 @@ func (r *RunnersRepo) FinishWindowsCatalogProbe(id string, ownerID int64, revisi
 func reconcileWindowsInventory(row runnerRow, next []domain.RunnerRuntime, values map[string]any) {
 	old := windowsInventoryFromRow(row)
 	_, rebind := values["session_token_hash"]
-	if !rebind && row.Status == domain.RunnerStatusOnline && len(next) == 1 && next[0].Status != domain.RuntimeStatusDisabled {
-		rt := next[0]
-		if old.Status == domain.RuntimeStatusDisabled {
-			next = []domain.RunnerRuntime{(domain.WindowsCodexCatalog{}).Runtime("codex.exe")}
-			if _, heartbeat := values["last_seen_at"]; heartbeat {
-				next[0].Status = domain.RuntimeStatusDisabled
-			}
-		} else if old.WindowsCodexReady() && rt.WindowsCodexReady() && old.WindowsIdentity == rt.WindowsIdentity ||
+	_, heartbeat := values["last_seen_at"]
+	version, reported := values["runner_version"].(string)
+	if old.Status == domain.RuntimeStatusDisabled && (rebind || heartbeat || len(next) == 0) {
+		// Only an explicit owner action can undo a disable.
+		next = []domain.RunnerRuntime{{Status: domain.RuntimeStatusDisabled}}
+	}
+	// A hot update may reuse the binding but invalidates the old account
+	// and probe, even if the CLI and both identity aliases are unchanged.
+	if !rebind && (!reported || version == row.RunnerVersion) && row.Status == domain.RunnerStatusOnline &&
+		len(next) == 1 && next[0].WindowsCodexInventoryFor(row.RunnerVersion) {
+		if old.WindowsCodexReadyFor(row.RunnerVersion) && old.WindowsIdentity == next[0].WindowsIdentity ||
 			old.Status == domain.RuntimeStatusOffline && old.Probe != "" {
 			delete(values, "runtimes")
 			return

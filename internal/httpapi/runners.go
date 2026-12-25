@@ -281,7 +281,7 @@ func runnerViewForUser(runner domain.Runner, userID int64) domain.Runner {
 	runner = domain.PublicRunner(runner)
 	if userID > 0 && runner.OwnerUserID == userID {
 		if runner.IsWindows() {
-			if !runner.CanProbeWindowsCodex() || !runner.Runtimes[0].WindowsCodexReady() {
+			if !runner.WindowsCodexReady() {
 				runner.LoginModels = nil
 			}
 			return runner
@@ -968,15 +968,14 @@ func (h *runnersHandlers) runnerRegister(c *gin.Context) {
 // Only a verified owner probe may enable execution. A heartbeat can keep
 // that inventory current or revoke it. Registration starts unverified.
 func validWindowsReport(version string, runtimes []domain.RunnerRuntime, native bool) bool {
-	if version != domain.RunnerVersionWindowsCodex || native || len(runtimes) > 1 {
+	if native || len(runtimes) > 1 {
 		return false
 	}
 	if len(runtimes) == 0 {
-		return true
+		return domain.WindowsCodexCapability(version) != ""
 	}
 	rt := runtimes[0]
-	return strings.EqualFold(rt.BinaryPath, "codex.exe") && (rt.WindowsCodexReady() || rt.Provider == "codex" && rt.Status == domain.RuntimeStatusOffline &&
-		rt.AuthMode == domain.RuntimeAuthLocal && len(rt.Capabilities) == 0 && rt.WindowsIdentity == (domain.WindowsCodexIdentity{}) && rt.Version == "")
+	return strings.EqualFold(rt.BinaryPath, "codex.exe") && rt.WindowsCodexInventoryFor(version)
 }
 
 func normalizeRunnerRuntimes(reported, existing []domain.RunnerRuntime) []domain.RunnerRuntime {

@@ -358,6 +358,13 @@ func (d *Daemon) registerLocked(ctx context.Context, runnerID string) error {
 	if d.cfg.BootstrapToken == "" {
 		return errors.New("the saved runner session is no longer valid; generate a new runner binding code")
 	}
+	if windowsRunner {
+		// Registration, including renewal, must report only the installation.
+		// Do not carry a previously probed identity into a new session.
+		d.mu.Lock()
+		d.runtimes = nil
+		d.mu.Unlock()
+	}
 	d.refreshRuntimes(ctx)
 	name := d.cfg.Name
 	if name == "" {
@@ -426,7 +433,7 @@ func (d *Daemon) refreshRuntimes(ctx context.Context) {
 		}
 	}
 	d.mu.Lock()
-	if windowsRunner && len(runtimes) == 1 && len(d.runtimes) == 1 && d.runtimes[0].WindowsCodexReady() &&
+	if windowsRunner && len(runtimes) == 1 && len(d.runtimes) == 1 && d.runtimes[0].WindowsCodexReadyFor(runnerVersion) &&
 		strings.EqualFold(runtimes[0].BinaryPath, d.runtimes[0].BinaryPath) && runtime.WindowsCodexLoginCurrent(d.runtimes[0].WindowsIdentity) {
 		runtimes[0] = d.runtimes[0]
 	}
@@ -453,7 +460,7 @@ func (d *Daemon) reportedRuntimes() []domain.RunnerRuntime {
 
 func (d *Daemon) availableProviders() []string {
 	runtimes := d.currentRuntimes()
-	if windowsRunner && (len(runtimes) != 1 || !runtimes[0].WindowsCodexReady()) {
+	if windowsRunner && (len(runtimes) != 1 || !runtimes[0].WindowsCodexReadyFor(runnerVersion)) {
 		return nil
 	}
 	providers := make([]string, 0)
@@ -1775,7 +1782,7 @@ const windowsRunner = goruntime.GOOS == "windows"
 
 func init() {
 	if windowsRunner {
-		runnerVersion = domain.RunnerVersionWindowsCodex
+		runnerVersion = domain.RunnerVersionWindowsRoles
 	}
 }
 

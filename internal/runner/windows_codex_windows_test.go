@@ -78,7 +78,7 @@ func TestWindowsCodexBindReconnect(t *testing.T) {
 		}
 		r, ok := s.Runner(id)
 		if !ok || id != d.runnerID() || len(s.Runners()) != 1 || r.OwnerUserID != user.ID || r.OS != "windows" || r.Arch != "amd64" ||
-			r.RunnerVersion != domain.RunnerVersionWindowsCodex || r.NativeSandboxAvailable || r.WindowsCodexReady() || len(r.Runtimes) != 1 ||
+			r.RunnerVersion != domain.RunnerVersionWindowsRoles || r.NativeSandboxAvailable || r.WindowsCodexReady() || len(r.Runtimes) != 1 ||
 			r.Runtimes[0].Provider != "codex" || r.Runtimes[0].BinaryPath != "codex.exe" || r.Runtimes[0].Status != domain.RuntimeStatusOffline ||
 			!filepath.IsAbs(d.currentRuntimes()[0].BinaryPath) || len(d.availableProviders()) != 0 {
 			t.Fatalf("invalid machine identity or discovered capabilities after connection %d", attempt)
@@ -96,6 +96,77 @@ func TestWindowsCodexBindReconnect(t *testing.T) {
 			t.Fatal("disconnect lost the machine or left it online")
 		}
 		cfg.BootstrapToken = ""
+	}
+}
+
+// Use the real registration and heartbeat client. Only the local discovery
+// result is synthetic. No CLI, login file or daemon service is needed.
+func TestWindowsCodexBuildCatalog(t *testing.T) {
+	t.Setenv("AGENTFLOW_SESSION_SECRET", "synthetic-session-for-runner-test")
+	server, store, _ := newDaemonTestServer(t)
+	user, _ := store.User(1)
+	root := t.TempDir()
+	t.Setenv("PATH", root)
+	binary := filepath.Join(root, "codex.exe")
+	if err := os.WriteFile(binary, []byte("inventory only"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	d, err := New(Config{ServerURL: server.URL, StatePath: filepath.Join(root, "state.json"), DefaultWorkspaceRoot: root,
+		BootstrapToken: windowsBindCode(t, server, user)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	if err := d.ensureRegistered(ctx); err != nil {
+		t.Fatal(err)
+	}
+	id := d.runnerID()
+	if err := store.BeginWindowsCatalogProbe(id, user.ID, "owner"); err != nil {
+		t.Fatal(err)
+	}
+	catalog := domain.WindowsCodexCatalog{Version: domain.WindowsCodexVersion,
+		Identity: domain.WindowsCodexIdentity{AccountAlias: strings.Repeat("a", 24), WorkspaceAlias: strings.Repeat("b", 24)},
+		Models:   []domain.CLIModel{{ID: "local", DiscoveredReasoningEfforts: &[]string{"high"}}}}
+	probe := func() domain.RunnerWorkspaceResponse {
+		return d.probeWindowsCodex(ctx, func(_ context.Context, path string) (domain.WindowsCodexCatalog, error) {
+			if path != binary {
+				t.Fatal("discovery did not use the local installation")
+			}
+			return catalog, nil
+		})
+	}
+	reply := probe()
+	var discovered domain.WindowsCodexCatalog
+	if reply.Status != 200 || json.Unmarshal(reply.Payload, &discovered) != nil || len(d.availableProviders()) != 1 {
+		t.Fatal("local owner probe failed")
+	}
+	if err := store.FinishWindowsCatalogProbe(id, user.ID, "owner", discovered); err != nil {
+		t.Fatal(err)
+	}
+	d.heartbeat(ctx)
+	verified, _ := store.Runner(id)
+	if !verified.WindowsCatalog().Valid() || verified.RunnerVersion != domain.RunnerVersionWindowsRoles ||
+		verified.Runtimes[0].Capabilities[0] != domain.RuntimeCapabilityWindowsRoles || verified.Runtimes[0].BinaryPath != "codex.exe" {
+		t.Fatal("runner and platform disagreed on the verified protocol")
+	}
+	catalog.Identity.WorkspaceAlias = strings.Repeat("c", 24)
+	if probe().Status != 502 || len(d.availableProviders()) != 0 || d.currentRuntimes()[0].WindowsIdentity.Valid() {
+		t.Fatal("changed identity remained claimable")
+	}
+	d.heartbeat(ctx)
+	if lost, _ := store.Runner(id); lost.WindowsCodexReady() || len(lost.LoginModels) != 0 {
+		t.Fatal("platform retained withdrawn login")
+	}
+	if probe().Status != 200 {
+		t.Fatal("fresh discovery failed")
+	}
+	d.cfg.BootstrapToken = windowsBindCode(t, server, user)
+	if err := d.reregister(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if rebound, _ := store.Runner(id); d.runnerID() != id || !rebound.CanProbeWindowsCodex() || rebound.WindowsCodexReady() || len(d.availableProviders()) != 0 {
+		t.Fatal("renewal carried a verified login across sessions")
 	}
 }
 

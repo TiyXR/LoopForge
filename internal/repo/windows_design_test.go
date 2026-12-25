@@ -44,13 +44,12 @@ func newWindowsQueue(t *testing.T) *windowsQueue {
 	q.check(q.PutSandbox(q.profile))
 	c := domain.WindowsCodexCatalog{Identity: domain.WindowsCodexIdentity{AccountAlias: strings.Repeat("2", 24), WorkspaceAlias: strings.Repeat("3", 24)},
 		Version: domain.WindowsCodexVersion, Models: []domain.CLIModel{{ID: "live", DiscoveredReasoningEfforts: &[]string{"high"}}}}
-	rt := c.Runtime("codex.exe")
-	rt.Capabilities = []string{domain.RuntimeCapabilityWindowsRoles}
-	q.machine = domain.Runner{ID: "pc", OwnerUserID: 1, OS: "windows", Arch: "amd64", Status: domain.RunnerStatusOnline,
-		RunnerVersion: domain.RunnerVersionWindowsRoles, Runtimes: []domain.RunnerRuntime{rt}}
-	q.check(q.PutRunner(q.machine))
-	q.check(q.SetRunnerLoginModels("pc", 1, "codex", c.Models))
+	q.check(q.RegisterRunner(domain.Runner{ID: "pc", OwnerUserID: 1, OS: "windows", Arch: "amd64", Status: domain.RunnerStatusOnline,
+		RunnerVersion: domain.RunnerVersionWindowsRoles, Runtimes: []domain.RunnerRuntime{domain.WindowsCodexCatalog{}.Runtime("codex.exe")}}, false))
+	q.check(q.BeginWindowsCatalogProbe("pc", 1, "owner"))
+	q.check(q.FinishWindowsCatalogProbe("pc", 1, "owner", c))
 	q.check(q.SetRunnerSharedProjects("pc", 1, []string{"proj"}))
+	q.machine, _ = q.Runner("pc")
 	q.rule = domain.RuleDefinition{ID: "common", ProjectID: "proj", Priority: 10, Content: "policy " + queueRuleVersion + "\nconstraints"}
 	q.check(q.PutRule(q.rule))
 	wf := domain.WorkflowDefinition{ID: "roles", Name: "Roles", ProjectID: "proj", SandboxProfileID: q.profile.ID, Status: "draft"}
@@ -335,6 +334,52 @@ func TestWindowsRoleQueueExpiredStart(t *testing.T) {
 		t.Fatalf("expired lease renewal: %v", err)
 	}
 	q.rejectStart(task.ID, leased.LeaseUntil.Add(time.Second))
+}
+
+func TestWindowsRoleQueueCatalogRevocation(t *testing.T) {
+	for _, phase := range []string{"queued", "leased", "running"} {
+		t.Run(phase, func(t *testing.T) {
+			q := newWindowsQueue(t)
+			machine, _ := q.Runner("pc")
+			catalog := machine.WindowsCatalog()
+			task := q.next("requirement")
+			q.check(q.enqueue(task))
+			if phase != "queued" {
+				q.claim(task.ID)
+			}
+			if phase == "running" {
+				q.check(q.StartRunnerTask(task.ID, "pc", time.Now().UTC()))
+			}
+			now := time.Now().UTC()
+			heartbeat := domain.RunnerHeartbeat{Version: machine.RunnerVersion, Runtimes: machine.Runtimes}
+			q.check(q.RunnerHeartbeat("pc", heartbeat, now, now.Add(time.Minute)))
+			if got, _ := q.RunnerTask(task.ID); got.Status != phase {
+				t.Fatal("matching heartbeat changed the current attempt")
+			}
+			// A fresh verification of the same account must never revive a
+			// queued or unstarted attempt invalidated by the loss of login.
+			heartbeat.Runtimes = []domain.RunnerRuntime{domain.WindowsCodexCatalog{}.Runtime("codex.exe")}
+			q.check(q.RunnerHeartbeat("pc", heartbeat, now, now.Add(time.Minute)))
+			if got, _ := q.RunnerTask(task.ID); phase != "running" && got.Status != domain.RunnerTaskFailed {
+				t.Fatalf("revoked attempt is still %s", got.Status)
+			}
+			q.check(q.BeginWindowsCatalogProbe("pc", 1, "fresh"))
+			q.check(q.FinishWindowsCatalogProbe("pc", 1, "fresh", catalog))
+			if restored, _ := q.Runner("pc"); !restored.WindowsCatalog().Valid() || restored.RunnerVersion != machine.RunnerVersion {
+				t.Fatal("fresh probe did not restore the machine")
+			}
+			switch phase {
+			case "queued":
+				q.rejectClaim(task)
+			case "leased":
+				q.rejectStart(task.ID, time.Now().UTC())
+			case "running":
+				if got, _ := q.RunnerTask(task.ID); got.Status != domain.RunnerTaskRunning || got.LeaseOwner != "pc" || got.StartedAt == nil {
+					t.Fatal("catalog revocation finalized a running process")
+				}
+			}
+		})
+	}
 }
 
 func TestWindowsRoleQueueDelayedStart(t *testing.T) {

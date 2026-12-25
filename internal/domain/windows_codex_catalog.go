@@ -63,10 +63,15 @@ func (c WindowsCodexCatalog) Matches(s WindowsCodexSelection) bool {
 }
 
 func (c WindowsCodexCatalog) Runtime(binary string) RunnerRuntime {
+	return c.RuntimeForRunner(binary, RunnerVersionWindowsCodex)
+}
+
+// The CLI reports a catalog, never the runner's execution protocol.
+func (c WindowsCodexCatalog) RuntimeForRunner(binary, runnerVersion string) RunnerRuntime {
 	rt := RunnerRuntime{Provider: "codex", AuthMode: RuntimeAuthLocal, BinaryPath: binary, Status: RuntimeStatusOffline}
-	if c.Valid() {
+	if capability := WindowsCodexCapability(runnerVersion); capability != "" && c.Valid() {
 		rt.Status, rt.Version, rt.WindowsIdentity = RuntimeStatusOnline, c.Version, c.Identity
-		rt.Capabilities = []string{RuntimeCapabilityWindowsCodex}
+		rt.Capabilities = []string{capability}
 	}
 	return rt
 }
@@ -76,8 +81,16 @@ func (r RunnerWorkspaceRequest) WindowsCodexProbe() bool {
 }
 
 func (r Runner) CanProbeWindowsCodex() bool {
-	return r.IsWindows() && r.Arch == "amd64" && r.RunnerVersion == RunnerVersionWindowsCodex &&
-		r.Status == RunnerStatusOnline && r.OwnerUserID > 0 && len(r.Runtimes) == 1 &&
-		r.Runtimes[0].Provider == "codex" && r.Runtimes[0].AuthMode == RuntimeAuthLocal &&
-		r.Runtimes[0].Status != RuntimeStatusDisabled
+	return r.IsWindows() && r.Arch == "amd64" && r.Status == RunnerStatusOnline && r.OwnerUserID > 0 &&
+		!r.NativeSandboxAvailable && r.MaxConcurrency == 1 && r.RunLimit == 1 && len(r.Runtimes) == 1 &&
+		r.Runtimes[0].WindowsCodexInventoryFor(r.RunnerVersion)
+}
+
+// An installation awaiting its owner probe carries no account or capability.
+func (rt RunnerRuntime) WindowsCodexInventoryFor(version string) bool {
+	if rt.Status == RuntimeStatusOffline {
+		return WindowsCodexCapability(version) != "" && rt.Provider == "codex" && rt.AuthMode == RuntimeAuthLocal &&
+			len(rt.Capabilities) == 0 && rt.WindowsIdentity == (WindowsCodexIdentity{}) && rt.Version == ""
+	}
+	return rt.WindowsCodexReadyFor(version)
 }

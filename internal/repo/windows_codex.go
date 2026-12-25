@@ -75,19 +75,22 @@ func (r *RunnersRepo) runnerTaskQueue(tx *gorm.DB, runnerID string, providers []
 }
 
 // A machine may stay connected after losing its sandbox, local login or
-// model. Settle obsolete queued work in the same transaction as the change.
-// A subsequent valid heartbeat must never revive the old dispatch.
+// model. Settle obsolete queued work and unstarted role leases in the same
+// transaction. A fresh probe of the same account must not revive them.
 func (r *RunnersRepo) recheckWindowsQueue(tx *gorm.DB, id string, now time.Time) error {
 	runner, err := windowsRunner(tx, id)
 	if err != nil || !runner.IsWindows() {
 		return err
 	}
 	var rows []runnerTaskRow
-	if err := r.locking(tx).Where("runner_id = ? AND status = ?", id, domain.RunnerTaskQueued).Find(&rows).Error; err != nil {
+	if err := r.locking(tx).Where("runner_id = ? AND status IN ?", id, []string{domain.RunnerTaskQueued, domain.RunnerTaskLeased}).Find(&rows).Error; err != nil {
 		return err
 	}
 	for _, row := range rows {
 		task := runnerTaskFromRow(row)
+		if task.Status == domain.RunnerTaskLeased && (!windowsRoleTask(task) || task.StartedAt != nil) {
+			continue
+		}
 		if err := r.checkWindowsDispatch(tx, runner, task); err != nil {
 			if err := failQueuedTask(tx, task, err, now); err != nil {
 				return err

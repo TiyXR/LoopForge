@@ -50,7 +50,7 @@ func TestWindowsCodexRuntimeLifecycle(t *testing.T) {
 	d.runtimes[0].Version = "0.179.0"
 	d.runtimes[0].WindowsIdentity = domain.WindowsCodexIdentity{AccountAlias: "111111111111111111111111", WorkspaceAlias: "222222222222222222222222"}
 	d.runtimes[0].Status = domain.RuntimeStatusOnline
-	d.runtimes[0].Capabilities = []string{domain.RuntimeCapabilityWindowsCodex}
+	d.runtimes[0].Capabilities = []string{domain.WindowsCodexCapability(Version())}
 	verified := d.runtimes[0]
 	controlDone := make(chan struct{})
 	go func() { defer close(controlDone); d.controlLoop(ctx) }()
@@ -190,7 +190,7 @@ func boundWindowsTask(runnerID, runID string) domain.RunnerTask {
 	selected.Identity = domain.WindowsCodexIdentity{AccountAlias: "111111111111111111111111", WorkspaceAlias: "222222222222222222222222"}
 	const prompt = "Read 材料 A/库存.txt and call submit_gate_result"
 	selected.MaterialPath, selected.MaterialSHA256 = domain.WindowsCodexMaterialPath, runtime.WorkspaceContentSHA("synthetic")
-	selected.RunnerVersion, selected.AuthMode = domain.RunnerVersionWindowsCodex, domain.RuntimeAuthLocal
+	selected.RunnerVersion, selected.AuthMode = Version(), domain.RuntimeAuthLocal
 	selected.WorkflowID, selected.WorkflowRevision, selected.SandboxProfileID = "wf", 1, "native"
 	selected.AgentPromptHash = domain.ContentHash(prompt)
 	until := time.Now().Add(time.Minute)
