@@ -73,10 +73,14 @@ Write-Output $value`, name, s.home.Rel)
 }
 
 func (s *WindowsCodex) sandboxArgs(script string) []string {
+	shell := filepath.Join(os.Getenv("SystemRoot"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+	return windowsProfile(s.role).sandbox(shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script)
+}
+
+func (p windowsMXC) sandbox(argv ...string) []string {
 	// A named profile would otherwise exclude managed requirements from
 	// 'codex sandbox'. Do not substitute the built-in :read-only profile.
-	args := append(windowsCodexConfig(), "-c", codexCoreShellEnvironment,
-		"sandbox", "--include-managed-config", "--permission-profile", windowsCodexProfile, "--")
-	shell := filepath.Join(os.Getenv("SystemRoot"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
-	return append(args, shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script)
+	args := append(p.config(false), "-c", codexCoreShellEnvironment,
+		"sandbox", "--include-managed-config", "--permission-profile", p.name, "--")
+	return append(args, argv...)
 }

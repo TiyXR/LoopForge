@@ -173,6 +173,7 @@ func (t *windowsTurn) observe(e domain.TelemetryEvent) {
 		Usage  json.RawMessage
 		Item   struct {
 			windowsSearchItem
+			Changes                                                                 []windowsPatchChange
 			ID, Type, Status, Server, Tool, Message, Severity, Phase, Command, Text string
 			Exit                                                                    *int   `json:"exit_code"`
 			Output                                                                  string `json:"aggregated_output"`
@@ -243,9 +244,12 @@ func (t *windowsTurn) observe(e domain.TelemetryEvent) {
 			} else {
 				t.failure = windowsEventOrder
 			}
+		case "file_change":
+			t.failure = t.rolePatch(event.Type, item.ID, item.Status, item.Changes)
+			return
 		case "command_execution":
 			if t.role != nil {
-				t.failure = windowsUnsupportedItem
+				t.failure = t.roleCommand(event.Type, item.ID, item.Command, item.Status, item.Exit)
 				return
 			}
 			if event.Type == "item.started" {

@@ -23,6 +23,7 @@ type WindowsCodex struct {
 	command               CommandSpec
 	selection             domain.WindowsCodexSelection
 	role                  *windowsRoleTurn
+	checkout              *windowsCheckout
 	outputs               *domain.RunnerTaskOutputs
 }
 
@@ -32,19 +33,28 @@ const windowsCodexProfile = "loopforge-read"
 // Use the same CLI overrides for the probe, Gate and subsequent exec.
 // Any legacy sandbox_mode or --sandbox could supersede a named profile.
 func windowsCodexConfig() []string {
-	return windowsCodexCommandConfig(false)
+	return windowsProfile(nil).config(false)
 }
 
-func windowsCodexCommandConfig(liveSearch bool) []string {
+type windowsMXC struct{ name, filesystem string }
+
+func windowsProfile(role *windowsRoleTurn) windowsMXC {
+	if role != nil && role.profile.name != "" {
+		return role.profile
+	}
+	return windowsMXC{windowsCodexProfile, `{":minimal"="read",":workspace_roots"="read"}`}
+}
+
+func (p windowsMXC) config(liveSearch bool) []string {
 	search := `web_search="disabled"`
 	if liveSearch {
 		search = `web_search="live"`
 	}
 	return []string{
 		"-c", `windows.sandbox="mxc"`,
-		"-c", `default_permissions="` + windowsCodexProfile + `"`,
-		"-c", `permissions.` + windowsCodexProfile + `.filesystem={":minimal"="read",":workspace_roots"="read"}`,
-		"-c", "permissions." + windowsCodexProfile + ".network.enabled=false",
+		"-c", `default_permissions="` + p.name + `"`,
+		"-c", "permissions." + p.name + ".filesystem=" + p.filesystem,
+		"-c", "permissions." + p.name + ".network.enabled=false",
 		"-c", `approval_policy="never"`,
 		"-c", `cli_auth_credentials_store="file"`,
 		"-c", "project_doc_max_bytes=0",
@@ -71,12 +81,19 @@ func (s *WindowsCodex) Close(context.Context) error {
 	lease := s.lock
 	s.lock = nil
 	s.command = CommandSpec{}
-	s.role, s.outputs = nil, nil
-	var err error
-	if s.home.Rel != "" {
-		err = RemoveWorkspaceTree(s.home.Path())
+	s.role, s.outputs, s.checkout = nil, nil, nil
+	return errors.Join(s.removeHome(), unlockFile(lease))
+}
+
+func (s *WindowsCodex) removeHome() error {
+	if s.home.Rel == "" {
+		return nil
 	}
-	return errors.Join(err, unlockFile(lease))
+	if err := RemoveWorkspaceTree(s.home.Path()); err != nil {
+		return err
+	}
+	s.home = AgentCLIHome{}
+	return nil
 }
 
 // OpenWindowsCodex receives the local inventory, not the paths reported
@@ -103,6 +120,10 @@ func OpenWindowsCodex(ctx context.Context, base, runnerID string, inventory []do
 	s := &WindowsCodex{id: task.ID, workspace: dir.Path(), binary: cli.BinaryPath, lock: lease}
 	if err := s.open(dir); err != nil {
 		return nil, errors.Join(err, s.Close(ctx))
+	}
+	// Role inputs are downloaded before opening the owner's checkout.
+	if task.Invocation.WindowsRole != nil {
+		return s, nil
 	}
 	if err := s.stageMaterial(base, *task.Invocation.WindowsCodex); err != nil {
 		return nil, errors.Join(err, s.Close(ctx))
@@ -147,7 +168,7 @@ func (s *WindowsCodex) prepare(r *ExecutorRunner, task domain.RunnerTask, role *
 	if s.lock == nil || task.ID != s.id || inv == nil || inv.WindowsCodex == nil || inv.Executor.Kind != "codex" || len(inv.Executor.Args) != 0 || inv.Executor.Binary != "" {
 		return CommandSpec{}, errors.ErrUnsupported
 	}
-	if s.role != nil || task.Prompt == "" || len(task.Prompt) > maxArgvPromptBytes || role == nil && task.Prompt != inv.Agent.Prompt {
+	if s.role != nil || task.Prompt == "" || len(task.Prompt) > maxArgvPromptBytes || role == nil && (inv.WindowsRole != nil || s.checkout != nil || task.Prompt != inv.Agent.Prompt) {
 		return CommandSpec{}, errors.ErrUnsupported
 	}
 	// Names are editable independently of the role version. Keep display
@@ -172,7 +193,7 @@ func (s *WindowsCodex) prepare(r *ExecutorRunner, task domain.RunnerTask, role *
 		return CommandSpec{}, errors.ErrUnsupported
 	}
 	args := []string{s.binary, "exec", "--json", "--skip-git-repo-check"}
-	args = append(args, windowsCodexCommandConfig(role != nil)...)
+	args = append(args, windowsProfile(role).config(role != nil)...)
 	args = append(args, cmd.Argv[1:len(cmd.Argv)-1]...)
 	if role != nil {
 		if _, err := WriteWorkspaceFile(s.home.Path(), windowsRoleSchema, role.Schema, "missing"); err != nil {
@@ -187,7 +208,11 @@ func (s *WindowsCodex) prepare(r *ExecutorRunner, task domain.RunnerTask, role *
 			"-c", gate+`omit_tools_from=["deferred","code_mode"]`)
 	}
 	// A positional "-" reads stdin. Do not let prompt text become an option.
-	cmd.Stdin = strings.NewReader(cmd.Argv[len(cmd.Argv)-1])
+	prompt := task.Prompt
+	if role != nil {
+		prompt += role.localContext
+	}
+	cmd.Stdin = strings.NewReader(prompt)
 	cmd.Argv = append(args, "-")
 	cmd.CredentialBindings = []CredentialBinding{BindCodex}
 	cmd.environment = nil
@@ -241,6 +266,11 @@ func (s *WindowsCodex) Exec(ctx context.Context, command CommandSpec, sink Event
 	}
 	if s.role == nil && s.selection.MaterialPath == "" && s.selection.MaterialSHA256 == "" {
 		return "", nil
+	}
+	if s.checkout != nil && s.role.Key == "test" {
+		if err := s.runRoleTests(ctx, sink); err != nil {
+			return "", err
+		}
 	}
 	return s.runTurn(ctx, sink)
 }

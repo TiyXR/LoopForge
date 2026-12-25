@@ -64,3 +64,20 @@ func TestWindowsCodexEventDelivery(t *testing.T) {
 		}
 	}
 }
+
+func TestWindowsCodexRoleStaysInline(t *testing.T) {
+	d := &Daemon{}
+	inv := &domain.RunnerInvocation{
+		WindowsRole: &domain.WindowsCodexRole{Key: "test"}, ArtifactTransfer: true,
+		OutputFiles: []string{"test-report.json", "gate.json"}, GateResultPath: "gate.json",
+	}
+	out := &domain.RunnerTaskOutputs{
+		Files:       map[string]string{"test-report.json": "report", "gate.json": "gate"},
+		WindowsTest: &domain.WindowsTestExecution{Command: "test-entry"},
+	}
+	d.uploadTaskOutputs(t.Context(), domain.RunnerTask{Invocation: inv}, out)
+	if out.FileBlobs != nil || out.FileErrors != nil || out.WindowsTest.Command != "test-entry" ||
+		out.Files["test-report.json"] != "report" || out.Files["gate.json"] != "gate" {
+		t.Fatal("secondary upload modified inline role output")
+	}
+}

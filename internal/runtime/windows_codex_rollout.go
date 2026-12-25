@@ -151,6 +151,14 @@ func (t *windowsTurn) checkRollout(expected domain.WindowsCodexSelection) (windo
 				if turn == "" || p.Thread != t.thread || p.Turn != turn {
 					return none, invalid
 				}
+			case "patch_apply_end":
+				if t.role == nil || t.role.Key != "development" || len(t.role.writable) == 0 {
+					return none, invalid
+				}
+			case "web_search_end":
+				if t.role == nil || len(t.role.searches) == 0 {
+					return none, invalid
+				}
 			case "token_count", "agent_message", "user_message", "agent_reasoning", "agent_reasoning_raw_content", "mcp_tool_call_end":
 			default:
 				return none, invalid

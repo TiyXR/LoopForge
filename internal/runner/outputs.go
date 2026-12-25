@@ -179,7 +179,9 @@ func matchesRetainedOutput(root *os.Root, rel, digest string) bool {
 
 func (d *Daemon) uploadTaskOutputs(ctx context.Context, task domain.RunnerTask, out *domain.RunnerTaskOutputs) {
 	inv := task.Invocation
-	if inv == nil || !inv.ArtifactTransfer || out == nil {
+	// Windows roles return both verified files inline. A workspace lookup
+	// would lose the role's in-memory answer and its original digest.
+	if inv == nil || inv.WindowsRole != nil || !inv.ArtifactTransfer || out == nil {
 		return
 	}
 	out.FileBlobs = make(map[string]domain.ArtifactBlob)

@@ -16,7 +16,8 @@ func (d *Daemon) executeWindowsCodex(ctx context.Context, task domain.RunnerTask
 		return result
 	}
 	defer d.windowsCodexMu.Unlock()
-	sandbox, err := runtime.OpenWindowsCodex(ctx, d.taskWorkspaceBase(task), d.runnerID(), d.currentRuntimes(), task)
+	base := d.taskWorkspaceBase(task)
+	sandbox, err := runtime.OpenWindowsCodex(ctx, base, d.runnerID(), d.currentRuntimes(), task)
 	if err != nil {
 		result.errMsg = runtime.WindowsCodexError(err)
 		return result
@@ -30,7 +31,17 @@ func (d *Daemon) executeWindowsCodex(ctx context.Context, task domain.RunnerTask
 		result.errMsg = "Windows Codex 工作区准备失败"
 		return result
 	}
-	cmd, err := sandbox.Prepare(d.executor, task)
+	var cmd runtime.CommandSpec
+	role := task.Invocation.WindowsRole
+	if role != nil {
+		if err := sandbox.OpenCheckout(ctx, base, task); err != nil {
+			result.errMsg = runtime.WindowsCodexError(err)
+			return result
+		}
+		cmd, err = sandbox.PrepareRole(d.executor, task, *role)
+	} else {
+		cmd, err = sandbox.Prepare(d.executor, task)
+	}
 	if err != nil {
 		result.errMsg = "Windows Codex 内置 Gate 准备失败"
 		return result
@@ -40,7 +51,7 @@ func (d *Daemon) executeWindowsCodex(ctx context.Context, task domain.RunnerTask
 		// A failed verification must not leave a claimable stale catalog.
 		d.mu.Lock()
 		if len(d.runtimes) == 1 {
-			d.runtimes[0] = domain.WindowsCodexCatalog{}.Runtime(d.runtimes[0].BinaryPath)
+			d.runtimes[0] = domain.WindowsCodexCatalog{}.RuntimeForRunner(d.runtimes[0].BinaryPath, runnerVersion)
 		}
 		d.mu.Unlock()
 		d.wakeHeartbeat()
@@ -49,6 +60,15 @@ func (d *Daemon) executeWindowsCodex(ctx context.Context, task domain.RunnerTask
 		// A successful preflight must never complete an Agent task.
 		result.status = domain.RunnerTaskFailed
 		result.errMsg = domain.WindowsCodexUnavailable
+	} else if result.status == domain.RunnerTaskSuccess && role != nil {
+		task.Result = result.result
+		result.outputs = sandbox.RoleOutputs()
+		if err := sandbox.FinishRole(ctx, task); err != nil {
+			result.status, result.result, result.errMsg = domain.RunnerTaskFailed, "", runtime.WindowsCodexError(err)
+			if ctx.Err() != nil {
+				result.status, result.errMsg, result.outputs = domain.RunnerTaskCanceled, "runner stopped", nil
+			}
+		}
 	} else if result.status == domain.RunnerTaskSuccess {
 		result.outputs = windowsGateOutput(sandbox.Workspace(), task.Invocation.GateResultPath, result.result)
 		if result.outputs == nil {

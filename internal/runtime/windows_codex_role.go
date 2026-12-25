@@ -24,10 +24,13 @@ type windowsRoleTurn struct {
 	calls                      map[string]bool
 	searches                   []domain.WindowsCodexSearch
 	used                       bool
+	profile                    windowsMXC
+	writable                   []string
+	localContext               string
+	test                       *domain.WindowsTestExecution
 }
 
-// PrepareRole is explicit until the control plane can dispatch a role-aware
-// task. The v1 Prepare path never infers a role from the prompt or outputs.
+// The v1 Prepare path never infers a role from a prompt or filename.
 func (s *WindowsCodex) PrepareRole(r *ExecutorRunner, task domain.RunnerTask, binding domain.WindowsCodexRole) (CommandSpec, error) {
 	if err := binding.Check(task); err != nil {
 		return CommandSpec{}, err
@@ -70,6 +73,14 @@ func (s *WindowsCodex) PrepareRole(r *ExecutorRunner, task domain.RunnerTask, bi
 	lines = append(lines, inv.Agent.Prompt)
 	role := &windowsRoleTurn{WindowsCodexRole: binding, version: inv.Agent.Version, path: inv.Agent.ArtifactOutputs[0].Path,
 		instructions: strings.Join(lines, "\n\n"), required: schema.Required, tools: make(map[string]string)}
+	if inv.WindowsRole != nil {
+		if *inv.WindowsRole != binding || s.checkout == nil || s.checkout.role != binding {
+			return CommandSpec{}, errWindowsCheckout
+		}
+		if err := s.bindRole(task, role); err != nil {
+			return CommandSpec{}, err
+		}
+	}
 	return s.prepare(r, task, role)
 }
 
@@ -146,7 +157,10 @@ func (t *windowsTurn) roleOutputs(workspace, path string) (*domain.RunnerTaskOut
 	if err != nil {
 		return nil, errWindowsGate
 	}
-	return &domain.RunnerTaskOutputs{Files: map[string]string{path: string(encoded), t.role.path: t.role.answer}, FreshOutputFiles: []string{t.role.path}}, nil
+	return &domain.RunnerTaskOutputs{
+		Files:            map[string]string{path: string(encoded), t.role.path: t.role.answer},
+		FreshOutputFiles: []string{t.role.path}, WindowsTest: t.role.test,
+	}, nil
 }
 
 func windowsPlainGate(g domain.GateResult) bool {

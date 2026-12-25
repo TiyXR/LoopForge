@@ -14,12 +14,14 @@ import (
 // Only fixed errors may cross the runner connection, never native paths,
 // grant/issuer diagnostics or CLI output.
 func WindowsCodexError(err error) string {
-	for _, known := range []error{errWindowsLogin, errWindowsProvider, errWindowsIdentity, errWindowsModels, ErrWindowsEventDelivery, errWindowsEvents, errWindowsRerouted, errWindowsRead, errWindowsGate, errWindowsUsage, errWindowsModel, errWindowsMaterial} {
+	for _, known := range []error{errWindowsLogin, errWindowsProvider, errWindowsIdentity, errWindowsModels, ErrWindowsEventDelivery,
+		errWindowsEvents, errWindowsRerouted, errWindowsRead, errWindowsGate, errWindowsUsage, errWindowsModel, errWindowsMaterial,
+		errWindowsCheckout, errWindowsCheckoutChange, errWindowsTest, errWindowsCleanup} {
 		if errors.Is(err, known) || err != nil && err.Error() == known.Error() {
 			return known.Error()
 		}
 	}
-	return "Windows Codex CLI 或 MXC 只读沙箱检查失败"
+	return "Windows Codex CLI 或 MXC 沙箱检查失败"
 }
 
 // Stage just the approved material. The source and the private login
