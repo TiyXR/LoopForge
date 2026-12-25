@@ -81,6 +81,15 @@ func (s *WindowsCodex) PrepareRole(r *ExecutorRunner, task domain.RunnerTask, bi
 // and login cleanup have all been verified. A non-pass Gate is preserved.
 func (s *WindowsCodex) RoleOutputs() *domain.RunnerTaskOutputs { return s.outputs }
 
+// A later model failure must not erase the bound host command. Never
+// expose a Gate, file, model answer or candidate on this diagnostic path.
+func (s *WindowsCodex) FailedTestEvidence() *domain.RunnerTaskOutputs {
+	if s.selection.RequirementID == "" || s.role == nil || s.role.Key != "test" || s.role.test == nil || s.role.test.TaskID != s.id {
+		return nil
+	}
+	return &domain.RunnerTaskOutputs{WindowsTest: s.role.test}
+}
+
 const windowsRoleSchema = "output-schema.json"
 
 // Check exact top-level keys, including duplicates. The CLI enforces the

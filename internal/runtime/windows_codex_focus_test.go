@@ -171,3 +171,23 @@ func TestWindowsCodexFocusFinish(t *testing.T) {
 		}
 	}
 }
+
+func TestWindowsFocusKeepsHostEvidenceAfterFailure(t *testing.T) {
+	s := &WindowsCodex{id: "active", role: &windowsRoleTurn{path: "result", answer: "stale"}}
+	s.selection.RequirementID = "req"
+	s.role.Key = "test"
+	s.role.test = &domain.WindowsTestExecution{TaskID: s.id, ExitCode: new(int), Stdout: "{}", SHA256: WorkspaceContentSHA("{}")}
+	result := s.FailedTestEvidence()
+	if result == nil || result.WindowsTest != s.role.test || result.WindowsCandidate != nil || len(result.Files) != 0 || len(result.FreshOutputFiles) != 0 {
+		t.Fatal("failed test must return only host evidence")
+	}
+	s.role.test.TaskID = "other"
+	if s.FailedTestEvidence() != nil {
+		t.Fatal("accepted evidence from another task")
+	}
+	s.role.test.TaskID = s.id
+	s.role.Key = "development"
+	if s.FailedTestEvidence() != nil {
+		t.Fatal("accepted another role")
+	}
+}

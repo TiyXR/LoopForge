@@ -72,6 +72,25 @@ func loadWindowsHistory(tx *gorm.DB, id string, requireExit bool) (domain.Window
 	return h, nil
 }
 
+// WindowsRetryHistory checks every attempt, including those superseded
+// within this run. The UI is only a preview. Recheck before acquiring a
+// new execution lease, then keep the original decision revision for CAS.
+func (r *RunsRepo) WindowsRetryHistory(id string, revision int) ([]domain.WindowsRunHistory, error) {
+	var history []domain.WindowsRunHistory
+	err := r.DB.Transaction(func(tx *gorm.DB) error {
+		h, err := loadWindowsHistory(tx, id, true)
+		if err != nil {
+			return err
+		}
+		if h.Run.Revision != revision || h.Run.Status != "failed" {
+			return ErrRunDecisionStale
+		}
+		history, err = windowsPredecessors(tx, h.Brief, *h.Run.ExecutionContext.WindowsCodex)
+		return err
+	})
+	return history, err
+}
+
 // WindowsPredecessors returns only earlier runs, oldest first. Each link
 // must strictly decrease the workflow revision when following it backwards.
 func (r *RunsRepo) WindowsPredecessors(runID string) ([]domain.WindowsRunHistory, error) {

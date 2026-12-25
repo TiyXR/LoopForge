@@ -135,7 +135,11 @@ func (e *Engine) Subscribe(runID string) (<-chan domain.Run, func(), error) {
 		cancel()
 		return nil, nil, fmt.Errorf("run not found")
 	}
-	if !e.finishingWindowsRun(current) {
+	if finishingWindowsRun(current) {
+		// A different worker may release the run lease without changing the
+		// revision. Keep this terminal snapshot pending on the existing feed.
+		current.Revision = -1
+	} else {
 		e.subMu.Lock()
 		offerRunSnapshot(ch, current)
 		e.subMu.Unlock()
@@ -163,7 +167,7 @@ func (e *Engine) pollRun(runID string, stop <-chan struct{}, revision int) {
 			if !ok {
 				return
 			}
-			if current.Revision == revision {
+			if current.Revision == revision || finishingWindowsRun(current) {
 				continue
 			}
 			revision = current.Revision
@@ -212,13 +216,13 @@ func (e *Engine) publish(runID string) {
 	e.publishRun(current)
 }
 
-func (e *Engine) finishingWindowsRun(r domain.Run) bool {
+func finishingWindowsRun(r domain.Run) bool {
 	s := r.ExecutionContext.WindowsCodex
-	return s != nil && s.RequirementID != "" && domain.TerminalRunStatus(r.Status) && e.ownsRun(r) && e.isRunSchedulerActive(r.ID)
+	return s != nil && s.RequirementID != "" && domain.TerminalRunStatus(r.Status) && r.OwnerInstanceID != "" && r.LeaseUntil.After(time.Now())
 }
 
 func (e *Engine) publishRun(current domain.Run) {
-	if e.finishingWindowsRun(current) {
+	if finishingWindowsRun(current) {
 		return
 	}
 	e.subMu.Lock()

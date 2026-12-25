@@ -414,6 +414,7 @@ async function loadSelectedRunDetail(id,{background=false,manual=false}={}){
     // Historical detail is a single explicit lookup, with no live connection.
     if(!background&&!manual&&!(state.data.runs||[]).some(r=>r.id===id&&runWatchFinished(r)))return startLiveRun(id,true);
   }
+  if(runPause(id))return startLiveRun(id,true);
   try{
     const run=await api(`/api/runs/${encodeURIComponent(id)}`,{silent:true,cache:'no-store'});
     if(run.id!==id)throw new Error(lfT('运行编号不符。','Run ID mismatch.'));

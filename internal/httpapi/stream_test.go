@@ -104,3 +104,28 @@ func TestDeleteRunEndpoint(t *testing.T) {
 		t.Fatal("settled run was not deleted")
 	}
 }
+
+func TestWindowsFocusObserverSelection(t *testing.T) {
+	h := &streamHandlers{}
+	claim := func(id, want string) func() {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(rec)
+		stop := h.observeWorkbenchRun(ctx, id)
+		if rec.Header().Get("X-LoopForge-Run-Observer") != want {
+			t.Fatalf("wrong recovery owner for %s", id)
+		}
+		return stop
+	}
+	active := claim("a", "leader")
+	claim("a", "follower")()
+	claim("b", "leader")()
+	claim("a", "follower")()
+	active()
+	claim("a", "leader")()
+	w := domain.WorkflowDefinition{Tags: []string{"internal", "long-build"}}
+	got := publicRun(domain.Run{WorkflowSnapshot: w}, true)
+	if tags := got.WorkflowSnapshot.Tags; len(tags) != 1 || tags[0] != "long-build" {
+		t.Fatal("lost build delay")
+	}
+}

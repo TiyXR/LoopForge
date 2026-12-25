@@ -44,6 +44,7 @@ function observedRunKey(run){
   return {id:run.id,revision:run.revision,workflow:run.workflowId,project:ec.projectId,task:ec.taskId,
     binding:win?.roleSetSHA256,version:win?.workflowRevision,generation:run.executionGeneration,
     requirement:win?.requirementId,requirementRevision:win?.requirementRevision,owner:win?.ownerUserId,
+    pending:Object.keys(run.nodes||{}).filter(key=>run.nodes[key]?.status==='pending'),
     attempts:Object.fromEntries(Object.entries(run.nodes||{}).map(([key,node])=>[key,node?.attempt||0]))};
 }
 function matchesObservedRun(previous,run,event=false){
@@ -54,7 +55,10 @@ function matchesObservedRun(previous,run,event=false){
   if(previous.generation&&!(next.generation>=previous.generation))return false;
   return Object.entries(previous.attempts||{}).every(([id,attempt])=>{
     const node=run.nodes?.[id];
-    if(event&&previous.version&&attempt&&node?.attempt!==attempt)return false;
+    // Windows retry initially leaves the old attempt on the pending step.
+    // A single advance is a wake-up only. The detail read must corroborate it.
+    if(event&&previous.version&&attempt&&node?.attempt!==attempt&&
+       !(previous.pending?.includes(id)&&node?.attempt===attempt+1&&['running','succeeded','failed','cancelled','canceled'].includes(node.status)))return false;
     return (!node?.nodeId||node.nodeId===id)&&(!attempt||node?.attempt>=attempt);
   });
 }
@@ -85,11 +89,12 @@ async function consumeRunDelta(id,cursor,head,tail,page){
   return {cursor,items};
 }
 
-function observeRun({id,lang,known={id},minimum=0},notify,shared){
+function observeRun({id,lang,known={id},minimum=0,pause},notify,shared){
   const base=`/api/runs/${encodeURIComponent(id)}`,headers={'X-LoopForge-Language':lang};
   const deadline=setTimeout(()=>stop('timeout'),6*60*60*1000);
   let current=known,after=0,logsAfter=0,closed=false,connection,quietTimer,retryTimer;
-  let floor=Math.max(runWaitFloor(),minimum),delay=floor,latest;
+  let floor=Math.max(runWaitFloor(),minimum,pause?.floor||0),delay=Math.max(floor,pause?.delay||0),latest;
+  let watermark=known.revision||0,advanced=[],follower=false,connected=false,waiting;
   function disconnect(){
     clearTimeout(quietTimer);
     connection?.abort();
@@ -110,7 +115,8 @@ function observeRun({id,lang,known={id},minimum=0},notify,shared){
   async function get(url,stream=false){
     if(closed)throw new Error('Stopped');
     const response=await fetch(url,{signal:connection.signal,cache:'no-store',redirect:'error',
-      headers:stream?{...headers,Accept:'text/event-stream'}:headers});
+      headers:stream?{...headers,Accept:'text/event-stream','X-LoopForge-Watch':'1'}:headers});
+    if(stream&&response.headers.get('X-LoopForge-Run-Observer')==='follower')follower=true;
     if(!response.ok)throw Object.assign(new Error('Run request failed'),{
       status:response.status,retry:runRetryDelay(response.headers.get('Retry-After'))});
     if(stream){
@@ -144,6 +150,7 @@ function observeRun({id,lang,known={id},minimum=0},notify,shared){
     }
     if(closed)return;
     const changed=run.revision!==current.revision;
+    watermark=Math.max(watermark,run.revision||0);
     current=observedRunKey(run);
     floor=Math.max(floor,runWaitFloor(run));
     if(changed)delay=floor;
@@ -152,20 +159,41 @@ function observeRun({id,lang,known={id},minimum=0},notify,shared){
     if(terminal)stop('done');
     return changed;
   }
-  async function verify(wakeRevision=0){
+  async function verify(){
     const run=await get(base);
-    if(!matchesObservedRun(current,run)||run.revision<wakeRevision)throw new Error('Unrelated or stale run');
+    if(!matchesObservedRun(current,run)||watermark&&!(run.revision>=watermark)||
+       advanced.some(([key,attempt])=>run.nodes?.[key]?.attempt!==attempt+1))throw new Error('Unrelated or stale run');
+    advanced=[];
     return accept(run);
+  }
+  function schedule(since,until){
+    clearTimeout(retryTimer);
+    const retryAt=Math.max(since+delay,since+floor,until);
+    waiting={since,retryAt,delay,floor};
+    notify(waiting);
+    if(!shared||follower)return stop('manual');
+    const wait=retryAt-Date.now();
+    if(wait<=6*60*60*1000)retryTimer=setTimeout(()=>{
+      waiting=null;
+      // No stream yet means no server-side observer role. Subscribe before
+      // the read, including after the last tab closed and later reopened.
+      if(connected)void check();
+      else void subscribe(true,true);
+    },Math.max(0,wait));
+  }
+  function raiseFloor(minimum){
+    if(!(minimum>floor))return;
+    floor=minimum;
+    delay=Math.max(floor,delay);
+    if(waiting)schedule(waiting.since,waiting.retryAt);
   }
   function retry(error){
     disconnect();
     if(closed)return;
     if([401,403,404].includes(error.status))return stop('unavailable');
-    if(!shared)return stop('manual');
-    const wait=Math.max(delay,floor,error.retry||0);
-    notify({retryAt:Date.now()+wait});
-    // Delays beyond the observation deadline are never shortened.
-    if(wait<=6*60*60*1000)retryTimer=setTimeout(check,wait);
+    if(!latest&&!minimum)delay=Math.max(60000,delay);
+    const since=Date.now();
+    schedule(since,since+(error.retry||0));
   }
   async function check(){
     if(closed)return;
@@ -182,14 +210,15 @@ function observeRun({id,lang,known={id},minimum=0},notify,shared){
       retry(error);
     }
   }
-  async function subscribe(initial){
+  async function subscribe(initial,resuming=false){
     connection=new AbortController();
     guard();
     try{
       const response=await get(`${base}/stream?after=${after}&logsAfter=${logsAfter}`,true);
+      connected=true;
       if(initial)await verify();
       if(closed)return;
-      let received=false,observed=-1;
+      let received=false;
       guard();
       await readPlatformEvents(response,async(type,data,revision)=>{
         if(closed)return;
@@ -202,16 +231,21 @@ function observeRun({id,lang,known={id},minimum=0},notify,shared){
         if(!matchesObservedRun(current,run,true)||!Number.isSafeInteger(run.revision)||String(run.revision)!==revision)return;
         received=true;
         guard();
-        if(run.revision<=observed||run.revision===current.revision)return;
-        observed=run.revision;
-        if(runWatchFinished(run))await verify(run.revision);
+        if(run.revision<=watermark)return;
+        watermark=run.revision;
+        advanced=current.version?Object.entries(current.attempts||{}).filter(([key,n])=>n&&run.nodes[key].attempt!==n):[];
+        if(runWatchFinished(run)||advanced.length)await verify();
         else await accept(run,payload);
       });
       retry(new Error('Disconnected'));
-    }catch(error){retry(error)}
+    }catch(error){
+      if(resuming&&!latest)delay=Math.min(300000,delay*2);
+      retry(error);
+    }
   }
-  void subscribe(true);
-  return {close:()=>stop(),snapshot:()=>latest};
+  if(pause)queueMicrotask(()=>{if(!closed)schedule(pause.since,pause.retryAt)});
+  else void subscribe(true);
+  return {close:()=>stop(),snapshot:()=>latest,waiting:()=>waiting,raiseFloor};
 }
 
 if(typeof SharedWorkerGlobalScope!=='undefined'){
@@ -242,9 +276,12 @@ if(typeof SharedWorkerGlobalScope!=='undefined'){
         watches.set(data.id,entry);
         item=entry;
       }
+      item.watch.raiseFloor(data.minimum);
       item.ports.add(port);
       const run=item.watch.snapshot();
       if(run)port.postMessage({run,authority:!run.windowsFocus||run.windowsFocus.revision===run.revision});
+      const waiting=item.watch.waiting();
+      if(waiting)port.postMessage(waiting);
     };
   };
 }

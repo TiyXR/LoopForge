@@ -93,3 +93,43 @@ func TestSubscriptionSkipsUnchangedRunPayloads(t *testing.T) {
 		t.Fatal("subscription did not observe revision change")
 	}
 }
+
+func TestSubscribeWindowsFocusWaitsForWorkerRelease(t *testing.T) {
+	e, s := cvEEngine(t)
+	const id = "settling-on-another-worker"
+	r := domain.Run{ID: id, Status: "running"}
+	if err := s.PutRun(r); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.TryAcquireRunLease(id, "remote-worker", 0, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	r, _ = s.RunState(id)
+	r.Status = "failed"
+	r.ExecutionContext.WindowsCodex = &domain.WindowsCodexSelection{RequirementID: "A"}
+	if err := s.PutRunSettlement(r); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := s.RunState(id)
+	updates, release, err := e.Subscribe(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	select {
+	case <-updates:
+		t.Fatal("premature terminal notification while worker is settling")
+	default:
+	}
+	if err := s.ReleaseRunLease(id, "remote-worker", before.Generation); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case got := <-updates:
+		if got.Revision != before.Revision || got.OwnerInstanceID != "" || got.Status != "failed" {
+			t.Fatal("wrong final snapshot")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("lease release without revision change not observed")
+	}
+}

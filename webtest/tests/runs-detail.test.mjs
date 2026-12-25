@@ -1130,3 +1130,14 @@ test('run detail knowledge citations handle stripped artifacts, attempt isolatio
   assert.match(enCard.textContent, /部署规范\.md/, 'document title in data-i18n-data must stay intact');
   assert.match(enCard.textContent, /Used in answer/);
 });
+
+test('server backoff persists across page state resets and contains only timing values',async t=>{
+  const app=await loadApp();
+  t.after(app.close);
+  const now=Date.now();
+  const timing={since:now,retryAt:now+90000,delay:10000,floor:5000};
+  app.evaluate(`runPause('wait-id',${JSON.stringify({...timing,run:{input:'unrelated body'},token:'ignored'})});runPauses.clear()`);
+  assert.deepEqual(structuredClone(app.evaluate("runPause('wait-id')")),timing);
+  app.evaluate("runPause('wait-id',{run:{status:'failed'}})");
+  assert.equal(app.evaluate("runPause('wait-id')"),undefined);
+});

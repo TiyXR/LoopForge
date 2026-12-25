@@ -32,10 +32,11 @@ function fixture({host='127.0.0.1',initial=run()}={}){
     }
     now=end;
   };
-  const fetch=async(path,{signal,method='GET'})=>{
+  const fetch=async(path,{signal,headers,method='GET'})=>{
     const url=new URL(path,'http://example.test/');
     calls.push({method,path:url.pathname,params:url.searchParams,at:now});
     if(url.pathname.endsWith('/stream')){
+      assert.equal(headers['X-LoopForge-Watch'],'1');
       if(state.streamFailure)return state.streamFailure();
       let stream;
       const body=new ReadableStream({start(controller){stream=controller}});
@@ -43,7 +44,7 @@ function fixture({host='127.0.0.1',initial=run()}={}){
       const emit=(value,delta={},id=value.revision)=>write(`id: ${id}\nevent: run\ndata: ${JSON.stringify({run:value,...delta})}\n\n`);
       signal.addEventListener('abort',()=>{try{stream.close()}catch{}},{once:true});
       streams.push({signal,write,emit,end:()=>stream.close(),params:url.searchParams});
-      return new Response(body,{headers:{'content-type':'text/event-stream; charset=utf-8'}});
+      return new Response(body,{headers:{'content-type':'text/event-stream; charset=utf-8','X-LoopForge-Run-Observer':state.role||'leader'}});
     }
     if(url.pathname==='/api/runs/tracked')return state.statusFailure?state.statusFailure(signal):Response.json(state.run);
     if(state.pageFailure)return state.pageFailure();
@@ -52,13 +53,13 @@ function fixture({host='127.0.0.1',initial=run()}={}){
     return Response.json({runId:'tracked',[key]:rows(after+1,count)});
   };
   const context={self:{},location:{hostname:host},SharedWorkerGlobalScope:class {},AbortController,TextDecoder,Date:time,
-    fetch,setTimeout:later,clearTimeout:key=>timers.delete(key)};
+    fetch,queueMicrotask,setTimeout:later,clearTimeout:key=>timers.delete(key)};
   vm.runInNewContext(source,context);
-  const attach=()=>{
+  const attach=(options={})=>{
     const messages=[];
     const port={postMessage:msg=>messages.push(structuredClone(msg)),addEventListener(){},close(){}};
     context.self.onconnect({ports:[port]});
-    port.onmessage({data:{id:'tracked',lang:'zh'}});
+    port.onmessage({data:{id:'tracked',lang:'zh',...options}});
     return {messages,detach:()=>port.onmessage({data:{stop:true}})};
   };
   const checks=()=>calls.filter(c=>c.path==='/api/runs/tracked').map(c=>c.at);
@@ -116,9 +117,11 @@ test('stream rejection shares the actual Retry-After header across a late tab an
   await f.tick(59999);
   assert.deepEqual(f.checks(),[]);
   assert.equal(f.calls.length,1);
+  f.state.streamFailure=null;
   f.state.run=run(24,'failed');
   await f.tick(1);
   assert.deepEqual(f.checks(),[90000]);
+  assert.equal(f.calls.at(-2).path,'/api/runs/tracked/stream');
   assert.equal(late.messages.at(-2).run.status,'failed');
   assert.equal(late.messages.at(-1).stop,'done');
   assert.equal(f.timers.size,0);
@@ -131,8 +134,12 @@ test('a wake-up ahead of storage waits for the original run and cannot report th
   await flush();
   assert.equal(a.messages.filter(m=>m.run?.status==='succeeded').length,0);
   assert.equal(a.messages.at(-1).retryAt,5000);
-  f.state.run=run(24,'cancelled');
+  f.state.run=run(21,'failed');
   await f.tick(5000);
+  assert.equal(a.messages.at(-1).retryAt,15000);
+  assert.equal(a.messages.filter(m=>m.run?.status==='failed').length,0);
+  f.state.run=run(24,'cancelled');
+  await f.tick(10000);
   assert.equal(a.messages.at(-2).run.status,'cancelled');
   assert.equal(a.messages.at(-1).stop,'done');
   assert.equal(f.timers.size,0);
@@ -258,4 +265,100 @@ test('no frames trigger fallback, closing the final port aborts an in-flight rea
   assert.equal(b.messages.at(-1).stop,'timeout');
   assert.equal(f.timers.size,0);
   assert.ok(f.calls.every(c=>c.method==='GET'));
+});
+
+for(const status of ['running','failed']){
+  test('pending Windows attempt advances only after reading the '+status+' attempt',async()=>{
+    const initial=run();
+    initial.nodes.dev={nodeId:'dev',attempt:1,status:'pending'};
+    const f=fixture({initial}),a=f.attach();
+    await flush();
+    const stream=f.streams[0],hint=run(21,status);
+    stream.emit({...hint,nodes:{dev:{nodeId:'dev',attempt:3,status}}});
+    await flush();
+    assert.deepEqual(f.checks(),[0]);
+    f.state.run=run(22,status);
+    stream.emit(hint);
+    await flush();
+    assert.deepEqual(f.checks(),[0,0]);
+    const read=a.messages.find(m=>m.run?.revision===22);
+    assert.equal(read.authority,true);
+    assert.equal(read.run.nodes.dev.attempt,2);
+    assert.equal(stream.signal.aborted,status==='failed');
+    a.detach();
+    assert.equal(f.timers.size,0);
+  });
+}
+
+test('unknown connection starts at 60s and closing the last tab preserves a 429 deadline',async()=>{
+  const f=fixture();
+  f.state.streamFailure=()=>new Response('',{status:503});
+  const a=f.attach();
+  await flush();
+  assert.equal(a.messages.at(-1).retryAt,60000);
+  f.state.streamFailure=()=>new Response('',{status:429,headers:{'Retry-After':'300'}});
+  await f.tick(60000);
+  const pause=a.messages.at(-1);
+  assert.equal(pause.retryAt,360000);
+  a.detach();
+  assert.equal(f.timers.size,0);
+  await f.tick(100000);
+  const b=f.attach({pause});
+  await flush();
+  await f.tick(199999);
+  assert.equal(f.calls.length,2);
+  f.state.streamFailure=null;
+  f.state.run=run(25,'failed');
+  await f.tick(1);
+  assert.deepEqual(f.checks(),[360000]);
+  assert.equal(b.messages.at(-1).stop,'done');
+  assert.equal(f.timers.size,0);
+});
+
+test('a stricter late observer extends an already scheduled fallback',async()=>{
+  const f=fixture(),a=f.attach({minimum:5000});
+  await flush();
+  f.streams[0].end();
+  await flush();
+  await f.tick(2000);
+  const minimum=f.context.runWaitFloor({workflowSnapshot:{tags:['long-build']}});
+  assert.equal(minimum,60000);
+  const b=f.attach({minimum});
+  a.detach();
+  await f.tick(57999);
+  assert.deepEqual(f.checks(),[0]);
+  await f.tick(1);
+  assert.deepEqual(f.checks(),[0,60000]);
+  b.detach();
+});
+
+test('server follower receives the shared signal and never polls independently',async()=>{
+  const f=fixture();
+  f.state.role='follower';
+  const a=f.attach(),b=f.attach();
+  await flush();
+  f.streams[0].end();
+  await flush();
+  await f.tick(600000);
+  assert.deepEqual(f.checks(),[0]);
+  for(const tab of [a,b])assert.equal(tab.messages.at(-1).stop,'manual');
+  assert.equal(f.timers.size,0);
+});
+
+test('a stale receipt for the prior attempt cannot end a reset run during backoff',async()=>{
+  const initial=run();
+  initial.nodes.dev={nodeId:'dev',attempt:1,status:'pending'};
+  const f=fixture({initial}),a=f.attach();
+  await flush();
+  f.state.run=run(22,'failed');
+  f.state.run.nodes.dev.attempt=1;
+  f.streams[0].emit(run(22,'succeeded'));
+  await flush();
+  await f.tick(5000);
+  assert.equal(a.messages.at(-1).retryAt,15000);
+  assert.equal(a.messages.filter(m=>m.run?.status==='failed').length,0);
+  f.state.run=run(23,'succeeded');
+  await f.tick(10000);
+  assert.equal(a.messages.at(-2).run.nodes.dev.attempt,2);
+  assert.equal(a.messages.at(-1).stop,'done');
 });

@@ -7,6 +7,7 @@ import (
 	"mime"
 	"net/http"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -691,7 +692,11 @@ func publicRun(run domain.Run, summary bool, languages ...locale.Language) domai
 		run.Telemetry = nil
 		run.Events = nil
 		run.Logs = nil
-		run.WorkflowSnapshot = domain.WorkflowDefinition{ID: run.WorkflowSnapshot.ID, Name: run.WorkflowSnapshot.Name, CollaborationMode: run.WorkflowSnapshot.CollaborationMode}
+		brief := domain.WorkflowDefinition{ID: run.WorkflowSnapshot.ID, Name: run.WorkflowSnapshot.Name, CollaborationMode: run.WorkflowSnapshot.CollaborationMode}
+		if slices.Contains(run.WorkflowSnapshot.Tags, "long-build") {
+			brief.Tags = []string{"long-build"}
+		}
+		run.WorkflowSnapshot = brief
 		run.Input = clipRunText(run.Input, 500)
 		return run
 	}

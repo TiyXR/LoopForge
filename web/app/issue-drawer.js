@@ -9,6 +9,10 @@ function issueClarifying(id){
   const issue=(state.data.issues||[]).find(i=>i.id===id)||state.issueDetailData?.issue;
   return issue?.id===id&&issue?.clarification?.status==='analyzing';
 }
+function releaseIssueRun(){
+  const id=state.issueDetailData?.run?.id;
+  if(id&&state.runStream?.id===id&&!(state.currentView==='runs'&&state.selectedRun===id))stopLiveRun();
+}
 function closeIssueDrawer(){
   issueDetailRequest++;
   const id=state.issueDetailData?.issue?.id;
@@ -18,7 +22,7 @@ function closeIssueDrawer(){
     url.searchParams.delete('issueId');
     history.replaceState(history.state,'',url);
   }
-  if(state.drawerOpen&&state.runStream?.id===state.issueDetailData?.run?.id&&state.currentView!=='runs')stopLiveRun();
+  releaseIssueRun();
   state.drawerOpen=false;
   const d=$('#issueDetailDrawer');if(d){d.classList.remove('open');d.setAttribute('aria-hidden','true')}
   if(running)toast('澄清继续在后台进行');
@@ -34,6 +38,7 @@ async function openIssueDetail(id,tab,{scrollTop=0,saved=false}={}){
     }
   }
   const request=++issueDetailRequest;
+  if(state.selectedIssue!==issueId)releaseIssueRun();
   state.drawerOpen=true;state.selectedIssue=issueId;state.issueDetailData=null;state.issueProtoIndex=0;state.issueRunProtoIndex=0;
   state.issueDetailTab=tab||'';
   const drawer=$('#issueDetailDrawer');
@@ -53,15 +58,18 @@ async function openIssueDetail(id,tab,{scrollTop=0,saved=false}={}){
     const runId=task?.runId||latestIssueRun(issue, task)?.id;
     let requirement=null;
     try{requirement=await api(`/api/issues/${encodeURIComponent(issueId)}/requirement`,{silent:true})}catch(e){}
-    let run=null;
-    if(runId){
-      try{run=await api(`/api/runs/${runId}`)}catch(e){}
-      if(run?.id){
-        if(!state.data.runs)state.data.runs=[];
-        const rIdx=state.data.runs.findIndex(r=>r.id===run.id);
-        if(rIdx>=0)state.data.runs[rIdx]={...state.data.runs[rIdx],...run};
-        else state.data.runs=sortRunsDescending([run,...state.data.runs]);
-      }
+    if(request!==issueDetailRequest)return;
+    // Active detail is fetched once by the observer after subscribing.
+    let run=runId?state.data.runs?.find(r=>r.id===runId)||{id:runId}:null;
+    const historical=run&&runWatchFinished(run)&&!runPause(runId);
+    if(historical){
+      try{
+        const detail=await api('/api/runs/'+encodeURIComponent(runId));
+        if(detail.id===runId&&request===issueDetailRequest){
+          run=detail;
+          patchCachedRun(runId,run);
+        }
+      }catch{}
     }
     let deletionTask=null;
     if(issue.deletionBlock?.taskId&&!issue.deletionBlock.runId){
@@ -70,7 +78,7 @@ async function openIssueDetail(id,tab,{scrollTop=0,saved=false}={}){
     }
     if(request!==issueDetailRequest)return;
     state.issueDetailData={issue,comments,run,task,requirement,deletionTask,images:detail.images||[],attachments:detail.attachments||[]};
-    if(['queued','running','waiting'].includes(run?.status))startLiveRun(run.id);
+    if(run&&(!historical||!runWatchFinished(run)))void startLiveRun(run.id);
     const health=issueRunHealth(issue),stage=issueCurrentStage(issue),needsConfirm=clarificationNeedsConfirm(issue);
     if(!state.issueDetailTab)state.issueDetailTab=issueClarifying(issueId)||needsConfirm?'clarify':((health==='attention'||health==='active'||stage.key==='waiting')?'sop':'overview');
     $$('#issueDetailTabs .drawer-tab').forEach(b=>b.classList.toggle('active',b.dataset.dtab===state.issueDetailTab));

@@ -103,11 +103,13 @@ function windowsFocusHTML(run,selectedAttempt){
   if(!brief)return `<p>${windowsFocusBlocked(run)}</p>`;
   const view=run.windowsFocus,selection=run.executionContext.windowsCodex;
   const role=selection.roles.find(r=>r.nodeId===state.selectedRunNode)||selection.roles[0];
-  const node=run.nodes?.[role.nodeId]||{},current=node.attempt||0;
+  const node=run.nodes?.[role.nodeId]||{},pending=node.status==='pending';
+  // A reset step keeps the previous attempt number until it starts again.
+  const current=pending?0:node.attempt||0;
   const attempts=(view?.attempts||[]).filter(item=>item.nodeId===role.nodeId);
-  const numbers=[...new Set([current,...attempts.map(item=>item.attempt)])].sort((a,b)=>b-a);
+  const numbers=[current,...new Set(attempts.map(item=>item.attempt).filter(n=>n&&n!==current).sort((a,b)=>b-a))];
   const attempt=numbers.includes(selectedAttempt)?selectedAttempt:current;
-  const receipt=attempts.find(item=>item.attempt===attempt),historical=current!==attempt;
+  const receipt=attempt?attempts.find(item=>item.attempt===attempt):null,historical=current!==attempt;
   const exit=receipt?.exitConfirmed===true?lfT('退出已确认','Exit confirmed'):lfT('退出未确认','Exit unconfirmed');
   const status=historical?receipt?.status:node.status;
   const statusName=({pending:lfT('待执行','Pending'),running:lfT('运行中','Running'),failed:lfT('失败','Failed'),
@@ -124,7 +126,7 @@ function windowsFocusHTML(run,selectedAttempt){
         ${selection.roles.map(item=>`<option value="${escapeHTML(item.nodeId)}"${selected(item.nodeId===role.nodeId)}>${windowsRoleName(item.key)} · ${escapeHTML(item.nodeId)}</option>`).join('')}
       </select>
       <select aria-label="${lfT('执行尝试','Attempt')}" data-focus-attempt>
-        ${numbers.map(n=>`<option value="${n}"${selected(n===attempt)}>${n?lfT(`第 ${n} 次`,`Attempt ${n}`):lfT('尚未执行','Not started')}</option>`).join('')}
+        ${numbers.map(n=>`<option value="${n}"${selected(n===attempt)}>${n===current?'':lfT('历史 · ','History · ')}${n?lfT(`第 ${n} 次`,`Attempt ${n}`):lfT('待执行','Pending')}</option>`).join('')}
       </select>
       <button type="button" class="button ghost small" data-focus-refresh>${lfT('核对状态','Check status')}</button>
     </div>
@@ -188,11 +190,14 @@ function paintWindowsFocus(host,run){
       state.runTelemetry=null;
       renderRunDetail(state.activeRun);
     };
-    attempts.onchange=()=>render(Number(attempts.value));
+    attempts.onchange=()=>{
+      panel._history=attempts.selectedIndex>0?Number(attempts.value):undefined;
+      render(panel._history);
+    };
     panel.querySelector('[data-focus-refresh]').onclick=()=>loadSelectedRunDetail(run.id);
     panel.querySelectorAll('[data-focus-artifact]').forEach(button=>button.onclick=()=>previewArtifact(run,button.dataset.focusArtifact,button));
   };
-  render(Number(panel.querySelector('[data-focus-attempt]')?.value));
+  render(panel._history);
 }
 
 function promptWindowsCorrection(run,target,options){

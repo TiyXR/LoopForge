@@ -39,7 +39,7 @@ func (e *Engine) checkWindowsRetry(r domain.Run, id, reason, human, child string
 	} else if b.Focus == nil {
 		return nil, nil
 	}
-	prior, err := e.repo.WindowsPredecessors(r.ID)
+	prior, err := e.repo.WindowsRetryHistory(r.ID, r.Revision)
 	if err != nil {
 		return nil, conflict()
 	}

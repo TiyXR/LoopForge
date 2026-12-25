@@ -310,3 +310,24 @@ test('a late attachment upload updates its own requirement', async t => {
   const edit = structuredClone(app.evaluate('issueEditAttachmentsState.items'));
   assert.deepEqual(edit.map(a => a.id), ['existing-b']);
 });
+
+test('switching drawers releases the one active subscription and does not duplicate the initial GET',async t=>{
+  const app=await loadApp();
+  t.after(app.close);
+  const issue=app.evaluate('structuredClone(state.data.issues[0])');
+  const first={...issue,id:'a',latestTaskId:'ta'};
+  const second={...issue,id:'b',latestTaskId:''};
+  app.router.get('/api/issues/a',{issue:first,comments:[]});
+  app.router.get('/api/issues/b',{issue:second,comments:[]});
+  app.router.get('/api/runs/watch',{id:'watch',revision:4,status:'running',nodes:{}});
+  app.evaluate(`state.data.issues=[${JSON.stringify(first)},${JSON.stringify(second)}];state.data.tasks=[{id:'ta',issueId:'a',runId:'watch',status:'running'}];
+    state.data.runs=[];state.currentView='issues'`);
+  await app.evaluate("openIssueDetail('a','overview')");
+  await settle(5);
+  assert.equal(app.evaluate('state.runStream?.id'),'watch');
+  const checks=app.router.calls.filter(c=>c.path.startsWith('/api/runs/watch'));
+  assert.deepEqual(checks.map(c=>c.path),['/api/runs/watch/stream','/api/runs/watch']);
+  await app.evaluate("openIssueDetail('b','overview')");
+  assert.equal(checks[0].options.signal.aborted,true);
+  assert.equal(app.evaluate('state.runStream'),null);
+});

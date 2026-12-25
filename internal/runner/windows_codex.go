@@ -52,6 +52,7 @@ func (d *Daemon) executeWindowsCodex(ctx context.Context, task domain.RunnerTask
 	}
 	result = d.executeSandboxProcess(ctx, task, sandbox, cmd)
 	if result.status != domain.RunnerTaskSuccess {
+		result.outputs = sandbox.FailedTestEvidence()
 		// A failed verification must not leave a claimable stale catalog.
 		d.mu.Lock()
 		if len(d.runtimes) == 1 {

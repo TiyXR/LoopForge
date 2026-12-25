@@ -1,10 +1,31 @@
+// The last tab closes its worker. Keep only numeric backoff metadata so
+// switching views cannot bypass a server's Retry-After.
+const runPauses=new Map();
+function runPause(id,message){
+  const key='loopforge-run-wait:'+state.currentUser?.id+':'+id;
+  let value=runPauses.get(key);
+  try{value=JSON.parse(localStorage.getItem(key))||value}catch{}
+  if(value&&![value.retryAt,value.since,value.floor,value.delay].every(Number.isFinite))value=null;
+  if(message?.retryAt&&!(value?.retryAt>message.retryAt)){
+    const {since,retryAt,delay,floor}=message;
+    value={since,retryAt,delay,floor};
+    runPauses.set(key,value);
+    try{localStorage.setItem(key,JSON.stringify(value))}catch{}
+  }
+  if(value&&(value.retryAt<=Date.now()||message?.run&&runWatchFinished(message.run))){
+    runPauses.delete(key);
+    try{localStorage.removeItem(key)}catch{}
+    return null;
+  }
+  return value;
+}
 // One port per visible consumer. Browsers without shared workers can still
 // read the live stream but never start separate automatic polling loops.
 function watchRun(id,receive){
   const active=state.activeRun?.id===id?state.activeRun:state.issueDetailData?.run;
   const known=active?.id===id?observedRunKey(active):{id};
   const current=active?.id===id?active:state.data.runs?.find(run=>run.id===id);
-  const request={id,lang:window.lfLang?.()||'zh',known,minimum:runWaitFloor(current)};
+  const request={id,lang:window.lfLang?.()||'zh',known,minimum:current?.status?runWaitFloor(current):0,pause:runPause(id)};
   let closed=false,worker,local;
   const deliver=message=>{
     if(closed)return;
@@ -13,6 +34,7 @@ function watchRun(id,receive){
       if(state.activeRun?.id===id&&state.activeRun.revision>message.run.revision)return;
       Object.assign(known,observedRunKey(message.run));
     }
+    if(message.retryAt||message.run&&message.authority)runPause(id,message);
     receive(message);
     if(message.stop)close();
   };
@@ -120,6 +142,10 @@ function startLiveRun(id,opening=false){
         lfT('无法核对该运行，请检查访问权限与运行编号。','Cannot verify this run. Check access and the run ID.');
       state.runWaitNotice={id,text};
       if(state.selectedRun===id&&!state.activeRun)renderRunLoadState(id,text);
+      if(state.drawerOpen&&state.issueDetailData?.run?.id===id){
+        const status=$('#issueDetailStatus');
+        if(status)status.textContent=text;
+      }
     }
     if(state.selectedRun===id&&state.activeRun?.id===id)paintRunWatch($('#runDetail'),state.activeRun);
   });

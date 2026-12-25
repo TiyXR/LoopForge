@@ -266,3 +266,33 @@ func TestWindowsRevisionRefusedBeforeDispatch(t *testing.T) {
 		})
 	}
 }
+
+func TestWindowsRevisionRetryChecksExit(t *testing.T) {
+	q := newWindowsQueue(t)
+	initial := q.run
+	initial.Status = "succeeded"
+	q.check(q.PutRun(initial))
+	q.check(q.ReleaseRunLease(initial.ID, "engine", 1))
+	r := q.focusRevision("retry", "", 2)
+	q.check(q.PutRun(r))
+	q.check(q.TryAcquireRunLease(r.ID, "worker", 0, time.Minute))
+	r, _ = q.RunState(r.ID)
+	r.Status = "failed"
+	q.check(q.PutRunSettlement(r))
+	latest, _ := q.RunState(r.ID)
+	if _, err := q.WindowsRetryHistory(r.ID, latest.Revision); !errors.Is(err, errWindowsExit) {
+		t.Fatal("accepted active lease", err)
+	}
+	q.check(q.ReleaseRunLease(r.ID, "worker", latest.Generation))
+	if _, err := q.WindowsRetryHistory(r.ID, latest.Revision-1); !errors.Is(err, ErrRunDecisionStale) {
+		t.Fatal("accepted stale retry", err)
+	}
+	_, err := q.WindowsRetryHistory(r.ID, latest.Revision)
+	q.check(err)
+	n := latest.Nodes["requirement"]
+	n.Status, n.Attempt = "failed", 2
+	q.check(q.PutRun(latest))
+	if _, err := q.WindowsRetryHistory(r.ID, latest.Revision+1); !errors.Is(err, errWindowsExit) {
+		t.Fatal("accepted missing previous attempt", err)
+	}
+}

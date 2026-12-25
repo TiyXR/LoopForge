@@ -614,3 +614,19 @@ test('focus cancellation is bound to the active revision and only requests a sto
   focusedRun(app,{status:'running',nodes});
   assert.equal(get('[data-cancel-run]').disabled,true);
 });
+
+test('a pending reset does not inherit the previous attempt evidence until history is selected',async t=>{
+  const {app,get,set}=await setupRoles(t);
+  const {nodes}=renderRoleFailure(app,4);
+  Object.assign(nodes['step-4'],{status:'pending',error:''});
+  focusedRun(app,{status:'running',nodes});
+  const panel=()=>get('[data-windows-focus]');
+  assert.equal(get('[data-focus-attempt]').value,'0');
+  assert.match(panel().textContent,/待执行/);
+  assert.doesNotMatch(panel().textContent,/已核实读取|test-5|999999999999|测试退出码0/);
+  set('[data-focus-attempt]','5','change');
+  assert.match(get('[data-focus-attempt]').selectedOptions[0].textContent,/历史/);
+  assert.match(panel().textContent,/已核实读取/);
+  assert.match(panel().textContent,/test-5/);
+  assert.match(panel().textContent,/测试退出码0/);
+});

@@ -30,6 +30,7 @@ import (
 // 每仓库串行锁）。issues 领域经注入的指针发起 clarify。
 type streamHandlers struct {
 	*deps
+	runObservers    stdsync.Map // Run ID -> one workbench stream eligible for automatic recovery
 	clarifyMu       stdsync.Mutex
 	clarifyCancels  map[string]context.CancelFunc
 	clarifyRepoMu   stdsync.Mutex
@@ -38,6 +39,17 @@ type streamHandlers struct {
 	clarifyRun      clarifyExecFunc
 	// predecessor closes when the process this one took over from exits.
 	predecessor <-chan struct{}
+}
+
+// Share only the fallback decision. Every visitor keeps the existing
+// authenticated stream and receives their own authoritative responses.
+func (h *streamHandlers) observeWorkbenchRun(c *gin.Context, id string) func() {
+	if _, present := h.runObservers.LoadOrStore(id, true); present {
+		c.Header("X-LoopForge-Run-Observer", "follower")
+		return func() {}
+	}
+	c.Header("X-LoopForge-Run-Observer", "leader")
+	return func() { h.runObservers.Delete(id) }
 }
 
 func (h *streamHandlers) streamRun(c *gin.Context) {
@@ -50,6 +62,9 @@ func (h *streamHandlers) streamRun(c *gin.Context) {
 		return
 	}
 	defer cancel()
+	if c.GetHeader("X-LoopForge-Watch") == "1" {
+		defer h.observeWorkbenchRun(c, runID)()
+	}
 	c.Header("Content-Type", "text/event-stream")
 	c.Header("Cache-Control", "no-cache, no-transform")
 	c.Header("Connection", "keep-alive")
