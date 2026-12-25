@@ -51,22 +51,31 @@ func (t *windowsTurn) roleTool(event, kind, id, tool string, item windowsSearchI
 		at = time.Now().UTC()
 	}
 	observation := domain.WindowsCodexSearch{Action: item.Action.Type, At: at, CallSHA256: WorkspaceContentSHA(item.CallID)}
-	if slices.ContainsFunc(r.searches, func(s domain.WindowsCodexSearch) bool { return s.CallSHA256 == observation.CallSHA256 }) {
+	if r.calls == nil {
+		r.calls = make(map[string]bool)
+	}
+	if r.calls[observation.CallSHA256] {
 		return windowsEventOrder
 	}
+	r.calls[observation.CallSHA256] = true
 	switch item.Action.Type {
 	case "search":
-		query := strings.TrimSpace(item.Query)
-		if query == "" {
-			query = strings.TrimSpace(item.Action.Query)
+		// The top-level query may be a display label for a batch.
+		queries := item.Action.Queries
+		if len(queries) == 0 {
+			queries = []string{item.Action.Query}
+			if strings.TrimSpace(queries[0]) == "" {
+				queries[0] = item.Query
+			}
 		}
-		if query == "" {
-			query = strings.TrimSpace(strings.Join(item.Action.Queries, "\n"))
+		for _, q := range queries {
+			if strings.TrimSpace(q) == "" {
+				return windowsInvalidFrame
+			}
+			observation.QuerySHA256 = append(observation.QuerySHA256, WorkspaceContentSHA(strings.TrimSpace(q)))
 		}
-		if query == "" {
-			return windowsInvalidFrame
-		}
-		observation.QuerySHA256 = WorkspaceContentSHA(query)
+		// A list of search hits is not a visit. Do not forward those URLs.
+		item.Results = nil
 	case "open_page", "find_in_page":
 	case "other":
 		// 0.179.0 can emit an additional unclassified action. It does

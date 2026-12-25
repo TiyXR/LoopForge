@@ -21,6 +21,7 @@ type windowsRoleTurn struct {
 	path, instructions, answer string
 	required                   []string
 	tools                      map[string]string
+	calls                      map[string]bool
 	searches                   []domain.WindowsCodexSearch
 	used                       bool
 }
@@ -85,6 +86,7 @@ func (r *windowsRoleTurn) acceptAnswer(raw, decision, reason string) error {
 		Role, Summary, RuleVersion string
 		RoleVersion                int
 		Decision                   *string
+		SearchQueries              []string
 		Sources                    []struct{ URL string }
 	}
 	if len(raw) > domain.MaxInlineRunnerArtifactBytes || json.Unmarshal([]byte(raw), &result) != nil ||
@@ -120,14 +122,12 @@ func (r *windowsRoleTurn) acceptAnswer(raw, decision, reason string) error {
 			if result.Decision == nil || !slices.Contains([]string{"reuse", "configure", "implement"}, *result.Decision) {
 				return errWindowsGate
 			}
-			if len(result.Sources) == 0 || !slices.ContainsFunc(r.searches, func(s domain.WindowsCodexSearch) bool { return s.Action == "search" && s.QuerySHA256 != "" }) {
-				return windowsMissingResearch
-			}
+			var urls []string
 			for _, source := range result.Sources {
-				digest := domain.WindowsCodexSourceSHA256(source.URL)
-				if digest == "" || !slices.ContainsFunc(r.searches, func(s domain.WindowsCodexSearch) bool { return slices.Contains(s.SourceSHA256, digest) }) {
-					return windowsMissingResearch
-				}
+				urls = append(urls, source.URL)
+			}
+			if !domain.VerifiedWindowsResearch(r.searches, result.SearchQueries, urls) {
+				return windowsMissingResearch
 			}
 		}
 	}

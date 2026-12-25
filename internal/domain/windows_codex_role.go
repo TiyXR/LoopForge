@@ -38,7 +38,7 @@ func FreezeWindowsCodexRole(t RunnerTask, key, ruleVersion, schema string) (Wind
 	}
 	s, a, ex := inv.WindowsCodex, inv.Agent, inv.Executor
 	if s.MaterialPath != "" || s.MaterialSHA256 != "" || s.NodeID != t.NodeID || s.GateResultPath != inv.GateResultPath ||
-		s.CLIVersion != WindowsCodexVersion || s.AuthMode != RuntimeAuthLocal || t.RunnerID != "" && t.RunnerID != s.RunnerID ||
+		s.CLIVersion != WindowsCodexVersion || s.AuthMode != RuntimeAuthLocal || t.RunnerID != s.RunnerID ||
 		s.ProjectID == "" || s.ProjectID != a.ProjectID || a.Shared || s.RunnerID == "" || a.ExecutionRunnerID != s.RunnerID ||
 		a.ID == "" || a.ID != s.AgentID || a.Version < 1 || a.Version != s.AgentVersion || ContentHash(a.Prompt) != s.AgentPromptHash ||
 		ex.ID != "codex" || ex.Kind != "codex" || ex.Protocol != "jsonl" || ex.Binary != "" || len(ex.Args) != 0 ||
@@ -107,8 +107,45 @@ type WindowsCodexSearch struct {
 	Action       string    `json:"action"`
 	At           time.Time `json:"at"`
 	CallSHA256   string    `json:"callSHA256"`
-	QuerySHA256  string    `json:"querySHA256,omitempty"`
+	QuerySHA256  []string  `json:"querySHA256,omitempty"`
 	SourceSHA256 []string  `json:"sourceSHA256,omitempty"`
+}
+
+// Match reported public queries and citations to completed calls from one
+// attempt. Search listings alone do not demonstrate access to a page.
+func VerifiedWindowsResearch(events []WindowsCodexSearch, queries, sources []string) bool {
+	if len(queries) == 0 || len(sources) == 0 {
+		return false
+	}
+	searched, visited := map[string]bool{}, map[string]bool{}
+	for _, e := range events {
+		if e.CallSHA256 == "" || e.At.IsZero() {
+			return false
+		}
+		switch e.Action {
+		case "search":
+			for _, q := range e.QuerySHA256 {
+				searched[q] = true
+			}
+		case "open_page", "find_in_page":
+			for _, page := range e.SourceSHA256 {
+				visited[page] = true
+			}
+		}
+	}
+	for _, q := range queries {
+		q = strings.TrimSpace(q)
+		if q == "" || !searched[windowsDigest(q)] {
+			return false
+		}
+	}
+	for _, raw := range sources {
+		digest := WindowsCodexSourceSHA256(raw)
+		if digest == "" || !visited[digest] {
+			return false
+		}
+	}
+	return true
 }
 
 // The page returned by the tool can be cited with an additional fragment.

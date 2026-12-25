@@ -58,6 +58,7 @@ func TestWindowsCodexRoleBinding(t *testing.T) {
 	for name, change := range map[string]func(*domain.RunnerTask){
 		"task":         func(task *domain.RunnerTask) { task.ID += "2" },
 		"machine":      func(task *domain.RunnerTask) { task.RunnerID = "other" },
+		"no-machine":   func(task *domain.RunnerTask) { task.RunnerID = "" },
 		"brief":        func(task *domain.RunnerTask) { task.Prompt += " extra" },
 		"prompt":       func(task *domain.RunnerTask) { task.Invocation.Agent.Prompt += " extra" },
 		"version":      func(task *domain.RunnerTask) { task.Invocation.Agent.Version++ },
@@ -114,7 +115,7 @@ func roleAnswer(role, extra string) string {
 	return `{"role":"` + role + `","roleVersion":7,"ruleVersion":"` + roleRuleSource + `","summary":"简报"` + extra + "}"
 }
 
-const roleDesignExtra = `,"decision":"reuse","sources":[{"url":"https://example.org/doc#api"}],"searchQueries":["paraphrased query"]`
+const roleDesignExtra = `,"decision":"reuse","sources":[{"url":"https://example.org/doc#api"}],"searchQueries":["private query"]`
 
 func simulateRoleTurn(t *testing.T, role windowsRoleTurn, events, answer string, exit int) *windowsTurn {
 	t.Helper()
@@ -180,7 +181,7 @@ func TestWindowsCodexRoleHandoff(t *testing.T) {
 			}
 			if tc.key == "design" {
 				searches := turn.role.searches
-				if len(searches) != 2 || searches[0].At.IsZero() || searches[0].QuerySHA256 != WorkspaceContentSHA("private query") ||
+				if len(searches) != 2 || searches[0].At.IsZero() || !slices.Equal(searches[0].QuerySHA256, []string{WorkspaceContentSHA("private query")}) ||
 					!slices.Contains(searches[1].SourceSHA256, WorkspaceContentSHA("https://example.org/doc")) {
 					t.Fatal("lost typed research evidence")
 				}
@@ -219,6 +220,15 @@ func TestWindowsCodexRoleEvidence(t *testing.T) {
 	}
 	valid := roleAnswer("design", roleDesignExtra)
 	const events = roleSearchEvents + roleGateEvents
+	const hit = `"action":{"type":"search"},"results":[{"url":"https://example.org/doc"}]`
+	listed := strings.Replace(events, `"action":{"type":"search"}`, hit, 1)
+	batch := strings.Replace(events, `"action":{"type":"search"}`, `"action":{"type":"search","queries":["first","second"]}`, 1)
+	t.Run("grouped-queries", func(t *testing.T) {
+		answer := strings.Replace(valid, `"private query"`, `"first","second"`, 1)
+		if _, err := simulateRoleTurn(t, *s.role, batch, answer, 0).result(); err != nil {
+			t.Fatal(err)
+		}
+	})
 	for _, tc := range []struct {
 		name, frames, answer string
 		exit                 int
@@ -228,6 +238,12 @@ func TestWindowsCodexRoleEvidence(t *testing.T) {
 		{"missing-query", strings.Replace(events, "private query", "", 1), valid, 0},
 		{"mismatched-call", strings.Replace(events, "c1", "c4", 1), valid, 0},
 		{"repeated-call", strings.ReplaceAll(events, "c3", "c1"), valid, 0},
+		{"reused-unclassified-call", strings.ReplaceAll(events, "c3", "c2"), valid, 0},
+		{"unreported-search", events, strings.Replace(valid, `"private query"`, "", 1), 0},
+		{"invented-query", events, strings.Replace(valid, "private query", "paraphrased query", 1), 0},
+		{"batch-display-label", batch, valid, 0},
+		{"listed-then-404", strings.Replace(listed, `"content":"private page"`, `"error":{"status":404}`, 1), valid, 0},
+		{"listed-only", strings.Replace(listed, `"type":"open_page"`, `"type":"other"`, 1), valid, 0},
 		{"unverified-url", events, strings.Replace(valid, "example.org", "unseen.example", 1), 0},
 		{"error-response", strings.Replace(events, `"content":"private page"`, `"error":{"status":404}`, 1), valid, 0},
 		{"duplicate-gate", events + roleGateEvents, valid, 0},
