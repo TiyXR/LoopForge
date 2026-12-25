@@ -149,8 +149,13 @@ func TestWindowsDesignRejectEvidence(t *testing.T) {
 			ev := &f.Design.Events[4]
 			ev.Data = strings.Replace(ev.Data, f.Run.Artifacts[1].SHA256, "fake", 1)
 		},
-		"no-probe":   func(f *windowsDesignCase) { f.Design.Events = f.Design.Events[2:] },
-		"probe-only": func(f *windowsDesignCase) { f.Design.Events = append(f.Design.Events[:2], f.Design.Events[4]) },
+		"no-probe":            func(f *windowsDesignCase) { f.Design.Events = f.Design.Events[2:] },
+		"probe-only":          func(f *windowsDesignCase) { f.Design.Events = append(f.Design.Events[:2], f.Design.Events[4]) },
+		"canceled-completion": func(f *windowsDesignCase) { f.Design.Task.DesiredState = "cancel" },
+		"wrong-pid": func(f *windowsDesignCase) {
+			ev := &f.Design.Events[3]
+			ev.Data = strings.Replace(ev.Data, `"pid":5`, `"pid":9`, 1)
+		},
 		"wrong-stage": func(f *windowsDesignCase) {
 			ev := &f.Design.Events[1]
 			ev.Data = strings.Replace(ev.Data, "isolation", "codex", 1)
@@ -246,6 +251,35 @@ func TestWindowsDesignReboundInputs(t *testing.T) {
 				t.Fatal("accepted changed role")
 			}
 		})
+	}
+}
+
+func TestWindowsDesignMinimalHandoff(t *testing.T) {
+	f := designCase(t, designTestRequirement, designTestOutput)
+	for _, e := range []domain.WindowsRoleEvidence{f.Requirements, f.Design} {
+		task := e.Task
+		node := f.Run.Nodes[task.NodeID]
+		node.Status = "running"
+		if err := f.CheckRole(task); err != nil {
+			t.Fatal(err)
+		}
+		inv := *task.Invocation
+		task.Invocation = &inv
+		inv.Inputs = append(inv.Inputs, f.Design.Task.Invocation.Inputs[0])
+		binding, err := domain.FreezeWindowsCodexRole(task, inv.WindowsRole.Key, designTestRule, inv.WindowsRole.Schema)
+		if err != nil {
+			t.Fatal(err)
+		}
+		inv.WindowsRole = &binding
+		if f.CheckRole(task) == nil {
+			t.Fatal("unrelated input accepted")
+		}
+		node.Status = "succeeded"
+	}
+	f.Run.Nodes["n1"].Status = "running"
+	f.Run.Artifacts[0].Stale = true
+	if f.CheckRole(f.Design.Task) == nil {
+		t.Fatal("stale requirement accepted")
 	}
 }
 

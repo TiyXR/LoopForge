@@ -326,12 +326,49 @@ func TestWindowsRoleQueueExpiredStart(t *testing.T) {
 	task := q.next("requirement")
 	q.check(q.enqueue(task))
 	now := time.Now().UTC()
-	_, ok, err := q.ClaimRunnerTask("pc", []string{"codex"}, now, time.Second)
+	leased, ok, err := q.ClaimRunnerTask("pc", []string{"codex"}, now, time.Second)
 	q.check(err)
 	if !ok {
 		t.Fatal("missing initial lease")
 	}
-	q.rejectStart(task.ID, now.Add(time.Second))
+	if _, err := q.RenewRunnerTaskLease(task.ID, "pc", time.Minute, *leased.LeaseUntil); err != ErrRunnerTaskLeaseLost {
+		t.Fatalf("expired lease renewal: %v", err)
+	}
+	q.rejectStart(task.ID, leased.LeaseUntil.Add(time.Second))
+}
+
+func TestWindowsRoleQueueDelayedStart(t *testing.T) {
+	q := newWindowsQueue(t)
+	task := q.next("requirement")
+	q.check(q.enqueue(task))
+	// Simulate a Start that entered before expiry but only acquired its
+	// database lock after the deadline. No wall-clock sleep is needed.
+	entered := time.Now().UTC().Add(-3 * time.Second)
+	leased, ok, err := q.ClaimRunnerTask("pc", []string{"codex"}, entered, 2*time.Second)
+	q.check(err)
+	if !ok || leased.LeaseUntil == nil || !leased.LeaseUntil.After(time.Now()) {
+		t.Fatal("missing or already expired initial lease")
+	}
+	q.check(q.DB.Model(&runnerTaskRow{}).Where("id = ?", task.ID).Update("lease_until", entered.Add(2*time.Second)).Error)
+	if _, err := q.RenewRunnerTaskLease(task.ID, "pc", time.Minute, entered.Add(time.Second)); err != ErrRunnerTaskLeaseLost {
+		t.Fatalf("late renewal with a stale timestamp: %v", err)
+	}
+	q.rejectStart(task.ID, entered.Add(time.Second))
+}
+
+func TestWindowsRoleQueueTimelyRenewal(t *testing.T) {
+	q := newWindowsQueue(t)
+	task := q.next("requirement")
+	q.check(q.enqueue(task))
+	now := time.Now().UTC()
+	_, ok, err := q.ClaimRunnerTask("pc", []string{"codex"}, now, 2*time.Second)
+	q.check(err)
+	if !ok {
+		t.Fatal("missing initial lease")
+	}
+	_, err = q.RenewRunnerTaskLease(task.ID, "pc", time.Minute, now.Add(time.Second))
+	q.check(err)
+	q.check(q.StartRunnerTask(task.ID, "pc", now.Add(3*time.Second)))
 }
 
 func TestWindowsRoleQueueAttempt(t *testing.T) {

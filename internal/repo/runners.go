@@ -821,6 +821,14 @@ func (r *RunnersRepo) ClaimRunnerTask(runnerID string, providers []string, now t
 				return failQueuedTask(tx, task, err, now)
 			}
 		}
+		if windowsRoleTask(task) {
+			if current := time.Now().UTC(); current.After(now) {
+				now = current
+			}
+			if leaseTTL <= 0 {
+				return ErrRunnerTaskLeaseLost
+			}
+		}
 		until := now.Add(leaseTTL)
 		res := tx.Model(&runnerTaskRow{}).
 			Where("id = ? AND status = ?", task.ID, domain.RunnerTaskQueued).
@@ -903,6 +911,12 @@ func (r *RunnersRepo) RenewRunnerTaskLease(id, runnerID string, ttl time.Duratio
 	err := r.DB.Transaction(func(tx *gorm.DB) error {
 		row, ok := r.takeRunnerTaskForLease(tx, id, runnerID)
 		if !ok {
+			return ErrRunnerTaskLeaseLost
+		}
+		// A delayed heartbeat cannot revive an unstarted role lease while
+		// waiting for the periodic expiry scan. Running jobs keep their
+		// normal heartbeat and cancellation behavior.
+		if row.Status == domain.RunnerTaskLeased && !windowsLeaseCurrent(row.LeaseUntil, now) && windowsRoleTask(runnerTaskFromRow(row)) {
 			return ErrRunnerTaskLeaseLost
 		}
 		if err := tx.Model(&runnerTaskRow{}).Where("id = ?", id).Updates(map[string]any{

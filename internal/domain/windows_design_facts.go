@@ -70,7 +70,21 @@ func (f WindowsDesignFacts) CheckRole(task RunnerTask) error {
 	if f.Run.Status != "running" || f.Run.CancelRequested || f.Run.PauseRequested {
 		return errWindowsRole
 	}
-	return f.checkInvocation(flow, task, "running")
+	if err := f.checkInvocation(flow, task, "running"); err != nil {
+		return err
+	}
+	// Design only sees the current requirement, never an older attempt or
+	// unrelated artifacts. Check it here as well as when archiving the result.
+	if task.NodeID == flow.Design {
+		req, err := f.requirements(flow)
+		if err != nil {
+			return err
+		}
+		if !matchesWindowsInputs(task.Invocation.Inputs, req) {
+			return errDesignScope
+		}
+	}
+	return nil
 }
 
 func (f WindowsDesignFacts) checkInvocation(flow WindowsDesignFlow, task RunnerTask, status string) error {
@@ -78,6 +92,7 @@ func (f WindowsDesignFacts) checkInvocation(flow WindowsDesignFlow, task RunnerT
 	base := ctx.WindowsCodex
 	if inv == nil || inv.WindowsRole == nil || inv.WindowsCodex == nil || base == nil ||
 		node == nil || node.Status != status || (node.Error != "" && (status != "running" || node.Attempt < 2)) || node.RecoveryState != "" ||
+		task.NodeID == flow.Requirements && len(inv.Inputs) != 0 ||
 		node.NodeID != task.NodeID || node.Attempt < 1 || node.Attempt != inv.NodeAttempt ||
 		task.Provider != "codex" || task.RunID != f.Run.ID || task.RunnerID != ctx.ExecutionRunnerID ||
 		!ctx.WorkflowRunnerPinned || ctx.ResponsibleUserID <= 0 || base.OwnerUserID != ctx.ResponsibleUserID ||
@@ -190,7 +205,7 @@ func (f WindowsDesignFacts) verifyResult(flow WindowsDesignFlow, e WindowsRoleEv
 	n, inv, out := f.Run.Nodes[t.NodeID], t.Invocation, t.Outputs
 	contract := inv.Agent.ArtifactOutputs[0]
 	var gate GateResult
-	if t.Status != RunnerTaskSuccess || t.ExitCode == nil || *t.ExitCode != 0 || t.Error != "" || out == nil ||
+	if t.Status != RunnerTaskSuccess || t.DesiredState != "" || t.ExitCode == nil || *t.ExitCode != 0 || t.Error != "" || out == nil ||
 		t.StartedAt == nil || t.CompletedAt == nil || t.CompletedAt.Before(*t.StartedAt) ||
 		len(out.Files) != 2 || len(out.FileErrors)+len(out.TooLarge) != 0 || out.RecoveryState != "" ||
 		n.GateResult == nil || !n.GateResult.MatchesWindowsCodexResult(t.Result) ||
@@ -211,6 +226,7 @@ func (e WindowsRoleEvidence) completion(a Artifact) ([]WindowsCodexSearch, error
 	step := 0
 	stages := [...]string{"isolation", "isolation", "codex", "codex"}
 	var started, ended time.Time
+	var pid int
 	var searches []WindowsCodexSearch
 	for _, record := range e.Events {
 		if record.Type != "observation" {
@@ -221,6 +237,7 @@ func (e WindowsRoleEvidence) completion(a Artifact) ([]WindowsCodexSearch, error
 			Timestamp                                   time.Time
 			Attributes                                  struct {
 				WindowsStage                                                 string
+				PID                                                          int
 				ExitCode                                                     *int
 				OutputIncomplete                                             bool
 				Role, RoleSHA256, SchemaSHA256, ArtifactSHA256, GateDecision string
@@ -244,12 +261,12 @@ func (e WindowsRoleEvidence) completion(a Artifact) ([]WindowsCodexSearch, error
 				return nil, errDesignEvidence
 			}
 			if step%2 == 0 {
-				if event.Name != "process.started" || event.Phase != "start" {
+				if event.Name != "process.started" || event.Phase != "start" || v.PID <= 0 || event.Timestamp.Before(ended) {
 					return nil, errDesignEvidence
 				}
-				started = event.Timestamp
+				started, pid = event.Timestamp, v.PID
 			} else {
-				if event.Name != "process.finished" || event.Phase != "finish" || v.ExitCode == nil || *v.ExitCode != 0 || v.OutputIncomplete || event.Timestamp.Before(started) {
+				if event.Name != "process.finished" || event.Phase != "finish" || v.PID != pid || v.ExitCode == nil || *v.ExitCode != 0 || v.OutputIncomplete || event.Timestamp.Before(started) {
 					return nil, errDesignEvidence
 				}
 				ended = event.Timestamp

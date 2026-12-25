@@ -112,7 +112,7 @@ func (f *windowsDesignCase) complete(t *testing.T, i int, raw string) domain.Win
 	var events []domain.RunnerTaskEvent
 	for _, stage := range []string{"isolation", "codex"} {
 		for _, p := range []struct{ name, phase string }{{"process.started", "start"}, {"process.finished", "finish"}} {
-			raw, _ := json.Marshal(domain.TelemetryEvent{Name: p.name, Phase: p.phase, Category: "process", Timestamp: now, Attributes: map[string]any{"windowsStage": stage, "exitCode": 0}})
+			raw, _ := json.Marshal(domain.TelemetryEvent{Name: p.name, Phase: p.phase, Category: "process", Timestamp: now, Attributes: map[string]any{"windowsStage": stage, "pid": len(stage), "exitCode": 0}})
 			events = append(events, domain.RunnerTaskEvent{Seq: int64(len(events) + 1), Type: "observation", Data: string(raw)})
 		}
 	}

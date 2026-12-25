@@ -36,8 +36,14 @@ func (r *RunsRepo) WindowsDesignFacts(runID string) (domain.WindowsDesignFacts, 
 	return facts, err
 }
 
+// The caller timestamp may precede a database lock wait. Both the request
+// time and the actual validation time must still be inside the lease.
+func windowsLeaseCurrent(until *time.Time, now time.Time) bool {
+	return until != nil && until.After(now) && until.After(time.Now())
+}
+
 func checkWindowsRoleDispatch(tx *gorm.DB, row runRow, task domain.RunnerTask, now time.Time) error {
-	if row.OwnerInstanceID == "" || row.Generation <= 0 || row.LeaseUntil == nil || !row.LeaseUntil.After(now) {
+	if row.OwnerInstanceID == "" || row.Generation <= 0 || !windowsLeaseCurrent(row.LeaseUntil, now) {
 		return ErrRunLeaseLost
 	}
 	if task.StartedAt != nil || task.CompletedAt != nil || task.DesiredState != "" || task.Invocation == nil || task.Invocation.WindowsRole == nil {
@@ -49,7 +55,7 @@ func checkWindowsRoleDispatch(tx *gorm.DB, row runRow, task domain.RunnerTask, n
 			return ErrRunnerTaskNotClaimable
 		}
 	case domain.RunnerTaskLeased:
-		if task.Attempt != 1 || task.LeaseOwner != task.RunnerID || task.LeaseUntil == nil || !task.LeaseUntil.After(now) {
+		if task.Attempt != 1 || task.LeaseOwner != task.RunnerID || !windowsLeaseCurrent(task.LeaseUntil, now) {
 			return ErrRunnerTaskLeaseLost
 		}
 	default:
@@ -58,6 +64,9 @@ func checkWindowsRoleDispatch(tx *gorm.DB, row runRow, task domain.RunnerTask, n
 	facts, err := loadWindowsDesignFacts(tx, row, &task)
 	if err != nil {
 		return err
+	}
+	if !windowsLeaseCurrent(row.LeaseUntil, now) || task.Status == domain.RunnerTaskLeased && !windowsLeaseCurrent(task.LeaseUntil, now) {
+		return ErrRunnerTaskLeaseLost
 	}
 	key := task.Invocation.WindowsRole.Key
 	if key == "development" {
