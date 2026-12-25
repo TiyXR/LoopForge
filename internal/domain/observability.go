@@ -25,6 +25,10 @@ type TelemetrySource struct {
 
 // TelemetryContext correlates all three platform layers plus product context.
 type TelemetryContext struct {
+	// Only the interactive run handler supplies the actor. A project owner
+	// default or background dispatch is not a manual machine selection.
+	ManualRunUserID int64                  `json:"-"`
+	WindowsCodex    *WindowsCodexSelection `json:"windowsCodex,omitempty"`
 	// Language is pinned when the run starts so retries and child runs use the same language.
 	Language        string `json:"language,omitempty"`
 	ExecutionPinned bool   `json:"executionPinned,omitempty"`

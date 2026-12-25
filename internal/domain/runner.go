@@ -119,7 +119,7 @@ func (r Runner) SupportsCLISettings() bool {
 }
 
 func (r Runner) SupportsConversationCLI() bool {
-	return versionAtLeast(r.RunnerVersion, RunnerVersionConversationCLI)
+	return !r.IsWindows() && versionAtLeast(r.RunnerVersion, RunnerVersionConversationCLI)
 }
 
 // SupportsNativeSandbox checks the isolation driver against the Runner's OS
@@ -147,6 +147,9 @@ const RunnerVersionDefaultSelection = RunnerVersionConversationWorkspace
 // default execution machine, or returns "" when it can. The runners page
 // disables「设为默认」with the same rules.
 func (r Runner) DefaultSelectionBlocker() string {
+	if r.IsWindows() {
+		return "Windows 个人机器仅支持在单节点 LOOP 中手动指定"
+	}
 	if r.Status != RunnerStatusOnline {
 		return "机器离线，不能设为默认执行机器，请先在该机器上启动执行机器服务"
 	}
@@ -247,13 +250,13 @@ func (r Runner) ValidatePrivilegedSandboxVersion(profile SandboxProfile) error {
 }
 
 func (r Runner) SupportsPrivilegedSandboxSettings() bool {
-	return versionAtLeast(r.RunnerVersion, RunnerVersionPrivilegedSandbox)
+	return !r.IsWindows() && versionAtLeast(r.RunnerVersion, RunnerVersionPrivilegedSandbox)
 }
 
 const RunnerVersionWorkspaceRootSettings = "0.13.3"
 
 func (r Runner) SupportsWorkspaceRootSettings() bool {
-	return versionAtLeast(r.RunnerVersion, RunnerVersionWorkspaceRootSettings)
+	return !r.IsWindows() && versionAtLeast(r.RunnerVersion, RunnerVersionWorkspaceRootSettings)
 }
 
 const RunnerVersionDockerSandboxLimits = "0.12.6"
@@ -475,6 +478,9 @@ func versionAtLeast(have, want string) bool {
 // does not target it explicitly.
 func (r Runner) SupportsProvider(provider string) bool {
 	provider = strings.TrimSpace(provider)
+	if r.IsWindows() {
+		return provider == "codex" && r.WindowsCodexReady()
+	}
 	if provider == "" {
 		return false
 	}
@@ -762,6 +768,7 @@ func publicRunnerRepository(repository RunnerRepository) RunnerRepository {
 // credentials are included only when the runtime selects personal credentials
 // and are scrubbed from durable storage when the task finishes.
 type RunnerInvocation struct {
+	WindowsCodex    *WindowsCodexSelection  `json:"windowsCodex,omitempty"`
 	ArchivedFiles   []WorkspaceArtifactFile `json:"archivedFiles,omitempty"`
 	RunID           string                  `json:"runId,omitempty"`
 	NodeID          string                  `json:"nodeId,omitempty"`

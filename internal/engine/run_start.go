@@ -185,6 +185,9 @@ func (e *Engine) startWorkflowDefinitionSeeded(ctx context.Context, wf domain.Wo
 		}
 	}
 	autoAssign := e.selectSOPExecutionTarget(&executionContext, !workspace)
+	if err := e.selectWindowsCodex(wf, &executionContext, repositories); err != nil {
+		return domain.Run{}, err
+	}
 	if len(wf.ProjectCredentialIDs) > 0 {
 		if _, err := e.ResolveRunProjectCredentialEnv(context.Background(), domain.Run{WorkflowSnapshot: wf, ExecutionContext: executionContext}); err != nil {
 			return domain.Run{}, err
@@ -213,9 +216,9 @@ func (e *Engine) startWorkflowDefinitionSeeded(ctx context.Context, wf domain.Wo
 	if err != nil {
 		return domain.Run{}, err
 	}
-	if executionContext.WorkflowRunnerPinned && profile.Driver != domain.SandboxDriverDocker {
+	if executionContext.WorkflowRunnerPinned {
 		runner, _ := e.repo.Runner(executionContext.ExecutionRunnerID)
-		if !runner.SupportsNativeSandbox(profile.Driver) {
+		if !runnerSupportsProfile(runner, executionContext, profile) {
 			return domain.Run{}, apperr.Newf(apperr.Conflict, "绑定的执行机器不支持沙箱「%s」", profile.ID)
 		}
 	}

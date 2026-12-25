@@ -112,6 +112,9 @@ func DefaultStatePath() (string, error) {
 }
 
 func New(cfg Config) (*Daemon, error) {
+	if windowsRunner {
+		cfg.MaxConcurrency, cfg.DisableAutoUpdate, cfg.ManagedCLIRoot = 1, true, ""
+	}
 	cfg.ManagedCLIRoot = strings.TrimSpace(cfg.ManagedCLIRoot)
 	cfg.ServerURL = trimTrailingSlash(cfg.ServerURL)
 	if cfg.ServerURL == "" {
@@ -367,8 +370,8 @@ func (d *Daemon) registerLocked(ctx context.Context, runnerID string) error {
 		Version:                runnerVersion,
 		Labels:                 d.cfg.Labels,
 		MaxConcurrency:         d.cfg.MaxConcurrency,
-		Runtimes:               d.currentRuntimes(),
-		NativeSandboxAvailable: runtime.NativeSandboxAvailable(domain.SandboxDriverNative),
+		Runtimes:               d.reportedRuntimes(),
+		NativeSandboxAvailable: !windowsRunner && runtime.NativeSandboxAvailable(domain.SandboxDriverNative),
 	})
 	if err != nil {
 		return fmt.Errorf("register: %w", err)
@@ -376,6 +379,9 @@ func (d *Daemon) registerLocked(ctx context.Context, runnerID string) error {
 	d.client.SetSession(resp.SessionToken)
 	d.applyRunLimit(resp.RunLimit)
 	if err := d.saveState(daemonState{RunnerID: resp.RunnerID, ServerURL: d.cfg.ServerURL, SessionToken: resp.SessionToken, ExpiresAt: resp.ExpiresAt}); err != nil {
+		if windowsRunner {
+			return fmt.Errorf("persist runner state: %w", err)
+		}
 		log.Printf("warning: persist runner state: %v", err)
 	}
 	log.Printf("registered as %s (session expires %s, concurrency=%d)", resp.RunnerID, resp.ExpiresAt.Format(time.RFC3339), d.taskConcurrency())
@@ -429,9 +435,24 @@ func (d *Daemon) currentRuntimes() []domain.RunnerRuntime {
 	return append([]domain.RunnerRuntime(nil), d.runtimes...)
 }
 
+// Keep local installation paths (including Windows account names) local.
+func (d *Daemon) reportedRuntimes() []domain.RunnerRuntime {
+	runtimes := d.currentRuntimes()
+	if windowsRunner {
+		for i := range runtimes {
+			runtimes[i].BinaryPath = filepath.Base(runtimes[i].BinaryPath)
+		}
+	}
+	return runtimes
+}
+
 func (d *Daemon) availableProviders() []string {
+	runtimes := d.currentRuntimes()
+	if windowsRunner && (len(runtimes) != 1 || !runtimes[0].WindowsCodexReady()) {
+		return nil
+	}
 	providers := make([]string, 0)
-	for _, rt := range d.currentRuntimes() {
+	for _, rt := range runtimes {
 		if rt.Status != domain.RuntimeStatusDisabled {
 			providers = append(providers, rt.Provider)
 		}
@@ -506,8 +527,8 @@ func (d *Daemon) heartbeat(ctx context.Context) {
 		Status:                 "idle",
 		RunningTasks:           int(atomic.LoadInt32(&d.running)),
 		Version:                runnerVersion,
-		Runtimes:               d.currentRuntimes(),
-		NativeSandboxAvailable: runtime.NativeSandboxAvailable(domain.SandboxDriverNative),
+		Runtimes:               d.reportedRuntimes(),
+		NativeSandboxAvailable: !windowsRunner && runtime.NativeSandboxAvailable(domain.SandboxDriverNative),
 	}
 	if !d.awaitingRunLimit.Load() {
 		concurrency := d.taskConcurrency()
@@ -541,6 +562,10 @@ func (d *Daemon) heartbeat(ctx context.Context) {
 // applyRunLimit returns whether to report a newly confirmed capacity. Legacy
 // servers ignore capacity reports, so a rollback needs no extra heartbeat.
 func (d *Daemon) applyRunLimit(limit *int) bool {
+	if windowsRunner && (limit == nil || *limit != 1) {
+		one := 1
+		limit = &one
+	}
 	if limit != nil && *limit < 0 {
 		return false
 	}
@@ -682,6 +707,16 @@ func (d *Daemon) claimTaskUncoordinated(ctx context.Context, providers []string,
 func (d *Daemon) executeTask(ctx context.Context, task domain.RunnerTask) {
 	defer atomic.AddInt32(&d.running, -1)
 	defer d.releaseManagedTask(task.ID)
+	if windowsRunner {
+		if err := task.CheckWindowsCodexTask(d.runnerID(), d.currentRuntimes()); err != nil {
+			completeCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			defer cancel()
+			if err := d.reportTaskCompletion(completeCtx, task.ID, CompleteRequest{Status: domain.RunnerTaskFailed, Error: err.Error()}); err != nil {
+				log.Printf("report rejected Windows task %s: %v", task.ID, err)
+			}
+			return
+		}
+	}
 	// A claim already owns a lease. Keep it alive while waiting for workspace
 	// locks, cloning repositories, creating sandboxes and collecting outputs too.
 	ctx, stopLease := d.keepTaskLease(ctx, task, leaseRenewInterval)
@@ -1727,6 +1762,14 @@ func (d *Daemon) defaultWorkspace(taskID string) string {
 
 // runnerVersion is reported at registration; it matches the module build.
 var runnerVersion = domain.RunnerVersionDockerExit
+
+const windowsRunner = goruntime.GOOS == "windows"
+
+func init() {
+	if windowsRunner {
+		runnerVersion = domain.RunnerVersionWindowsCodex
+	}
+}
 
 // Version returns the runner build version reported at registration.
 func Version() string { return runnerVersion }

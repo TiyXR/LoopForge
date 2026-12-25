@@ -233,6 +233,14 @@ function runnerAuthHTML(runtime,key,busy,shared){
 }
 function runnerRuntimeHTML(runner,runtime,shared){
   const provider=runtime.provider,label=runnerCLILabels[provider];
+  if(runner.os==='windows'){
+    const ready=runner.status==='online'&&runtime.status==='online';
+    const status=ready?lfT('仅支持手动指定的只读 LOOP','Manual read-only LOOPs only'):lfT('已发现，尚不可执行','Detected, execution unavailable');
+    return `<div class="runner-runtime-row ${ready?'':'off'}">
+      <span class="runner-runtime-label"><span class="runner-runtime-name"><b>${label}</b><small>${escapeHTML(runtime.version||runtime.binaryPath||'')}</small></span></span>
+      <span class="runner-auth-fixed">${status}</span>
+    </div>`;
+  }
   const key=`${runner.id}|${provider}`,safeKey=escapeHTML(key);
   const testing=runnerRuntimeTests.has(key),updating=runnerMaintenancePending.has(key);
   const busy=testing||updating||runnerAuthChanges.has(key);
@@ -507,8 +515,8 @@ function renderRunnersView(){
     const name=escapeHTML(r.name||r.id);
     const rename=shared?'':`<button class="runner-card-rename" type="button" data-runner-rename="${escapeHTML(r.id)}" data-i18n-data title="${lfT('重命名','Rename')}" aria-label="${escapeHTML(lfT(`重命名 ${r.name||r.id}`,`Rename ${r.name||r.id}`))}" aria-haspopup="dialog">${huiIcon('edit')}</button>`;
     const settingsItems=[
-      shared?`<span class="runner-limit-label">${runnerConcurrencyLabel(r)}</span>`:runnerRunLimitHTML(r),
-      runnerPrivilegedSandboxHTML(r,!shared)
+      shared||r.os==='windows'?`<span class="runner-limit-label">${runnerConcurrencyLabel(r)}</span>`:runnerRunLimitHTML(r),
+      r.os==='windows'?'':runnerPrivilegedSandboxHTML(r,!shared)
     ].filter(Boolean).join('');
     const toolButtons=[
       shared?'':`<button class="button ghost small" type="button" data-runner-workspace-root="${escapeHTML(r.id)}" aria-haspopup="dialog" ${r.status==='online'?'':'disabled'}>${huiIcon('folder')}<span>${lfT('工作区目录','Workspace root')}</span></button>`,
@@ -718,6 +726,7 @@ function runnerVersionAtLeast(have,want){
 }
 function runnerDefaultBlocker(r){
   if(r.status!=='online')return lfT('机器离线','Runner offline');
+  if(r.os==='windows')return lfT('Windows 个人机器仅支持在单节点 LOOP 中手动指定','Select this Windows machine manually in a single-node LOOP');
   const min=state.minRunnerVersion||'';
   if(min&&!runnerVersionAtLeast(r.runnerVersion,min))return lfT(`执行机器版本 ${r.runnerVersion||'未知'} 过低，需升级至 ${min} 及以上`,`Runner version ${r.runnerVersion||'unknown'} is too old; upgrade to ${min} or later`);
   return '';

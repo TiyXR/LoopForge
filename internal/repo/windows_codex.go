@@ -1,0 +1,110 @@
+package repo
+
+import (
+	"time"
+
+	"agentflow/internal/domain"
+	"gorm.io/gorm"
+)
+
+// Lookup uses the queue transaction's connection. No change to the queue
+// schema or to the meaning of untargeted work for other operating systems.
+func windowsRunner(tx *gorm.DB, id string) (domain.Runner, error) {
+	var row runnerRow
+	if id == "" {
+		return domain.Runner{}, nil
+	}
+	err := tx.Where("id = ? AND os = ?", id, "windows").Limit(1).Find(&row).Error
+	return runnerFromRow(row), err
+}
+
+func (r *RunnersRepo) checkWindowsDispatch(tx *gorm.DB, runner domain.Runner, task domain.RunnerTask) error {
+	if err := runner.CheckWindowsCodexDispatch(task); err != nil {
+		return err
+	}
+	if task.Action == domain.RunnerTaskActionCleanupRun {
+		return nil
+	}
+	s := task.Invocation.WindowsCodex
+	allowed, err := r.canAssignProjectRun(tx, domain.TelemetryContext{
+		ExecutionRunnerID: s.RunnerID, ProjectID: s.ProjectID, ResponsibleUserID: s.OwnerUserID,
+	}, &runner)
+	if err != nil {
+		return err
+	}
+	if !allowed {
+		return ErrRunnerProjectDenied
+	}
+	return nil
+}
+
+// The preflight and lease use the same targeting rules. An actual claim locks
+// the machine row before checking its single slot, including across daemons.
+func (r *RunnersRepo) runnerTaskQueue(tx *gorm.DB, runnerID string, providers []string, lease bool) (*gorm.DB, domain.Runner, error) {
+	lookup := tx
+	if lease {
+		lookup = r.locking(tx)
+	}
+	runner, err := windowsRunner(lookup, runnerID)
+	if err != nil {
+		return nil, runner, err
+	}
+	q := tx.Model(&runnerTaskRow{}).Where("status = ? AND provider IN ?", domain.RunnerTaskQueued, providers)
+	if !runner.IsWindows() {
+		return q.Where("(runner_id = '' OR runner_id = ?)", runnerID), runner, nil
+	}
+	if !runner.WindowsCodexReady() {
+		return q.Where("1 = 0"), runner, nil
+	}
+	busy := tx.Model(&runnerTaskRow{}).Select("id").Where("lease_owner = ? AND status IN ?", runnerID,
+		[]string{domain.RunnerTaskLeased, domain.RunnerTaskRunning})
+	return q.Where("runner_id = ? AND provider = ? AND NOT EXISTS (?)", runnerID, "codex", busy), runner, nil
+}
+
+// A machine may stay connected after losing its sandbox, local login or
+// model. Settle obsolete queued work in the same transaction as the change.
+// A subsequent valid heartbeat must never revive the old dispatch.
+func (r *RunnersRepo) recheckWindowsQueue(tx *gorm.DB, id string, now time.Time) error {
+	runner, err := windowsRunner(tx, id)
+	if err != nil || !runner.IsWindows() {
+		return err
+	}
+	var rows []runnerTaskRow
+	if err := r.locking(tx).Where("runner_id = ? AND status = ?", id, domain.RunnerTaskQueued).Find(&rows).Error; err != nil {
+		return err
+	}
+	for _, row := range rows {
+		task := runnerTaskFromRow(row)
+		if err := r.checkWindowsDispatch(tx, runner, task); err != nil {
+			if err := failQueuedTask(tx, task, err, now); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func failQueuedTask(tx *gorm.DB, task domain.RunnerTask, reason error, now time.Time) error {
+	task.Status, task.Error, task.CompletedAt, task.UpdatedAt = domain.RunnerTaskFailed, reason.Error(), &now, now
+	scrubRunnerTaskCredentials(&task)
+	return tx.Model(&runnerTaskRow{}).Where("id = ? AND status = ?", task.ID, domain.RunnerTaskQueued).Updates(runnerTaskRowValues(task)).Error
+}
+
+func (r *RunnersRepo) updateWindowsRunner(id string, ownerID int64, values map[string]any, now time.Time) error {
+	return r.DB.Transaction(func(tx *gorm.DB) error {
+		updated := tx.Model(&runnerRow{}).Where("id = ? AND os = ? AND owner_user_id = ?", id, "windows", ownerID).Updates(values)
+		if updated.Error != nil {
+			return updated.Error
+		}
+		if updated.RowsAffected == 0 {
+			return ErrRunnerNotFound
+		}
+		return r.recheckWindowsQueue(tx, id, now)
+	})
+}
+
+func (r *RunnersRepo) RejectWindowsReport(runner domain.Runner, now time.Time) error {
+	return r.updateWindowsRunner(runner.ID, runner.OwnerUserID, map[string]any{
+		"status": domain.RunnerStatusOffline, "runtimes": "[]", "updated_at": now,
+	}, now)
+}

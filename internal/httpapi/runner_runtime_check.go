@@ -46,6 +46,10 @@ func (h *runnersHandlers) runnerRuntimeTest(c *gin.Context) {
 		c.JSON(http.StatusConflict, gin.H{"error": "执行机器离线，请启动 Runner 后重试"})
 		return
 	}
+	if runner.IsWindows() {
+		c.JSON(http.StatusConflict, gin.H{"error": "Windows 个人执行机器不支持直接测试模型"})
+		return
+	}
 	if !runner.SupportsCLISettings() {
 		c.JSON(http.StatusConflict, gin.H{"error": fmt.Sprintf("执行机器需升级至 %s 才能测试 CLI", domain.RunnerVersionCLISettings)})
 		return

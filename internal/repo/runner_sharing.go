@@ -70,6 +70,9 @@ func runnerSharedByWritableOwner(runner domain.Runner, project domain.Project) b
 }
 
 func (r *RunnersRepo) CanUseRunner(runner domain.Runner, projectID string, userID int64) bool {
+	if runner.IsWindows() && runner.OwnerUserID != userID {
+		return false
+	}
 	if projectID == "" {
 		return userID > 0 && runner.OwnerUserID == userID
 	}
@@ -80,6 +83,9 @@ func (r *RunnersRepo) CanUseRunner(runner domain.Runner, projectID string, userI
 // CanUseConversationRunner lets a machine owner use it for their own turns
 // in a project where they have write access.
 func (r *RunnersRepo) CanUseConversationRunner(runner domain.Runner, projectID string, userID int64) bool {
+	if runner.IsWindows() {
+		return false
+	}
 	project, writable := r.writableRunnerProject(projectID, userID)
 	owned := userID > 0 && runner.OwnerUserID == userID
 	shared := writable && runnerSharedByWritableOwner(runner, project)
@@ -104,12 +110,15 @@ func (r *RunnersRepo) RunnersForUser(userID int64, projectID string) []RunnerPro
 	out := make([]RunnerProjectView, 0, len(items))
 	for _, runner := range items {
 		owned := userID > 0 && runner.OwnerUserID == userID
+		if runner.IsWindows() && !owned {
+			continue
+		}
 		shared := writable && runnerSharedByWritableOwner(runner, project)
 		if owned || shared {
 			out = append(out, RunnerProjectView{
 				Runner:               runner,
 				CanUseInProject:      shared,
-				CanUseInConversation: canUseRunnerInConversation(projectID, owned, shared, writable),
+				CanUseInConversation: !runner.IsWindows() && canUseRunnerInConversation(projectID, owned, shared, writable),
 				SupportsConversation: runner.SupportsConversationCLI(),
 			})
 		}
@@ -145,6 +154,11 @@ func (r *RunnersRepo) SetRunnerSharedProjects(id string, userID int64, projectID
 		}).Error; err != nil {
 			return err
 		}
+		if runnerFromRow(row).IsWindows() {
+			if err := r.recheckWindowsQueue(tx, id, time.Now().UTC()); err != nil {
+				return err
+			}
+		}
 		revoked := tx.Where("default_runner_id = ?", id)
 		if len(projectIDs) > 0 {
 			revoked = revoked.Where("project_id NOT IN ?", projectIDs)
@@ -174,7 +188,7 @@ func (r *RunnersRepo) projectRunnerPreference(userID int64, projectID string) (d
 		return domain.Runner{}, pref.SelectionMode
 	}
 	runner, ok := r.Runner(pref.DefaultRunnerID)
-	if !ok || !runnerSharedByWritableOwner(runner, project) {
+	if !ok || runner.IsWindows() || !runnerSharedByWritableOwner(runner, project) {
 		return domain.Runner{}, ""
 	}
 	return runner, ""
@@ -261,7 +275,8 @@ func (r *RunnersRepo) SetProjectRunnerPreference(userID int64, projectID, runner
 		if err != nil {
 			return err
 		}
-		if !runnerSharedByWritableOwner(runnerFromRow(row), project) {
+		runner := runnerFromRow(row)
+		if runner.IsWindows() || !runnerSharedByWritableOwner(runner, project) {
 			return ErrRunnerProjectDenied
 		}
 		return upsert(tx, "user_project_runner_prefs", values)

@@ -71,7 +71,7 @@ func (c *Client) do(ctx context.Context, method, path string, body any, out any)
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	if path == runnerTaskClaimPath {
+	if !windowsRunner && path == runnerTaskClaimPath {
 		req.Header.Set(domain.RunnerPrivilegedSandboxHeader, "1")
 	}
 	if session := c.sessionToken(); session != "" {
@@ -229,8 +229,8 @@ type ClaimRequest struct {
 // and return a leased task, which the daemon can still execute.
 func (c *Client) WaitForTask(ctx context.Context, req ClaimRequest) (bool, *domain.RunnerTask, error) {
 	req.Preflight = true
-	req.SupportsGitSSHKnownHosts = true
-	req.SupportsDockerSandboxLimits = true
+	req.SupportsGitSSHKnownHosts = !windowsRunner
+	req.SupportsDockerSandboxLimits = !windowsRunner
 	var out struct {
 		TaskAvailable bool              `json:"taskAvailable"`
 		Task          domain.RunnerTask `json:"task"`
@@ -248,8 +248,8 @@ func (c *Client) WaitForTask(ctx context.Context, req ClaimRequest) (bool, *doma
 // is reported as (nil, false, nil); the caller simply polls again. The
 // context deadline must exceed the server long-poll timeout.
 func (c *Client) Claim(ctx context.Context, req ClaimRequest) (*domain.RunnerTask, bool, error) {
-	req.SupportsGitSSHKnownHosts = true
-	req.SupportsDockerSandboxLimits = true
+	req.SupportsGitSSHKnownHosts = !windowsRunner
+	req.SupportsDockerSandboxLimits = !windowsRunner
 	var out struct {
 		Task domain.RunnerTask `json:"task"`
 	}
@@ -296,6 +296,9 @@ func (c *Client) OpenControl(ctx context.Context) (*websocket.Conn, error) {
 
 func (c *Client) openControl(ctx context.Context, previewConnection string) (*websocket.Conn, error) {
 	header := http.Header{}
+	if windowsRunner {
+		return c.openSocket(ctx, "/runners/connect", header)
+	}
 	header.Set(domain.RunnerSSHHostKeyProbeHeader, "1")
 	header.Set(domain.RunnerDockerSandboxLimitsHeader, "1")
 	header.Set(domain.RunnerPrivilegedSandboxHeader, "1")

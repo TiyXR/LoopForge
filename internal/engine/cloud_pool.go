@@ -116,7 +116,7 @@ func poolRunnerCapable(runner domain.Runner, label string) bool {
 	// Pool runners receive every user's credentials, so only runners
 	// registered with the platform bootstrap token (no owner) qualify;
 	// a user's own machine cannot join by labelling itself.
-	if runner.OwnerUserID != 0 || !runner.SupportsReportedOutputs() || !runner.SupportsIntegrate() {
+	if runner.IsWindows() || runner.OwnerUserID != 0 || !runner.SupportsReportedOutputs() || !runner.SupportsIntegrate() {
 		return false
 	}
 	for _, runnerLabel := range runner.Labels {

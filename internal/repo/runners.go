@@ -182,7 +182,7 @@ func (r *RunnersRepo) PutRunner(v domain.Runner) error {
 		return err
 	}
 	updateCols := slices.Sorted(maps.Keys(values))
-	if v.OwnerUserID > 0 {
+	if v.OwnerUserID > 0 && !v.IsWindows() {
 		values["run_limit"] = domain.DefaultRunnerRunLimit
 	}
 	return upsertColumns(r.DB, "runners", values, updateCols)
@@ -196,7 +196,7 @@ func (r *RunnersRepo) RegisterRunner(v domain.Runner, renew bool) error {
 		return err
 	}
 	if !renew {
-		if v.OwnerUserID > 0 {
+		if v.OwnerUserID > 0 && !v.IsWindows() {
 			values["run_limit"] = domain.DefaultRunnerRunLimit
 		}
 		return r.DB.Table("runners").Create(values).Error
@@ -210,6 +210,9 @@ func (r *RunnersRepo) RegisterRunner(v domain.Runner, renew bool) error {
 	delete(values, "id")
 	delete(values, "owner_user_id")
 	delete(values, "created_at")
+	if v.IsWindows() {
+		return r.updateWindowsRunner(v.ID, v.OwnerUserID, values, time.Now().UTC())
+	}
 	result := q.Updates(values)
 	if result.Error != nil {
 		return result.Error
@@ -235,14 +238,18 @@ func runnerWriteValues(v domain.Runner) (map[string]any, error) {
 	if v.MaxConcurrency < 1 {
 		v.MaxConcurrency = 1
 	}
-	return map[string]any{
+	values := map[string]any{
 		"id": v.ID, "name": v.Name, "status": v.Status, "os": v.OS, "arch": v.Arch,
 		"runner_version": v.RunnerVersion, "labels": jsonBytes(v.Labels), "max_concurrency": v.MaxConcurrency,
 		"native_sandbox_available": v.NativeSandboxAvailable,
 		"owner_user_id":            nullableInt64(v.OwnerUserID), "session_token_hash": v.SessionTokenHash,
 		"session_expires_at": v.SessionExpiresAt, "runtimes": jsonBytes(v.Runtimes),
 		"last_seen_at": v.LastSeenAt, "created_at": timePtr(v.CreatedAt), "updated_at": timePtr(v.UpdatedAt),
-	}, nil
+	}
+	if v.IsWindows() {
+		values["os"], values["max_concurrency"], values["run_limit"], values["native_sandbox_available"] = "windows", 1, 1, false
+	}
+	return values, nil
 }
 
 // SetRunnerDisplayName updates the owner's label independently of the name
@@ -285,6 +292,15 @@ func (r *RunnersRepo) SetRunnerRunLimit(id string, limit int) error {
 	return r.DB.Transaction(func(tx *gorm.DB) error {
 		if err := lockAdmissionGate(r.deps, tx, runnerAdmissionBucketKey(id)); err != nil {
 			return err
+		}
+		if limit != 1 {
+			row, err := r.lockRunner(tx, id)
+			if err != nil {
+				return err
+			}
+			if row.OS == "windows" {
+				return errors.New("Windows 个人执行机器仅支持串行运行")
+			}
 		}
 		res := tx.Model(&runnerRow{}).Where("id = ?", id).Updates(map[string]any{"run_limit": value, "updated_at": time.Now().UTC()})
 		if res.Error != nil {
@@ -465,6 +481,10 @@ func (r *RunnersRepo) RunnerHeartbeat(id string, report domain.RunnerHeartbeat, 
 	if report.MaxConcurrency != nil && *report.MaxConcurrency >= 0 {
 		updates["max_concurrency"] = *report.MaxConcurrency
 	}
+	if current.IsWindows() {
+		updates["max_concurrency"], updates["native_sandbox_available"] = 1, false
+		return r.updateWindowsRunner(id, current.OwnerUserID, updates, now)
+	}
 	res := r.DB.Model(&runnerRow{}).Where("id = ?", id).Updates(updates)
 	if res.Error != nil {
 		return res.Error
@@ -540,9 +560,11 @@ func (r *RunnersRepo) updateRunnerRuntimes(runnerID string, mutate func([]domain
 	if err != nil {
 		return err
 	}
-	return r.DB.Model(&runnerRow{}).Where("id = ?", runnerID).Updates(map[string]any{
-		"runtimes": string(raw), "updated_at": now,
-	}).Error
+	updates := map[string]any{"runtimes": string(raw), "updated_at": now}
+	if current.IsWindows() {
+		return r.updateWindowsRunner(runnerID, current.OwnerUserID, updates, now)
+	}
+	return r.DB.Model(&runnerRow{}).Where("id = ?", runnerID).Updates(updates).Error
 }
 
 // MarkOfflineRunners flags runners whose heartbeat is older than threshold.
@@ -599,6 +621,17 @@ func (r *RunnersRepo) putRunnerTask(tx *gorm.DB, v domain.RunnerTask) error {
 	if v.MaxAttempts < 1 {
 		v.MaxAttempts = 1
 	}
+	if v.Status == domain.RunnerTaskQueued {
+		runner, err := windowsRunner(r.locking(tx), v.RunnerID)
+		if err != nil {
+			return err
+		}
+		if runner.IsWindows() || v.Invocation != nil && v.Invocation.WindowsCodex != nil {
+			if err := r.checkWindowsDispatch(tx, runner, v); err != nil {
+				return err
+			}
+		}
+	}
 	v.UpdatedAt = now
 	return upsert(tx, "runner_tasks", runnerTaskRowValues(v))
 }
@@ -645,7 +678,8 @@ func (r *RunnersRepo) RunnerTasks() []domain.RunnerTask {
 	return out
 }
 
-// RunnerTaskAvailable checks for eligible queued work without taking a lease.
+// RunnerTaskAvailable only wakes the daemon. ClaimRunnerTask rechecks the
+// actual frozen invocation and current account catalog under the lease lock.
 func (r *RunnersRepo) RunnerTaskAvailable(runnerID string, providers []string) (bool, error) {
 	if strings.TrimSpace(runnerID) == "" || len(providers) == 0 {
 		return false, nil
@@ -659,8 +693,12 @@ func (r *RunnersRepo) RunnerTaskAvailable(runnerID string, providers []string) (
 	if len(allowed) == 0 {
 		return false, nil
 	}
+	q, _, err := r.runnerTaskQueue(r.DB, runnerID, allowed, false)
+	if err != nil {
+		return false, err
+	}
 	var rows []runnerTaskRow
-	err := r.DB.Select("id").Where("status = ? AND (runner_id = '' OR runner_id = ?) AND provider IN ?", domain.RunnerTaskQueued, runnerID, allowed).Limit(1).Find(&rows).Error
+	err = q.Select("id").Limit(1).Find(&rows).Error
 	return len(rows) > 0, err
 }
 
@@ -687,10 +725,13 @@ func (r *RunnersRepo) ClaimRunnerTask(runnerID string, providers []string, now t
 	var claimed domain.RunnerTask
 	var found bool
 	err := r.DB.Transaction(func(tx *gorm.DB) error {
+		q, runner, err := r.runnerTaskQueue(tx, runnerID, allowed, true)
+		if err != nil {
+			return err
+		}
 		var rows []runnerTaskRow
 		// Select only what the lease update needs; see RunnerTasks.
-		if err := r.locking(tx).Select("id", "attempt").
-			Where("status = ? AND (runner_id = '' OR runner_id = ?) AND provider IN ?", domain.RunnerTaskQueued, runnerID, allowed).
+		if err := r.locking(q).Select("id", "attempt").
 			Order("created_at").Limit(1).
 			Find(&rows).Error; err != nil {
 			return err
@@ -699,6 +740,18 @@ func (r *RunnersRepo) ClaimRunnerTask(runnerID string, providers []string, now t
 			return nil
 		}
 		taskID := rows[0].ID
+		if runner.IsWindows() {
+			row, ok := takeRunnerTask(tx, taskID)
+			if !ok {
+				return fmt.Errorf("queued task %s disappeared", taskID)
+			}
+			task := runnerTaskFromRow(row)
+			if err := r.checkWindowsDispatch(tx, runner, task); err != nil {
+				// A changed selection must finish explicitly without ever acquiring
+				// a lease or handing a stale invocation to the runner.
+				return failQueuedTask(tx, task, err, now)
+			}
+		}
 		res := tx.Model(&runnerTaskRow{}).
 			Where("id = ? AND status = ?", taskID, domain.RunnerTaskQueued).
 			Updates(map[string]any{
@@ -1091,8 +1144,12 @@ func (r *RunnersRepo) SetDefaultRunner(userID int64, runnerID string, now time.T
 	}
 	runnerID = strings.TrimSpace(runnerID)
 	if runnerID != "" {
-		if _, ok := r.Runner(runnerID); !ok {
+		runner, ok := r.Runner(runnerID)
+		if !ok {
 			return ErrRunnerNotFound
+		}
+		if runner.IsWindows() {
+			return errors.New(runner.DefaultSelectionBlocker())
 		}
 	}
 	if runnerID == "" {

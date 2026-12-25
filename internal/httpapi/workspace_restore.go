@@ -64,8 +64,14 @@ func (h *runsHandlers) workspaceRestore(c *gin.Context) {
 }
 
 func (h *runsHandlers) prepareRunActivationWorkspace(c *gin.Context, id string) bool {
-	if run, ok := h.repo.RunState(id); ok && h.engine.ShouldDeferRestoreUntilAdmitted(run) {
-		return false
+	if run, ok := h.repo.RunState(id); ok {
+		if err := engine.CheckRunReactivation(run); err != nil {
+			respond(c, err)
+			return true
+		}
+		if h.engine.ShouldDeferRestoreUntilAdmitted(run) {
+			return false
+		}
 	}
 	return h.prepareWorkspaceRestore(c, id)
 }

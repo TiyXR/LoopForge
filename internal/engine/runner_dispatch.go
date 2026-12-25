@@ -180,6 +180,11 @@ func (e *Engine) runnerSandboxSpec(run domain.Run) (*domain.RunnerSandboxSpec, e
 		return nil, err
 	}
 	spec := resolvedSandboxSnapshot(profile, resources)
+	if run.ExecutionContext.WindowsCodex != nil {
+		// The dedicated Windows adapter owns its local home. Do not pass
+		// generic CLI state directories or login relay requirements.
+		return spec, nil
+	}
 	var codexLoginRelay bool
 	if profile.Driver == domain.SandboxDriverDocker && runnerID != "" {
 		runner, ok := e.repo.Runner(runnerID)
@@ -215,6 +220,20 @@ func (e *Engine) dispatchRunnerTask(ctx context.Context, runnerID string, run do
 	}
 	runner, _ := e.repo.Runner(runnerID)
 	authMode := sopRunnerAuthMode(run.ExecutionContext, runner, ex.Kind)
+	selection := run.ExecutionContext.WindowsCodex
+	if runner.IsWindows() || selection != nil {
+		if err := runner.CheckWindowsCodexSelection(selection); err != nil {
+			return "", err
+		}
+		if !run.ExecutionContext.WorkflowRunnerPinned || run.ExecutionContext.ResponsibleUserID != selection.OwnerUserID ||
+			run.ExecutionContext.ProjectID != selection.ProjectID || authMode != domain.RuntimeAuthLocal ||
+			!e.repo.CanUseRunner(runner, selection.ProjectID, selection.OwnerUserID) {
+			return "", errors.New("Windows Codex 的手动绑定或本机登录已失效")
+		}
+		// The Windows adapter supplies the verified executable and read-only
+		// arguments. Never carry the generic workspace-write command.
+		ex.Binary, ex.Args = "", nil
+	}
 	projectShare := runner.OwnerUserID > 0 && runner.OwnerUserID != run.ExecutionContext.ResponsibleUserID
 	if run.ExecutionContext.IsEvolutionReplay() && authMode != domain.RuntimeAuthPersonal {
 		return "", errors.New("进化回放只允许个人模型 Key，不能使用执行机器的本机登录凭据")
@@ -224,6 +243,7 @@ func (e *Engine) dispatchRunnerTask(ctx context.Context, runnerID string, run do
 	}
 	resumeSessionID := resolveRunnerResumeSessionID(run, node.ID, options)
 	invocation := &domain.RunnerInvocation{
+		WindowsCodex:                  selection,
 		RunID:                         run.ID,
 		NodeID:                        node.ID,
 		InvocationID:                  invocationID,
@@ -237,7 +257,7 @@ func (e *Engine) dispatchRunnerTask(ctx context.Context, runnerID string, run do
 		CredentialSource:              authMode,
 		GateResultPath:                options.GateResultPath,
 		DisableBrowser:                options.DisableBrowser || run.ExecutionContext.IsEvolutionReplay(),
-		RepositoryPreparationFallback: firstRepositoryAgent(run.WorkflowSnapshot, node),
+		RepositoryPreparationFallback: selection == nil && firstRepositoryAgent(run.WorkflowSnapshot, node),
 	}
 	if strings.TrimSpace(options.GateResultPath) != "" {
 		invocation.Artifacts = append(invocation.Artifacts, gateResultContract(options.GateResultPath))
@@ -287,7 +307,9 @@ func (e *Engine) dispatchRunnerTask(ctx context.Context, runnerID string, run do
 			}
 		}
 	}
-	bindRunnerRepositories(invocation, run, sb.credentialSnapshot().GitUserName, sb.credentialSnapshot().GitUserEmail)
+	if selection == nil {
+		bindRunnerRepositories(invocation, run, sb.credentialSnapshot().GitUserName, sb.credentialSnapshot().GitUserEmail)
+	}
 	if nr := run.Nodes[node.ID]; domain.IsPreviewBuildNode(node.ID) && nr != nil {
 		invocation.RepositoryPreview = run.RepositoryPreviewBuild(nr.Attempt)
 	}
@@ -301,9 +323,11 @@ func (e *Engine) dispatchRunnerTask(ctx context.Context, runnerID string, run do
 			invocation.OutputFiles = append(invocation.OutputFiles, path)
 		}
 		reported.requireFreshOutputs(invocation)
-		invocation.RecoverOutputs = invocation.RepositoryPreview == nil && normalizeExecutionScope(node.ExecutionScope) != domain.ExecutionScopeRepositories
+		invocation.RecoverOutputs = selection == nil && invocation.RepositoryPreview == nil && normalizeExecutionScope(node.ExecutionScope) != domain.ExecutionScopeRepositories
 	}
-	invocation.MCPCallServers = e.resolveRunScriptMCPAssets(run).MCPServers
+	if selection == nil {
+		invocation.MCPCallServers = e.resolveRunScriptMCPAssets(run).MCPServers
+	}
 	task := domain.RunnerTask{
 		ID:          fmt.Sprintf("rt-%d-%s", time.Now().UnixNano(), safeRunnerPath(node.ID)),
 		RunnerID:    runnerID,
@@ -322,6 +346,11 @@ func (e *Engine) dispatchRunnerTask(ctx context.Context, runnerID string, run do
 	}
 	task.ProjectCredentialIDs = run.WorkflowSnapshot.ProjectCredentialIDs
 	task.Sandbox = sandboxSpec
+	if selection != nil {
+		if err := task.CheckWindowsCodexTask(runner.ID, runner.Runtimes); err != nil {
+			return "", err
+		}
+	}
 	if err := validateRunnerArtifactPayload(run, task); err != nil {
 		return "", err
 	}
@@ -679,10 +708,13 @@ func (e *Engine) queueRunnerRunCleanup(run domain.Run) error {
 		RunID:       run.ID,
 		Sandbox:     run.WorkflowSnapshot.SandboxSnapshot,
 	}
+	if run.ExecutionContext.WindowsCodex != nil {
+		task.Provider = "codex"
+	}
 	if err := e.repo.PutRunnerTask(task); err != nil {
 		return err
 	}
-	e.notifyRunnerDispatch("terminal")
+	e.notifyRunnerDispatch(task.Provider)
 	return nil
 }
 

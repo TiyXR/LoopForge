@@ -93,6 +93,7 @@ type runnerWorkspaceWaiter struct {
 
 type runnerControlConn struct {
 	runnerID                    string
+	windows                     bool
 	ownerUserID                 int64
 	supportsSSHHostKeyProbe     bool
 	supportsDockerSandboxLimits bool
@@ -155,6 +156,9 @@ func (h *runnerControlHub) request(ctx context.Context, runnerID string, request
 		}
 		if err != nil {
 			return domain.RunnerWorkspaceResponse{}, err
+		}
+		if conn.windows {
+			return domain.RunnerWorkspaceResponse{Status: http.StatusConflict, Error: domain.WindowsWorkspaceUnavailable}, nil
 		}
 		send := h.send
 		if request.IsBrowserPreview() {
@@ -388,6 +392,7 @@ func (h *runnerControlHub) resolveWorkspace(conn *runnerControlConn, requestID s
 
 func (h *runnerControlHub) register(runner domain.Runner, ws *websocket.Conn, supportsSSHHostKeyProbe, supportsDockerSandboxLimits, supportsPrivilegedSandbox bool) *runnerControlConn {
 	c := &runnerControlConn{
+		windows:  runner.IsWindows(),
 		runnerID: runner.ID, ownerUserID: runner.OwnerUserID, ws: ws, supportsSSHHostKeyProbe: supportsSSHHostKeyProbe,
 		supportsDockerSandboxLimits: supportsDockerSandboxLimits,
 		supportsPrivilegedSandbox:   supportsPrivilegedSandbox,

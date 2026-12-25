@@ -104,6 +104,9 @@ func lookupCLI(binary string) (string, bool) {
 // versions. A missing CLI is simply absent from the report; it is not an
 // error, and the platform will not dispatch that provider to this machine.
 func DetectRuntimes(ctx context.Context, extraBinaries map[string]string) []domain.RunnerRuntime {
+	if windowsRunner {
+		return detectWindowsCodex()
+	}
 	return detectRuntimes(ctx, extraBinaries, nil)
 }
 
@@ -225,6 +228,18 @@ func probeVersion(ctx context.Context, path string, flags []string, environments
 		line = line[:128]
 	}
 	return line
+}
+
+// Discovery never launches a CLI or implies that the sandbox and local
+// account have been verified. Only a verified installation may claim work.
+func detectWindowsCodex() []domain.RunnerRuntime {
+	path, err := exec.LookPath("codex.exe")
+	if err != nil || !filepath.IsAbs(path) {
+		return nil
+	}
+	return []domain.RunnerRuntime{{
+		Provider: "codex", BinaryPath: path, Status: domain.RuntimeStatusOffline, AuthMode: domain.RuntimeAuthLocal,
+	}}
 }
 
 // providerBinaryPath resolves the binary path for a claimed task from the

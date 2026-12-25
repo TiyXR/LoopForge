@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/http"
 	"sync"
 	"time"
 
@@ -76,7 +77,7 @@ func (d *Daemon) controlLoop(ctx context.Context) {
 		if err = conn.WriteJSON(controlMessage{Type: "hello", ActiveTaskIDs: d.activeTaskIDs()}); err == nil {
 			previewCtx, stopPreview := context.WithCancel(ctx)
 			var previewDone chan struct{}
-			if conn.Subprotocol() == preview.RunnerTunnelProtocol {
+			if !windowsRunner && conn.Subprotocol() == preview.RunnerTunnelProtocol {
 				previewDone = make(chan struct{})
 				go func() {
 					defer close(previewDone)
@@ -175,6 +176,13 @@ func (d *Daemon) readControls(daemonCtx context.Context, conn *websocket.Conn) e
 			continue
 		}
 		if message.Type == "workspace.request" && message.WorkspaceRequest != nil {
+			if windowsRunner {
+				response := domain.RunnerWorkspaceResponse{Status: http.StatusConflict, Error: domain.WindowsWorkspaceUnavailable}
+				if err := writeMessage(controlMessage{Type: "workspace.response", RequestID: message.RequestID, WorkspaceResponse: &response}); err != nil {
+					_ = conn.Close()
+				}
+				continue
+			}
 			var fileSlot *runtime.WorkspaceRequestSlot
 			if message.WorkspaceRequest.IsFileOperation() {
 				fileSlot = d.workspaceRequests.Enqueue(requestGateKey(*message.WorkspaceRequest))

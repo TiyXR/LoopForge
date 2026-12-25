@@ -124,6 +124,9 @@ func (e *Engine) planAutoAssignCandidate(candidate *autoAssignCandidate, wf doma
 }
 
 func (e *Engine) candidateSupportsSandbox(c autoAssignCandidate, driver string) bool {
+	if c.runner.IsWindows() {
+		return false
+	}
 	if c.runner.ID == "" {
 		if driver == domain.SandboxDriverDocker {
 			return !e.executes() || runtime.DockerReady()

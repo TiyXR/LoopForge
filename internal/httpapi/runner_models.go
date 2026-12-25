@@ -75,6 +75,10 @@ func (h *runnersHandlers) saveRunnerLoginModels(c *gin.Context) {
 	if !ok {
 		return
 	}
+	if runner.IsWindows() {
+		c.JSON(http.StatusConflict, gin.H{"error": "Windows 个人机器只接受本机账号已验证的模型目录"})
+		return
+	}
 	var req struct {
 		Provider string            `json:"provider"`
 		Models   []domain.CLIModel `json:"models"`

@@ -33,9 +33,16 @@ func (r *RunnersRepo) SetRunnerLoginModels(id string, ownerID int64, provider st
 		} else {
 			catalogs[provider] = models
 		}
-		return tx.Model(&runnerRow{}).Where("id = ?", id).Updates(map[string]any{
+		now := time.Now().UTC()
+		if err := tx.Model(&runnerRow{}).Where("id = ?", id).Updates(map[string]any{
 			"login_model_catalogs": jsonBytes(catalogs),
-			"updated_at":           time.Now().UTC(),
-		}).Error
+			"updated_at":           now,
+		}).Error; err != nil {
+			return err
+		}
+		if runner.IsWindows() {
+			return r.recheckWindowsQueue(tx, id, now)
+		}
+		return nil
 	})
 }

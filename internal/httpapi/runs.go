@@ -214,6 +214,9 @@ func (h *runsHandlers) runs(c *gin.Context) {
 		executionContext := domain.TelemetryContext{ProjectID: req.ProjectID, ResponsibleUserID: project.OwnerID}
 		if current, ok := h.requestUser(r, true); ok {
 			executionContext.ResponsibleUserID = current.ID
+			if _, err := r.Cookie(authCookieName); err == nil && r.Header.Get("Authorization") == "" && scope.Version.ID == "" {
+				executionContext.ManualRunUserID = current.ID
+			}
 			executionContext.WorkspaceRunID = dispatchConversationWorkspace(h.deps, r, current.ID, req.ProjectID)
 		}
 		if executionContext.ResponsibleUserID == 0 {

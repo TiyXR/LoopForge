@@ -472,6 +472,10 @@ func (h *runnersHandlers) runnerRunLimitSet(c *gin.Context) {
 		c.JSON(http.StatusForbidden, map[string]string{"error": "只能设置自己绑定的执行机器"})
 		return
 	}
+	if runner.IsWindows() && *input.RunLimit != 1 {
+		c.JSON(http.StatusConflict, gin.H{"error": "Windows 个人执行机器仅支持串行运行"})
+		return
+	}
 	if err := h.repo.SetRunnerRunLimit(runner.ID, *input.RunLimit); err != nil {
 		if err == repo.ErrRunnerNotFound {
 			c.JSON(http.StatusNotFound, map[string]string{"error": "执行机器不存在"})
@@ -656,6 +660,11 @@ func (h *runnersHandlers) runnerRuntimeStatus(c *gin.Context) {
 		return
 	}
 	now := time.Now().UTC()
+	if runner.IsWindows() && (input.Provider != "codex" || input.AuthMode != "" && input.AuthMode != domain.RuntimeAuthLocal ||
+		input.Status == domain.RuntimeStatusOnline && (len(runner.Runtimes) != 1 || len(runner.Runtimes[0].Capabilities) == 0)) {
+		c.JSON(http.StatusConflict, gin.H{"error": "Windows 仅支持已验证的 Codex 本机账号登录"})
+		return
+	}
 	if input.Status != "" {
 		if err := h.repo.SetRunnerRuntimeStatus(input.RunnerID, input.Provider, input.Status, now); err != nil {
 			if err == repo.ErrRunnerNotFound {
@@ -882,6 +891,20 @@ func (h *runnersHandlers) runnerRegister(c *gin.Context) {
 	}
 	existing, found := h.repo.Runner(strings.TrimSpace(input.RunnerID))
 	renew := found && existing.OwnerUserID == owner
+	if renew && existing.IsWindows() != runner.IsWindows() {
+		c.JSON(http.StatusConflict, gin.H{"error": "不能跨系统续用 Windows 个人执行机器的绑定"})
+		return
+	}
+	if runner.IsWindows() {
+		if owner <= 0 || !strings.HasPrefix(provided, runnerBindCodePrefix) {
+			c.JSON(http.StatusForbidden, gin.H{"error": "请使用本人的一次性绑定码注册 Windows 个人执行机器"})
+			return
+		}
+		if runner.Arch != "amd64" || !validWindowsReport(runner.RunnerVersion, input.Runtimes, input.NativeSandboxAvailable) {
+			c.JSON(http.StatusConflict, gin.H{"error": "不支持该 Windows 执行机版本或能力声明"})
+			return
+		}
+	}
 	if renew {
 		runner.ID = existing.ID
 		runner.CreatedAt = existing.CreatedAt
@@ -919,8 +942,25 @@ func (h *runnersHandlers) runnerRegister(c *gin.Context) {
 		if renew {
 			response["runLimit"] = existing.RunLimit
 		}
+		if runner.IsWindows() {
+			response["runLimit"] = 1
+		}
 	}
 	c.JSON(http.StatusOK, response)
+}
+
+// Discovery can report an offline Codex installation without promising
+// execution. The verified capability is the only supported online report.
+func validWindowsReport(version string, runtimes []domain.RunnerRuntime, native bool) bool {
+	if version != domain.RunnerVersionWindowsCodex || native || len(runtimes) > 1 {
+		return false
+	}
+	if len(runtimes) == 0 {
+		return true
+	}
+	rt := runtimes[0]
+	return rt.WindowsCodexReady() || rt.Provider == "codex" && rt.Status == domain.RuntimeStatusOffline &&
+		rt.AuthMode == domain.RuntimeAuthLocal && len(rt.Capabilities) == 0
 }
 
 func normalizeRunnerRuntimes(reported, existing []domain.RunnerRuntime) []domain.RunnerRuntime {
@@ -962,6 +1002,14 @@ func (h *runnersHandlers) runnerHeartbeat(c *gin.Context) {
 		return
 	}
 	now := time.Now().UTC()
+	if runner.IsWindows() && !validWindowsReport(input.Version, input.Runtimes, input.NativeSandboxAvailable) {
+		if err := h.repo.RejectWindowsReport(runner, now); err != nil {
+			respond(c, err)
+			return
+		}
+		c.JSON(http.StatusConflict, gin.H{"error": "Windows 执行机版本或能力变更，请重新检查"})
+		return
+	}
 	expires := now.Add(runnerSessionTTL)
 	if err := h.repo.RunnerHeartbeat(runner.ID, input, now, expires); err != nil {
 		c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
@@ -1019,6 +1067,10 @@ func (h *runnersHandlers) runnerTasksCollection(c *gin.Context) {
 		}
 		if input.MaxAttempts > 5 {
 			input.MaxAttempts = 5
+		}
+		if target, ok := h.repo.Runner(strings.TrimSpace(input.RunnerID)); ok && target.IsWindows() {
+			c.JSON(http.StatusConflict, gin.H{"error": "Windows 个人机器仅接受手动绑定的 Codex LOOP，不能直接调用 CLI"})
+			return
 		}
 		task := domain.RunnerTask{
 			ID:          "rt-" + randomID(),
@@ -1086,6 +1138,11 @@ func (h *runnersHandlers) runnerTaskClaim(c *gin.Context) {
 	}
 	if len(input.AvailableRuntimes) == 0 {
 		c.JSON(http.StatusBadRequest, map[string]string{"error": "availableRuntimes 不能为空"})
+		return
+	}
+	if runner.IsWindows() && (!runner.WindowsCodexReady() || len(input.AvailableRuntimes) != 1 ||
+		input.AvailableRuntimes[0] != "codex" || input.Capacity != 1) {
+		c.JSON(http.StatusConflict, gin.H{"error": "Windows 仅可串行领取已验证且指定本机的 Codex LOOP"})
 		return
 	}
 	if input.Capacity <= 0 {
@@ -1253,6 +1310,9 @@ func resolveRunnerTaskSandbox(task domain.RunnerTask, runnerOS string) domain.Ru
 // leased by. An untargeted, unleased task is visible to every runner because
 // any of them may claim it.
 func runnerMaySeeTask(runner domain.Runner, task domain.RunnerTask) bool {
+	if runner.IsWindows() && task.RunnerID != runner.ID {
+		return false
+	}
 	if task.LeaseOwner != "" {
 		return task.LeaseOwner == runner.ID
 	}

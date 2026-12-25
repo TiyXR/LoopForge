@@ -14,6 +14,18 @@ vm.runInContext(extract('runnerVersionAtLeast') + extract('runnerDefaultBlocker'
 const blocker = r => context.runnerDefaultBlocker(r);
 
 assert.equal(blocker({status: 'online', runnerVersion: '0.8.0'}), '');
+assert.match(blocker({os: 'windows', status: 'online', runnerVersion: '0.13.9'}), /手动指定/);
+context.runnerCLILabels = {codex: 'Codex'};
+context.escapeHTML = s => s;
+vm.runInContext(extract('runnerRuntimeHTML'), context);
+const row = (status, runtimeStatus) => context.runnerRuntimeHTML({os: 'windows', status}, {provider: 'codex', status: runtimeStatus, binaryPath: 'codex.exe'}, false);
+assert.match(row('online', 'offline'), /已发现，尚不可执行/);
+assert.match(row('offline', 'online'), /尚不可执行/);
+assert.match(row('online', 'online'), /只读 LOOP/);
+assert.doesNotMatch(row('online', 'offline'), /checkbox|select|data-runner-runtime-menu/);
+context.lfT = (_, en) => en;
+assert.match(row('online', 'offline'), /execution unavailable/);
+context.lfT = zh => zh;
 assert.equal(blocker({status: 'online', runnerVersion: 'v0.9.2'}), '');
 assert.equal(blocker({status: 'offline', runnerVersion: '0.9.2'}), '机器离线');
 assert.match(blocker({status: 'online', runnerVersion: '0.1.0'}), /0\.1\.0 过低，需升级至 0\.8\.0/);
