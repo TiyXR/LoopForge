@@ -1,6 +1,8 @@
 package repo
 
 import (
+	"cmp"
+	"slices"
 	"time"
 
 	"agentflow/internal/domain"
@@ -49,6 +51,27 @@ func (r *RunnersRepo) checkWindowsLease(tx *gorm.DB, runner domain.Runner, task 
 		return ErrRunLeaseLost
 	}
 	return checkWindowsRoleDispatch(tx, run, task, now)
+}
+
+// The Windows host calls the existing control endpoint before a Git write.
+// A live task lease alone is insufficient if the brief or design changed
+// while the model was running. Check the same attempt and current catalog.
+func (r *RunnersRepo) CheckWindowsCommit(id, runnerID string) error {
+	return r.DB.Transaction(func(tx *gorm.DB) error {
+		row, ok := r.takeRunnerTaskForLease(tx, id, runnerID)
+		if !ok || row.Status != domain.RunnerTaskRunning || row.DesiredState != "" {
+			return ErrRunnerTaskLeaseLost
+		}
+		task, generation := decodeRunnerTask(row)
+		if task.Invocation == nil || task.Invocation.WindowsCodex == nil || task.Invocation.WindowsCodex.RequirementID == "" {
+			return nil
+		}
+		runner, err := windowsRunner(tx, runnerID)
+		if err != nil {
+			return err
+		}
+		return r.checkWindowsLease(tx, runner, task, generation, time.Now().UTC())
+	})
 }
 
 // The preflight and lease use the same targeting rules. An actual claim locks
@@ -135,4 +158,25 @@ func (r *RunnersRepo) RejectWindowsReport(runner domain.Runner, now time.Time) e
 	return r.updateWindowsRunner(runner.ID, runner.OwnerUserID, nil, map[string]any{
 		"status": domain.RunnerStatusOffline, "runtimes": "[]", "updated_at": now,
 	}, now)
+}
+
+// Include terminal attempts and work on any machine. The management view
+// is limited to the latest 200 tasks and cannot establish the attempt chain.
+func (r *RunnersRepo) windowsRunTasks(runID, exclude string) ([]domain.RunnerTask, error) {
+	q := r.DB.Where(r.sqlPayloadJSONText("runId")+" = ?", runID)
+	if exclude != "" {
+		q = q.Where("id <> ?", exclude)
+	}
+	var rows []runnerTaskRow
+	if err := q.Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	tasks := make([]domain.RunnerTask, 0, len(rows))
+	for _, row := range rows {
+		tasks = append(tasks, runnerTaskFromRow(row))
+	}
+	slices.SortFunc(tasks, func(a, b domain.RunnerTask) int {
+		return cmp.Or(a.CreatedAt.Compare(b.CreatedAt), cmp.Compare(a.ID, b.ID))
+	})
+	return tasks, nil
 }

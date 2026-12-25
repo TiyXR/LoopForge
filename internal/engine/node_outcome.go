@@ -48,6 +48,9 @@ func shouldCommitNodeOutcome(r domain.Run, nr *domain.NodeRun, generation, attem
 		return false
 	}
 	if success {
+		if s := r.ExecutionContext.WindowsCodex; s != nil && s.RequirementID != "" {
+			return r.Status == "running" && !r.CancelRequested && !r.PauseRequested && nr.Attempt == attempt
+		}
 		return true
 	}
 	return nr.Attempt == attempt

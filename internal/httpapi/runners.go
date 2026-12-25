@@ -1543,6 +1543,12 @@ func (h *runnersHandlers) runnerTaskControl(c *gin.Context) {
 		c.JSON(http.StatusConflict, map[string]string{"error": "task lease lost"})
 		return
 	}
+	if runner.IsWindows() && task.Status == domain.RunnerTaskRunning && task.DesiredState == "" {
+		if err := h.repo.CheckWindowsCommit(task.ID, runner.ID); err != nil {
+			c.JSON(http.StatusConflict, gin.H{"error": "Windows 角色任务已失效，请重新核对运行"})
+			return
+		}
+	}
 	c.JSON(http.StatusOK, map[string]any{
 		"desiredState": task.DesiredState,
 		"status":       task.Status,

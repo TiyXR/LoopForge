@@ -66,6 +66,7 @@ func (d *Daemon) executeSandboxProcess(ctx context.Context, task domain.RunnerTa
 	}
 	done := make(chan outcome, 1)
 	windowsCodex := windowsRunner && task.Invocation != nil && task.Invocation.WindowsCodex != nil
+	focused := windowsCodex && task.Invocation.WindowsCodex.RequirementID != ""
 	var windowsExit *int
 	sink := func(event domain.TelemetryEvent) {
 		if windowsCodex {
@@ -143,7 +144,7 @@ func (d *Daemon) executeSandboxProcess(ctx context.Context, task domain.RunnerTa
 				batcher.addLine("system", errWindowsControl.Error())
 			}
 			batcher.finalizeProtocol(err == nil)
-			if !batcher.flushFinal(windowsCodex && err == nil) {
+			if !batcher.flushFinal(focused || windowsCodex && err == nil) {
 				err = flowruntime.ErrWindowsEventDelivery
 				completed.output = ""
 			}
@@ -160,6 +161,12 @@ func (d *Daemon) executeSandboxProcess(ctx context.Context, task domain.RunnerTa
 			if canceled || ctx.Err() != nil {
 				result.status = domain.RunnerTaskCanceled
 				result.errMsg = "runner stopped"
+				if focused {
+					result.exitCode = -1
+					if windowsExit != nil {
+						result.exitCode = *windowsExit
+					}
+				}
 				return result
 			}
 			result.exitCode = exitCode(err)

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"sync"
 	"time"
 )
 
@@ -109,10 +110,6 @@ func (e *Engine) updateRunAfterCheck(id string, settling bool, check func(domain
 // Subscribe provides provider-neutral live run snapshots. Slow clients receive
 // the newest state rather than blocking execution workers.
 func (e *Engine) Subscribe(runID string) (<-chan domain.Run, func(), error) {
-	current, ok := e.repo.RunStreamView(runID)
-	if !ok {
-		return nil, nil, fmt.Errorf("run not found")
-	}
 	ch := make(chan domain.Run, 1)
 	e.subMu.Lock()
 	if e.subs[runID] == nil {
@@ -120,25 +117,28 @@ func (e *Engine) Subscribe(runID string) (<-chan domain.Run, func(), error) {
 	}
 	e.subs[runID][ch] = struct{}{}
 	e.subMu.Unlock()
-	ch <- current
 	stop := make(chan struct{})
-	go e.pollRun(runID, stop, current.Revision)
-	cancel := func() {
-		select {
-		case <-stop:
-		default:
-			close(stop)
-		}
+	cancel := sync.OnceFunc(func() {
+		close(stop)
 		e.subMu.Lock()
-		if _, exists := e.subs[runID][ch]; exists {
-			delete(e.subs[runID], ch)
-			close(ch)
-		}
+		delete(e.subs[runID], ch)
+		close(ch)
 		if len(e.subs[runID]) == 0 {
 			delete(e.subs, runID)
 		}
 		e.subMu.Unlock()
+	})
+	// A worker can publish during the read. Register first and coalesce
+	// under the same lock as all other sends, without locking over DB I/O.
+	current, ok := e.repo.RunStreamView(runID)
+	if !ok {
+		cancel()
+		return nil, nil, fmt.Errorf("run not found")
 	}
+	e.subMu.Lock()
+	offerRunSnapshot(ch, current)
+	e.subMu.Unlock()
+	go e.pollRun(runID, stop, current.Revision)
 	return ch, cancel, nil
 }
 
@@ -214,17 +214,19 @@ func (e *Engine) publishRun(current domain.Run) {
 	e.subMu.Lock()
 	defer e.subMu.Unlock()
 	for ch := range e.subs[current.ID] {
-		select {
-		case ch <- current:
-		default:
-			select {
-			case <-ch:
-			default:
-			}
-			select {
-			case ch <- current:
-			default:
-			}
-		}
+		offerRunSnapshot(ch, current)
 	}
+}
+
+// All senders hold subMu. The one-slot channel therefore has room after
+// this drain, even when the subscriber has not yet returned to its caller.
+func offerRunSnapshot(ch chan domain.Run, current domain.Run) {
+	select {
+	case pending := <-ch:
+		if pending.Revision > current.Revision {
+			current = pending
+		}
+	default:
+	}
+	ch <- current
 }

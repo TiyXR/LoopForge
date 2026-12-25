@@ -50,7 +50,13 @@ func (e *Engine) persistControlDecision(runID string, r domain.Run, guardRevisio
 }
 
 func (e *Engine) Cancel(runID string) error {
-	cancelled, err := e.repo.CancelQueuedRun(runID)
+	return e.CancelAtRevision(runID, 0)
+}
+
+// The workbench binds cancellation to its displayed revision. Promotion
+// and cancellation serialize on the queued row, then live runs use CAS.
+func (e *Engine) CancelAtRevision(runID string, revision int) error {
+	cancelled, err := e.repo.CancelQueuedRunAtRevision(runID, revision)
 	if err != nil {
 		return err
 	}
@@ -65,13 +71,16 @@ func (e *Engine) Cancel(runID string) error {
 	}
 	lang := locale.Language(r.ExecutionContext.Language)
 	if !isLiveStatus(r.Status) {
+		if revision != 0 {
+			return repo.ErrRunDecisionStale
+		}
 		if domain.TerminalRunStatus(r.Status) && r.HasActiveNode() {
 			e.forceTerminate(runID, "cancelled", lang.Text("流水线已取消", "Pipeline cancelled"))
 			return nil
 		}
 		return fmt.Errorf("run is not active")
 	}
-	r, err = e.repo.RequestRunCancel(runID)
+	r, err = e.repo.RequestRunCancelAtRevision(runID, revision)
 	if err != nil {
 		return err
 	}

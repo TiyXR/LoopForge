@@ -88,6 +88,49 @@ func windowsRolePreflight(t *testing.T, f cvBHTTPFixture, wf domain.WorkflowDefi
 	return *out.WindowsCodex
 }
 
+func TestWindowsRevisionCancelOwner(t *testing.T) {
+	f, wf, _ := windowsRolesFixture(t)
+	s := windowsRolePreflight(t, f, wf)
+	wf.Nodes[4].NodePrompt = strings.Replace(wf.Nodes[4].NodePrompt, "{", `{"focus":{"version":1,"nonGoals":["N"],"stopWhen":["S"],"supersedes":[],"references":[]},`, 1)
+	if err := f.s.PutWorkflow(wf); err != nil {
+		t.Fatal(err)
+	}
+	wf, err := f.s.PublishWorkflow(wf.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.RequirementID, s.RequirementRevision, s.WorkflowRevision = "R", 2, wf.Revision
+	run := domain.Run{ID: "cancel-focus", WorkflowID: wf.ID, WorkflowSnapshot: wf, Status: "running",
+		ExecutionContext: domain.TelemetryContext{ProjectID: wf.ProjectID, ResponsibleUserID: f.user.ID, ExecutionRunnerID: s.RunnerID, WindowsCodex: &s}}
+	if err := f.s.PutRun(run); err != nil {
+		t.Fatal(err)
+	}
+	run, _ = f.s.RunState(run.ID)
+	url := "/api/runs/" + run.ID + "/cancel"
+	request := func(rev int) domain.HumanDecision {
+		return domain.HumanDecision{Expected: &domain.NodeDecisionExpectation{Revision: rev}}
+	}
+	member := f
+	member.user, _ = f.s.User(602)
+	for _, tc := range []struct {
+		caller cvBHTTPFixture
+		input  any
+	}{{f, nil}, {member, request(run.Revision)}, {f, request(run.Revision + 1)}} {
+		res := cvBRequest(t, tc.caller, "POST", url, tc.input, true)
+		if res.Code != http.StatusConflict && res.Code != http.StatusForbidden {
+			t.Fatalf("unexpected cancel response %d", res.Code)
+		}
+	}
+	if cur, _ := f.s.RunState(run.ID); cur.Revision != run.Revision || cur.CancelRequested || cur.Status != "running" {
+		t.Fatal("refusal changed run")
+	}
+	for _, want := range []int{http.StatusOK, http.StatusConflict} {
+		if res := cvBRequest(t, f, "POST", url, request(run.Revision), true); res.Code != want {
+			t.Fatalf("owner cancel returned %d, want %d", res.Code, want)
+		}
+	}
+}
+
 func TestWindowsRolesManualStart(t *testing.T) {
 	f, wf, _ := windowsRolesFixture(t)
 	s := windowsRolePreflight(t, f, wf)

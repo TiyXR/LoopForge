@@ -541,11 +541,18 @@ func (r *RunsRepo) checkParentAdmission(tx *gorm.DB, run *domain.Run) error {
 // CancelQueuedRun settles a queued run as cancelled-before-start. It takes
 // only the run row: promotion re-checks the status on that same row.
 func (r *RunsRepo) CancelQueuedRun(id string) (bool, error) {
+	return r.CancelQueuedRunAtRevision(id, 0)
+}
+
+func (r *RunsRepo) CancelQueuedRunAtRevision(id string, revision int) (bool, error) {
 	cancelled := false
 	err := r.DB.Transaction(func(tx *gorm.DB) error {
 		row, err := r.takeRunForUpdate(tx, id)
 		if err != nil {
 			return err
+		}
+		if revision != 0 && (revision != row.Revision || row.CancelRequested) {
+			return ErrRunDecisionStale
 		}
 		if row.Status != "queued" {
 			return nil

@@ -2,6 +2,7 @@ package engine
 
 import (
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -11,6 +12,39 @@ import (
 	"agentflow/internal/runtime"
 	"gorm.io/gorm"
 )
+
+func TestSubscribeDuringFirstSnapshot(t *testing.T) {
+	e, s := cvEEngine(t)
+	const id = "first-snapshot"
+	if err := s.PutRun(domain.Run{ID: id, Status: "running"}); err != nil {
+		t.Fatal(err)
+	}
+	// The snapshot read already has revision 1. A worker publishes 2
+	// before the first snapshot is handed to the subscriber.
+	if err := s.DB.Callback().Query().After("gorm:query").Register("advance_during_read", func(tx *gorm.DB) {
+		if tx.Statement.Table == "run_logs" {
+			e.publishRun(domain.Run{ID: id, Revision: 2, Status: "cancelled"})
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ch, release, err := e.Subscribe(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	if got := <-ch; got.Revision != 2 || got.Status != "cancelled" {
+		t.Fatalf("first update lost, got revision %d", got.Revision)
+	}
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(release)
+	}
+	wg.Wait()
+	if _, ok := <-ch; ok || len(e.subs) != 0 {
+		t.Fatal("stale subscriber")
+	}
+}
 
 func TestSubscriptionSkipsUnchangedRunPayloads(t *testing.T) {
 	t.Parallel()

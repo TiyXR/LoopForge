@@ -61,31 +61,36 @@ type WindowsRoleSummary struct {
 // WindowsCodexSelection is frozen in the Run and carried by its invocation.
 // The account catalog stays on the machine record. No credentials travel.
 type WindowsCodexSelection struct {
-	WorkflowID       string                `json:"workflowId"`
-	WorkflowRevision int                   `json:"workflowRevision"`
-	RunnerVersion    string                `json:"runnerVersion"`
-	SandboxProfileID string                `json:"sandboxProfileId"`
-	AuthMode         string                `json:"authMode"`
-	AgentPromptHash  string                `json:"agentPromptHash"`
-	MaterialPath     string                `json:"materialPath,omitempty"`
-	MaterialSHA256   string                `json:"materialSHA256,omitempty"`
-	RoleSetSHA256    string                `json:"roleSetSHA256,omitempty"`
-	Roles            [5]WindowsRoleSummary `json:"roles,omitzero"`
-	RepositoryID     string                `json:"repositoryId,omitempty"`
-	TaskBranch       string                `json:"taskBranch,omitempty"`
-	Service          string                `json:"service,omitempty"`
-	BaselineSHA      string                `json:"baselineSha,omitempty"`
-	Identity         WindowsCodexIdentity  `json:"identity"`
-	GateResultPath   string                `json:"gateResultPath"`
-	RunnerID         string                `json:"runnerId"`
-	OwnerUserID      int64                 `json:"ownerUserId"`
-	ProjectID        string                `json:"projectId"`
-	NodeID           string                `json:"nodeId"`
-	AgentID          string                `json:"agentId"`
-	AgentVersion     int                   `json:"agentVersion"`
-	CLIVersion       string                `json:"cliVersion"`
-	Model            string                `json:"model"`
-	Effort           string                `json:"effort"`
+	WorkflowID       string `json:"workflowId"`
+	WorkflowRevision int    `json:"workflowRevision"`
+	RunnerVersion    string `json:"runnerVersion"`
+	SandboxProfileID string `json:"sandboxProfileId"`
+	AuthMode         string `json:"authMode"`
+	AgentPromptHash  string `json:"agentPromptHash"`
+	MaterialPath     string `json:"materialPath,omitempty"`
+	MaterialSHA256   string `json:"materialSHA256,omitempty"`
+	RoleSetSHA256    string `json:"roleSetSHA256,omitempty"`
+
+	RequirementID       string `json:"requirementId,omitempty"`
+	RequirementRevision int    `json:"requirementRevision,omitempty"`
+	PreviousRunID       string `json:"previousRunId,omitempty"`
+
+	Roles          [5]WindowsRoleSummary `json:"roles,omitzero"`
+	RepositoryID   string                `json:"repositoryId,omitempty"`
+	TaskBranch     string                `json:"taskBranch,omitempty"`
+	Service        string                `json:"service,omitempty"`
+	BaselineSHA    string                `json:"baselineSha,omitempty"`
+	Identity       WindowsCodexIdentity  `json:"identity"`
+	GateResultPath string                `json:"gateResultPath"`
+	RunnerID       string                `json:"runnerId"`
+	OwnerUserID    int64                 `json:"ownerUserId"`
+	ProjectID      string                `json:"projectId"`
+	NodeID         string                `json:"nodeId"`
+	AgentID        string                `json:"agentId"`
+	AgentVersion   int                   `json:"agentVersion"`
+	CLIVersion     string                `json:"cliVersion"`
+	Model          string                `json:"model"`
+	Effort         string                `json:"effort"`
 }
 
 func ValidWindowsMaterialPath(name string) bool {
@@ -103,7 +108,8 @@ func (s WindowsCodexSelection) ValidMaterial() bool {
 	_, err := hex.DecodeString(s.MaterialSHA256)
 	return ValidWindowsMaterialPath(s.MaterialPath) && len(s.MaterialSHA256) == 64 && err == nil &&
 		s.RoleSetSHA256 == "" && s.Roles == [5]WindowsRoleSummary{} && s.RepositoryID == "" &&
-		s.TaskBranch == "" && s.Service == "" && s.BaselineSHA == ""
+		s.TaskBranch == "" && s.Service == "" && s.BaselineSHA == "" &&
+		s.RequirementID == "" && s.RequirementRevision == 0 && s.PreviousRunID == ""
 }
 
 func (g GateResult) MatchesWindowsCodexResult(line string) bool {

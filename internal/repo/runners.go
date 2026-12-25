@@ -866,6 +866,9 @@ func (r *RunnersRepo) StartRunnerTask(id, runnerID string, now time.Time) error 
 			return ErrRunnerTaskLeaseLost
 		}
 		task, generation := decodeRunnerTask(row)
+		if task.StartedAt != nil && task.Invocation != nil && task.Invocation.WindowsCodex != nil && task.Invocation.WindowsCodex.RequirementID != "" {
+			return ErrRunnerTaskLeaseLost
+		}
 		if task.StartedAt == nil && windowsRoleTask(task) {
 			// The task is locked. Do not take a runner lock in reverse order.
 			runner, err := windowsRunner(tx, runnerID)
@@ -884,7 +887,7 @@ func (r *RunnersRepo) StartRunnerTask(id, runnerID string, now time.Time) error 
 		}
 		task.UpdatedAt = now
 		return tx.Model(&runnerTaskRow{}).Where("id = ?", id).Updates(map[string]any{
-			"status": task.Status, "payload": runnerTaskPayloadBytes(task, 0), "updated_at": now,
+			"status": task.Status, "payload": runnerTaskPayloadBytes(task, generation), "updated_at": now,
 		}).Error
 	})
 	if err == nil && refused {
@@ -1153,9 +1156,14 @@ func (r *RunnersRepo) RunnerTaskEvents(taskID string) []domain.RunnerTaskEvent {
 // worker has bridged. This keeps live observability polling proportional to
 // new output instead of repeatedly loading an entire CLI transcript.
 func (r *RunnersRepo) RunnerTaskEventsAfter(taskID string, after int64) []domain.RunnerTaskEvent {
+	events, _ := r.runnerTaskEventsAfter(taskID, after)
+	return events
+}
+
+func (r *RunnersRepo) runnerTaskEventsAfter(taskID string, after int64) ([]domain.RunnerTaskEvent, error) {
 	var rows []runnerTaskEventRow
 	if err := r.DB.Where("task_id = ? AND seq > ?", taskID, after).Order("seq").Find(&rows).Error; err != nil {
-		return []domain.RunnerTaskEvent{}
+		return []domain.RunnerTaskEvent{}, err
 	}
 	out := make([]domain.RunnerTaskEvent, 0, len(rows))
 	for _, row := range rows {
@@ -1165,7 +1173,7 @@ func (r *RunnersRepo) RunnerTaskEventsAfter(taskID string, after int64) []domain
 		}
 		out = append(out, ev)
 	}
-	return out
+	return out, nil
 }
 
 // DeregisterRunner removes a runner and everything that points at it: the

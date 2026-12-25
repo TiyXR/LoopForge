@@ -497,16 +497,12 @@ func (h *runsHandlers) run(c *gin.Context) {
 				return
 			}
 			if req.WindowsCodex != nil {
-				actor, ok := h.requestUser(c.Request, true)
-				if _, err := c.Request.Cookie(authCookieName); !ok || err != nil || c.GetHeader("Authorization") != "" || scheduledAssetsFrom(c.Request.Context()).Version.ID != "" || actor.ID <= 0 || req.Expected == nil || req.WindowsCodex.RoleSetSHA256 == "" {
-					c.JSON(http.StatusConflict, gin.H{"error": "请由机主从当前运行详情确认本次重做"})
-					return
-				}
-				if !h.requireProjectWriter(c, req.WindowsCodex.ProjectID) {
+				owner, ok := h.windowsDecisionOwner(c, req.WindowsCodex, req.Expected)
+				if !ok {
 					return
 				}
 				expect := decisionExpectation(req.NodeID, req.Expected)[0]
-				expect.Revision, expect.ManualRunUserID, expect.WindowsCodex = req.Expected.Revision, actor.ID, req.WindowsCodex
+				expect.Revision, expect.ManualRunUserID, expect.WindowsCodex = req.Expected.Revision, owner, req.WindowsCodex
 				respond(c, h.engine.RetryContext(c.Request.Context(), id, req.NodeID, req.Reason, req.Context, expect))
 				return
 			}
@@ -526,7 +522,27 @@ func (h *runsHandlers) run(c *gin.Context) {
 			respond(c, h.engine.DeclineRetry(id, req.NodeID))
 		}
 	case "/api/runs/:id/cancel":
-		respond(c, h.engine.Cancel(id))
+		run, err := h.repo.RunHeader(id)
+		if err != nil {
+			respond(c, err)
+			return
+		}
+		if s := run.ExecutionContext.WindowsCodex; s != nil && s.RequirementID != "" {
+			var req domain.HumanDecision
+			if !decodeOptional(c, &req) {
+				return
+			}
+			if _, ok := h.windowsDecisionOwner(c, s, req.Expected); !ok {
+				return
+			}
+			err = h.engine.CancelAtRevision(id, req.Expected.Revision)
+			if errors.Is(err, repo.ErrRunDecisionStale) {
+				err = HTTPError{Status: http.StatusConflict, Message: "运行已变化，请刷新后核对当前尝试"}
+			}
+		} else {
+			err = h.engine.Cancel(id)
+		}
+		respond(c, err)
 	case "/api/runs/:id/pause":
 		respond(c, h.engine.Pause(id))
 	case "/api/runs/:id/resume":
@@ -851,6 +867,17 @@ func clipRunText(value string, n int) string {
 		}
 	}
 	return clipped + "…"
+}
+
+func (h *runsHandlers) windowsDecisionOwner(c *gin.Context, s *domain.WindowsCodexSelection, expected *domain.NodeDecisionExpectation) (int64, bool) {
+	actor, ok := h.requestUser(c.Request, true)
+	if _, err := c.Request.Cookie(authCookieName); !ok || err != nil || c.GetHeader("Authorization") != "" ||
+		scheduledAssetsFrom(c.Request.Context()).Version.ID != "" || actor.ID <= 0 || actor.ID != s.OwnerUserID ||
+		expected == nil || expected.Revision < 1 || s.RoleSetSHA256 == "" {
+		c.JSON(http.StatusConflict, gin.H{"error": "请由机主从当前运行详情确认本次操作"})
+		return 0, false
+	}
+	return actor.ID, h.requireProjectWriter(c, s.ProjectID)
 }
 
 func decisionExpectation(nodeID string, expected *domain.NodeDecisionExpectation) []engine.NodeExpectation {

@@ -46,7 +46,7 @@ func checkWindowsRoleDispatch(tx *gorm.DB, row runRow, task domain.RunnerTask, n
 	if row.OwnerInstanceID == "" || row.Generation <= 0 || !windowsLeaseCurrent(row.LeaseUntil, now) {
 		return ErrRunLeaseLost
 	}
-	if task.StartedAt != nil || task.CompletedAt != nil || task.DesiredState != "" || task.Invocation == nil || task.Invocation.WindowsRole == nil {
+	if (task.StartedAt != nil) != (task.Status == domain.RunnerTaskRunning) || task.CompletedAt != nil || task.DesiredState != "" || task.Invocation == nil || task.Invocation.WindowsRole == nil {
 		return ErrRunnerTaskNotClaimable
 	}
 	switch task.Status {
@@ -54,7 +54,7 @@ func checkWindowsRoleDispatch(tx *gorm.DB, row runRow, task domain.RunnerTask, n
 		if task.Attempt != 0 || task.LeaseOwner != "" || task.LeaseUntil != nil {
 			return ErrRunnerTaskNotClaimable
 		}
-	case domain.RunnerTaskLeased:
+	case domain.RunnerTaskLeased, domain.RunnerTaskRunning:
 		if task.Attempt != 1 || task.LeaseOwner != task.RunnerID || !windowsLeaseCurrent(task.LeaseUntil, now) {
 			return ErrRunnerTaskLeaseLost
 		}
@@ -65,7 +65,7 @@ func checkWindowsRoleDispatch(tx *gorm.DB, row runRow, task domain.RunnerTask, n
 	if err != nil {
 		return err
 	}
-	if !windowsLeaseCurrent(row.LeaseUntil, now) || task.Status == domain.RunnerTaskLeased && !windowsLeaseCurrent(task.LeaseUntil, now) {
+	if !windowsLeaseCurrent(row.LeaseUntil, now) || task.Status != domain.RunnerTaskQueued && !windowsLeaseCurrent(task.LeaseUntil, now) {
 		return ErrRunnerTaskLeaseLost
 	}
 	if task.Invocation.WindowsRole.Key == "development" {
@@ -120,21 +120,18 @@ func loadWindowsDesignFacts(tx *gorm.DB, row runRow, pending *domain.RunnerTask)
 	if err := s.loadArtifactContents(&f.Run); err != nil {
 		return f, err
 	}
-	// Include terminal attempts and work on any machine. The management
-	// view is limited to the latest 200 tasks across all runs.
-	q := tx.Where(s.sqlPayloadJSONText("runId")+" = ?", f.Run.ID)
+	exclude := ""
 	if pending != nil {
 		// The claim already holds this row. An enqueue uses INSERT, so a
 		// collision on the same primary key cannot replace a previous task.
-		q = q.Where("id <> ?", pending.ID)
+		exclude = pending.ID
 	}
-	var rows []runnerTaskRow
-	if err := q.Find(&rows).Error; err != nil {
+	tasks, err := s.windowsRunTasks(f.Run.ID, exclude)
+	if err != nil {
 		return f, err
 	}
 	var previousAttempt int
-	for _, row := range rows {
-		prior := runnerTaskFromRow(row)
+	for _, prior := range tasks {
 		if prior.RunID != f.Run.ID || prior.CompletedAt == nil || prior.LeaseOwner != "" || prior.LeaseUntil != nil ||
 			prior.Status != domain.RunnerTaskSuccess && prior.Status != domain.RunnerTaskFailed && prior.Status != domain.RunnerTaskCanceled ||
 			prior.ExitUnconfirmed() || prior.Error == domain.RunnerTaskLeaseExpired || prior.StartedAt != nil && prior.ExitCode == nil {

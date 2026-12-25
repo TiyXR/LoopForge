@@ -130,6 +130,9 @@ func (e *Engine) windowsRoleSelection(wf domain.WorkflowDefinition, r domain.Run
 	if err := r.CheckWindowsCodexSelection(&s); err != nil {
 		return none, err
 	}
+	if err := e.repo.CheckWindowsPredecessor(wf, s); err != nil {
+		return none, err
+	}
 	return s, nil
 }
 

@@ -1248,6 +1248,9 @@ func (r *RunsRepo) writeRunOnce(run domain.Run, lockKey string, guard ...runWrit
 		if err := r.prepareRunAdmission(tx, &run, current, err == nil, lockKey); err != nil {
 			return err
 		}
+		if err := r.checkWindowsRunWrite(tx, run, current); err != nil {
+			return err
+		}
 		if run.Status == "queued" {
 			if err := tx.Model(&runRow{}).Where("id = ?", run.ID).Updates(map[string]any{"owner_instance_id": "", "lease_until": nil, "cancel_requested": false, "pause_requested": false}).Error; err != nil {
 				return err
@@ -2297,12 +2300,16 @@ func finishTelemetryPage(events []domain.TelemetryEvent, seq int64, hasMore bool
 // RequestRunCancel durably flags a live run (running or waiting) for
 // cancellation so any worker observing the heartbeat will settle it.
 func (r *RunsRepo) RequestRunCancel(id string) (domain.Run, error) {
-	return r.requestRunControl(id, true, false)
+	return r.RequestRunCancelAtRevision(id, 0)
+}
+
+func (r *RunsRepo) RequestRunCancelAtRevision(id string, revision int) (domain.Run, error) {
+	return r.requestRunControl(id, true, false, revision)
 }
 
 // RequestRunPause flags a running or waiting run for an explicit pause.
 func (r *RunsRepo) RequestRunPause(id string) (domain.Run, error) {
-	return r.requestRunControl(id, false, true)
+	return r.requestRunControl(id, false, true, 0)
 }
 
 // RunControlRequested reads only the durable pause/cancel bits. The worker
@@ -2353,10 +2360,13 @@ func (r *RunsRepo) SettleRunPauseAtGate(run domain.Run) (bool, error) {
 	return res.RowsAffected == 1, res.Error
 }
 
-func (r *RunsRepo) requestRunControl(id string, cancelRequested, pauseRequested bool) (domain.Run, error) {
+func (r *RunsRepo) requestRunControl(id string, cancelRequested, pauseRequested bool, revision int) (domain.Run, error) {
 	now := time.Now().UTC()
-	allowed := "status IN ('running', 'waiting')"
-	res := r.DB.Model(&runRow{}).Where("id = ? AND "+allowed, id).Updates(map[string]any{
+	q := r.DB.Model(&runRow{}).Where("id = ? AND status IN ('running', 'waiting')", id)
+	if revision != 0 {
+		q = q.Where("revision = ? AND cancel_requested = ?", revision, false)
+	}
+	res := q.Updates(map[string]any{
 		"cancel_requested": cancelRequested,
 		"pause_requested":  pauseRequested,
 		"revision":         gorm.Expr("revision + 1"),
@@ -2366,6 +2376,9 @@ func (r *RunsRepo) requestRunControl(id string, cancelRequested, pauseRequested 
 		return domain.Run{}, fmt.Errorf("request run control: %w", res.Error)
 	}
 	if res.RowsAffected == 0 {
+		if revision != 0 {
+			return domain.Run{}, ErrRunDecisionStale
+		}
 		if _, ok := takeRun(r.DB, id); !ok {
 			return domain.Run{}, fmt.Errorf("run not found")
 		}

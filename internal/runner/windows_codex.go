@@ -67,10 +67,13 @@ func (d *Daemon) executeWindowsCodex(ctx context.Context, task domain.RunnerTask
 	} else if result.status == domain.RunnerTaskSuccess && role != nil {
 		if role.Key == "development" {
 			if err := d.confirmWindowsCommit(ctx, task.ID); err != nil {
-				if ctx.Err() != nil || errors.Is(err, context.Canceled) {
-					return execResult{status: domain.RunnerTaskCanceled, exitCode: -1, errMsg: "runner stopped"}
+				if task.Invocation.WindowsCodex.RequirementID == "" {
+					result.exitCode = -1
 				}
-				return execResult{status: domain.RunnerTaskFailed, exitCode: -1, errMsg: "无法确认开发任务仍在运行，未提交候选"}
+				if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+					return execResult{status: domain.RunnerTaskCanceled, exitCode: result.exitCode, errMsg: "runner stopped"}
+				}
+				return execResult{status: domain.RunnerTaskFailed, exitCode: result.exitCode, errMsg: "无法确认开发任务仍在运行，未提交候选"}
 			}
 		}
 		task.Result = result.result

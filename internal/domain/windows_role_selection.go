@@ -64,6 +64,9 @@ func (f WindowsDesignFacts) roleSelection(flow WindowsDesignFlow, machine Window
 		Model: "gpt-6.3-astra", Effort: "high", NodeID: flow.Requirements,
 		GateResultPath: ".agentflow/gate-results/" + flow.Requirements + "/attempt-1.json",
 	}
+	if b.Focus != nil {
+		s.RequirementID, s.RequirementRevision, s.PreviousRunID = b.RequirementID, b.Revision, b.Focus.PreviousRunID
+	}
 	// Use the published nodes, never a Run's incremented retry limits. Stable
 	// role order also makes the summary independent of the designer layout.
 	ordered := [...]string{flow.Requirements, flow.Design, flow.Development, flow.Review, flow.Test}

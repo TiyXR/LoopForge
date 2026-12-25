@@ -48,7 +48,7 @@ func (f WindowsDesignFacts) CheckRetry(id string) error {
 	}
 	t := evidence.Task
 	if t.ID == "" || t.Status != RunnerTaskSuccess && t.Status != RunnerTaskFailed ||
-		t.DesiredState != "" || t.CompletedAt == nil || t.ExitUnconfirmed() || f.checkInvocation(flow, t, "failed") != nil || !evidence.confirmedExit() {
+		t.DesiredState != "" || f.checkInvocation(flow, t, "failed") != nil || !evidence.ConfirmedExit() {
 		return bad
 	}
 	if id != failed && !(id == flow.Development && (failed == flow.Review || failed == flow.Test)) &&
@@ -106,13 +106,20 @@ func (f WindowsDesignFacts) retiredDevelopment(design Artifact) bool {
 
 // A refusal before the runner started carries no process events. Once
 // started, a terminal status and exit code alone do not prove termination.
-func (e WindowsRoleEvidence) confirmedExit() bool {
+func (e WindowsRoleEvidence) ConfirmedExit() bool {
 	t := e.Task
+	if t.ID == "" || t.Invocation == nil || t.Invocation.WindowsRole == nil || t.CompletedAt == nil ||
+		t.LeaseOwner != "" || t.LeaseUntil != nil || t.ExitUnconfirmed() || t.Error == RunnerTaskLeaseExpired ||
+		t.DesiredState != "" && t.DesiredState != RunnerTaskDesiredCancel ||
+		t.Status != RunnerTaskSuccess && t.Status != RunnerTaskFailed && t.Status != RunnerTaskCanceled {
+		return false
+	}
 	if t.StartedAt == nil {
 		// A Runner rejection before StartTask carries only the default
 		// recovery marker. Never reopen a partial output or a lost lease.
 		empty := t.Outputs == nil || reflect.DeepEqual(t.Outputs, &RunnerTaskOutputs{RecoveryState: RunRecoveryNone})
-		return t.Status == RunnerTaskFailed && t.Error != RunnerTaskLeaseExpired && empty && len(e.Events) == 0
+		return (t.Status == RunnerTaskFailed || t.Status == RunnerTaskCanceled) &&
+			t.Result == "" && len(t.Artifacts) == 0 && empty && len(e.Events) == 0
 	}
 	if t.CompletedAt.Before(*t.StartedAt) {
 		return false

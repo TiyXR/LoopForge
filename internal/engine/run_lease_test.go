@@ -685,6 +685,15 @@ func TestShouldCommitNodeOutcome(t *testing.T) {
 	if shouldCommitNodeOutcome(r, succeeded, 1, 1, true) {
 		t.Fatal("success must not rewrite succeeded")
 	}
+	r.Status = "running"
+	r.ExecutionContext.WindowsCodex = &domain.WindowsCodexSelection{RequirementID: "R"}
+	if !shouldCommitNodeOutcome(r, running, 1, 8, true) || shouldCommitNodeOutcome(r, running, 1, 1, true) {
+		t.Fatal("revision-bound outcome did not match the current attempt")
+	}
+	r.CancelRequested = true
+	if shouldCommitNodeOutcome(r, running, 1, 8, true) {
+		t.Fatal("late success advanced a cancelled role")
+	}
 }
 
 func TestNodeFailedDoesNotOverwriteSucceeded(t *testing.T) {

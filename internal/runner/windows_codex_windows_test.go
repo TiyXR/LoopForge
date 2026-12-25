@@ -14,7 +14,44 @@ import (
 
 	"agentflow/internal/auth"
 	"agentflow/internal/domain"
+	"agentflow/internal/runtime"
 )
+
+type stoppedRole struct {
+	cvRRunnerSandbox
+	cancel context.CancelFunc
+	exit   int
+}
+
+func (s *stoppedRole) Exec(ctx context.Context, _ runtime.CommandSpec, sink runtime.EventSink) (string, error) {
+	s.cancel()
+	if s.exit >= 0 {
+		sink(domain.TelemetryEvent{Name: "process.finished", Attributes: map[string]any{"exitCode": s.exit}})
+	}
+	return "", ctx.Err()
+}
+
+type exitTransport struct{}
+
+func (exitTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return &http.Response{StatusCode: http.StatusNoContent, Body: http.NoBody}, nil
+}
+
+func TestWindowsRevisionCanceledExit(t *testing.T) {
+	d := &Daemon{client: NewClient("https://example.invalid")}
+	d.client.http.Transport = exitTransport{}
+	task := domain.RunnerTask{ID: "cancel", Invocation: &domain.RunnerInvocation{
+		WindowsCodex: &domain.WindowsCodexSelection{RequirementID: "R"},
+	}}
+	for _, exit := range []int{1, 0, -1} {
+		ctx, cancel := context.WithCancel(t.Context())
+		got := d.executeSandboxProcess(ctx, task, &stoppedRole{cancel: cancel, exit: exit}, runtime.CommandSpec{})
+		cancel()
+		if got.status != domain.RunnerTaskCanceled || got.exitCode != exit {
+			t.Fatalf("got %s exit %d, want cancelled exit %d", got.status, got.exitCode, exit)
+		}
+	}
+}
 
 func windowsBindCode(t *testing.T, server *httptest.Server, user domain.User) string {
 	t.Helper()

@@ -736,6 +736,9 @@ func (r *CatalogRepo) publishStoredWorkflow(id string) (domain.WorkflowDefinitio
 		}
 		return v, nil
 	}
+	if err := checkWindowsPublication(r.DB, id); err != nil {
+		return domain.WorkflowDefinition{}, err
+	}
 	v.Version = nextWorkflowVersion(v)
 	v.Status = "published"
 	if err := r.putWorkflow(v, true); err != nil {
