@@ -90,35 +90,7 @@ func (h *runnersHandlers) runnerTaskInputFile(c *gin.Context) {
 			c.Data(http.StatusOK, "application/octet-stream", asset.Data)
 			return
 		}
-		art, body, err := h.repo.OpenArtifactContent(c.Request.Context(), task.RunID, input.ArtifactID)
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "read task input artifact: " + err.Error()})
-			return
-		}
-		defer body.Close()
-		if role := task.Invocation.WindowsRole; role != nil {
-			b, err := domain.ParseWindowsDesignBrief(task.Prompt)
-			if err != nil {
-				c.JSON(http.StatusConflict, gin.H{"error": "invalid role brief"})
-				return
-			}
-			if b.Focus != nil {
-				raw, err := io.ReadAll(io.LimitReader(body, domain.MaxInlineRunnerArtifactBytes+1))
-				if err != nil || len(raw) > domain.MaxInlineRunnerArtifactBytes {
-					c.JSON(http.StatusConflict, gin.H{"error": "incomplete role input"})
-					return
-				}
-				art.Content = string(raw)
-				view, err := b.WindowsInput(role.Key, art)
-				if err != nil || view.SHA256 != input.SHA256 {
-					c.JSON(http.StatusConflict, gin.H{"error": "role input changed"})
-					return
-				}
-				c.Data(http.StatusOK, "application/octet-stream", []byte(view.Content))
-				return
-			}
-		}
-		c.DataFromReader(http.StatusOK, art.Size, "application/octet-stream", body, nil)
+		h.transferInput(c, task, input)
 		return
 	}
 	c.JSON(http.StatusNotFound, gin.H{"error": "file is not an input of this task"})
@@ -152,4 +124,36 @@ func (h *runnersHandlers) validateRunnerOutputTransfer(c *gin.Context, runnerID 
 		}
 	}
 	return true
+}
+
+func (h *runnersHandlers) transferInput(c *gin.Context, task domain.RunnerTask, input domain.RunnerInputFile) {
+	art, body, err := h.repo.OpenArtifactContent(c.Request.Context(), task.RunID, input.ArtifactID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "read task input artifact: " + err.Error()})
+		return
+	}
+	defer body.Close()
+	if role := task.Invocation.WindowsRole; role != nil {
+		b, err := domain.ParseWindowsDesignBrief(task.Prompt)
+		if err != nil {
+			c.JSON(http.StatusConflict, gin.H{"error": "invalid role brief"})
+			return
+		}
+		if b.Focus != nil {
+			raw, err := io.ReadAll(io.LimitReader(body, domain.MaxInlineRunnerArtifactBytes+1))
+			if err != nil || len(raw) > domain.MaxInlineRunnerArtifactBytes {
+				c.JSON(http.StatusConflict, gin.H{"error": "incomplete role input"})
+				return
+			}
+			art.Content = string(raw)
+			view, err := b.WindowsInput(role.Key, art)
+			if err != nil || view.SHA256 != input.SHA256 {
+				c.JSON(http.StatusConflict, gin.H{"error": "role input changed"})
+				return
+			}
+			c.Data(http.StatusOK, "application/octet-stream", []byte(view.Content))
+			return
+		}
+	}
+	c.DataFromReader(http.StatusOK, art.Size, "application/octet-stream", body, nil)
 }

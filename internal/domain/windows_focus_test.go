@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestWindowsFocusBrief(t *testing.T) {
@@ -63,5 +64,38 @@ func TestWindowsFocusSelectsCurrentInputs(t *testing.T) {
 		if _, err := b.WindowsInput("review", a); err == nil {
 			t.Fatal("changed upstream bytes")
 		}
+	}
+}
+
+func TestWindowsFocusRetiredDesign(t *testing.T) {
+	b := WindowsDesignBrief{Focus: &WindowsFocus{Version: 1}, Goal: "goal", windowsGoal: windowsGoal{RequirementID: "R", Revision: 3}}
+	a := Artifact{ID: "first", NodeID: "design", Name: "design", Attempt: 1, Content: `{"goal":"goal","revision":3,"requirementId":"R","decision":"implement","allowedFiles":["mod"],"dependencies":[],"removeDependencies":[],"rationale":"current"}`}
+	a.SHA256 = windowsDigest(a.Content)
+	narrowed, err := b.WindowsInput("development", a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := Artifact{ID: "second", NodeID: "design", Name: "design", Attempt: 2}
+	now := time.Now()
+	inv := &RunnerInvocation{}
+	f := WindowsDesignFacts{Run: Run{Artifacts: []Artifact{a}}, Development: WindowsRoleEvidence{Task: RunnerTask{Invocation: inv, CompletedAt: &now}}}
+	inv.Inputs = []RunnerInputFile{{ArtifactID: a.ID, SHA256: narrowed.SHA256}}
+	if !f.retiredDevelopment(b, next) {
+		t.Fatal("correct prior projected design was lost")
+	}
+	if f.retiredDevelopment(b, a) {
+		t.Fatal("accepted current design as retired")
+	}
+	view, _ := b.WindowsInput("review", a)
+	for _, wrong := range []RunnerInputFile{{ArtifactID: a.ID, SHA256: a.SHA256}, {ArtifactID: a.ID, SHA256: view.SHA256}, {ArtifactID: "other", SHA256: narrowed.SHA256}} {
+		inv.Inputs[0] = wrong
+		if f.retiredDevelopment(b, next) {
+			t.Fatal("unrelated input accepted")
+		}
+	}
+	inv.Inputs[0] = RunnerInputFile{ArtifactID: a.ID, SHA256: narrowed.SHA256}
+	f.Run.Artifacts[0].Content += " "
+	if f.retiredDevelopment(b, next) {
+		t.Fatal("changed bytes accepted")
 	}
 }

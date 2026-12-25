@@ -177,6 +177,10 @@ func (a *windowsAppServer) verifyUsage(thread string, identity domain.WindowsCod
 
 func (t *windowsTurn) emitFailure(err error) {
 	attrs := map[string]any{"turnStarted": t.started, "commandStarted": t.commandID != "", "turnCompleted": t.finished}
+	if t.role != nil {
+		attrs["commandStarted"] = t.role.commandStarted
+		t.attachReceipt(attrs)
+	}
 	var evidence windowsEvidenceError
 	if errors.As(err, &evidence) {
 		attrs["detail"] = evidence.detail
@@ -247,6 +251,8 @@ func (s *WindowsCodex) runTurn(ctx context.Context, sink EventSink) (line string
 		if err == nil {
 			s.outputs = outputs
 			turn.completed()
+		} else if turn.role != nil {
+			turn.emitFailure(err)
 		}
 	}()
 	if _, err = s.material(); err != nil {
@@ -257,7 +263,6 @@ func (s *WindowsCodex) runTurn(ctx context.Context, sink EventSink) (line string
 	cmd := s.cli(process, s.command.Argv[1:]...)
 	cmd.Stdin = s.command.Stdin
 	if err = turn.bindInput(cmd); err != nil {
-		turn.emitFailure(err)
 		return "", err
 	}
 	_, processErr := runCommand(cmd, func(e domain.TelemetryEvent) {
@@ -298,7 +303,9 @@ func (s *WindowsCodex) runTurn(ctx context.Context, sink EventSink) (line string
 		turn.emit(event)
 	}
 	if err != nil {
-		turn.emitFailure(err)
+		if turn.role == nil {
+			turn.emitFailure(err)
+		}
 		return "", err
 	}
 	return line, nil

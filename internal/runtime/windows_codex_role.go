@@ -16,20 +16,20 @@ import (
 // nor the JSON answer can be inherited by a later attempt.
 type windowsRoleTurn struct {
 	domain.WindowsCodexRole
-	version                    int
-	path, instructions, answer string
-	required                   []string
-	tools                      map[string]string
-	calls                      map[string]bool
-	searches                   []domain.WindowsCodexSearch
-	used                       bool
-	profile                    windowsMXC
-	writable                   []string
-	prompt, localContext       string
-	test                       *domain.WindowsTestExecution
-	read                       *domain.WindowsFocusRead
-	readCommand                string
-	readVerified               bool
+	version                      int
+	path, instructions, answer   string
+	required                     []string
+	tools                        map[string]string
+	calls                        map[string]bool
+	searches                     []domain.WindowsCodexSearch
+	used                         bool
+	profile                      windowsMXC
+	writable                     []string
+	prompt, localContext         string
+	test                         *domain.WindowsTestExecution
+	read                         *domain.WindowsFocusRead
+	readCommand                  string
+	readVerified, commandStarted bool
 }
 
 // The v1 Prepare path never infers a role from a prompt or filename.
@@ -168,9 +168,14 @@ func (t *windowsTurn) completed() {
 			"schemaSHA256": WorkspaceContentSHA(r.Schema), "artifactSHA256": WorkspaceContentSHA(r.answer),
 			"gateDecision": t.decision, "webSearch": r.searches,
 		}
-		if t.input != nil && t.input.sent {
-			maps.Copy(event.Attributes, t.input.receipt)
-		}
+		t.attachReceipt(event.Attributes)
 	}
 	t.emit(event)
+}
+
+func (t *windowsTurn) attachReceipt(attrs map[string]any) {
+	if t.role != nil && t.input != nil && t.input.sent {
+		attrs["role"], attrs["roleSHA256"] = t.role.Key, t.role.SHA256
+		maps.Copy(attrs, t.input.receipt)
+	}
 }

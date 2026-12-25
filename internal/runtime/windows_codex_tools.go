@@ -18,6 +18,7 @@ func (t *windowsTurn) roleCommand(event, id, command, status string, exit *int, 
 	key := "command_execution:" + digest
 	previous, seen := r.tools[id]
 	if event == "item.started" && !seen && status == "in_progress" && exit == nil {
+		r.commandStarted = true
 		r.tools[id] = key
 		return nil
 	}

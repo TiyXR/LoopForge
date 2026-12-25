@@ -89,15 +89,16 @@ func (f WindowsDesignFacts) CheckRetry(id string) error {
 
 // A developer may have stopped before a commit and requested a new design.
 // A later reuse decision skips the node without erasing its previous attempt.
-func (f WindowsDesignFacts) retiredDevelopment(design Artifact) bool {
+func (f WindowsDesignFacts) retiredDevelopment(b WindowsDesignBrief, design Artifact) bool {
 	t := f.Development.Task
 	if t.Invocation == nil || t.Outputs != nil && t.Outputs.WindowsCandidate != nil || t.CompletedAt == nil {
 		return false
 	}
 	for _, in := range t.Invocation.Inputs {
 		for _, a := range f.Run.Artifacts {
-			if a.Name == "design" && a.NodeID == design.NodeID && a.ID == in.ArtifactID && a.SHA256 == in.SHA256 && a.Attempt < design.Attempt {
-				return true
+			if a.Name == "design" && a.NodeID == design.NodeID && a.ID == in.ArtifactID && a.Attempt < design.Attempt {
+				view, err := b.WindowsInput("development", a)
+				return err == nil && view.SHA256 == in.SHA256
 			}
 		}
 	}

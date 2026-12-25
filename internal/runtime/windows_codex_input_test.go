@@ -171,3 +171,21 @@ func TestWindowsCodexInputRejections(t *testing.T) {
 		t.Fatal("changed P02 input")
 	}
 }
+
+func TestWindowsCodexInputFailureReceipt(t *testing.T) {
+	for _, sent := range []bool{false, true} {
+		for _, err := range []error{errWindowsRead, context.Canceled, errWindowsUsage} {
+			var got domain.TelemetryEvent
+			turn := newWindowsTurn("", "", func(e domain.TelemetryEvent) { got = e })
+			turn.role = &windowsRoleTurn{tools: map[string]string{}}
+			if e := turn.roleCommand("item.started", "read", "read command", "in_progress", nil, nil); e != nil {
+				t.Fatal(e)
+			}
+			turn.input = &windowsRoleInput{receipt: map[string]any{"stdinBytes": 20}, sent: sent}
+			turn.emitFailure(err)
+			if got.Name != "model.error" || got.Attributes["commandStarted"] != true || (got.Attributes["stdinBytes"] == 20) != sent {
+				t.Fatal("wrong input receipt on failure", err, sent)
+			}
+		}
+	}
+}
