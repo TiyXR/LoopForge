@@ -30,6 +30,7 @@ import (
 // 每仓库串行锁）。issues 领域经注入的指针发起 clarify。
 type streamHandlers struct {
 	*deps
+	recoveryWindows stdsync.Map // Run ID -> a single automatic detail read per fallback interval
 	runObservers    stdsync.Map // Run ID -> one workbench stream eligible for automatic recovery
 	clarifyMu       stdsync.Mutex
 	clarifyCancels  map[string]context.CancelFunc
@@ -39,6 +40,27 @@ type streamHandlers struct {
 	clarifyRun      clarifyExecFunc
 	// predecessor closes when the process this one took over from exits.
 	predecessor <-chan struct{}
+}
+
+// An SSE connection can disappear before another browser opens, or a
+// proxy may reject every stream. Coordinate automatic recovery separately
+// from the stream lifetime. HEAD never loads or returns any run data.
+// Interactive reads, the initial snapshot and event wake-ups are unaffected.
+func (h *streamHandlers) runObserverWindow(c *gin.Context) {
+	id := c.Param("id")
+	ms, err := strconv.Atoi(c.GetHeader("X-LoopForge-Wait-Ms"))
+	c.Header("Cache-Control", "no-store")
+	if id == "" || err != nil || ms < 5000 || ms > 300000 {
+		c.Status(400)
+		return
+	}
+	if _, busy := h.recoveryWindows.LoadOrStore(id, true); busy {
+		c.Header("X-LoopForge-Run-Observer", "follower")
+	} else {
+		c.Header("X-LoopForge-Run-Observer", "leader")
+		time.AfterFunc(time.Duration(ms)*time.Millisecond, func() { h.recoveryWindows.Delete(id) })
+	}
+	c.Status(204)
 }
 
 // Share only the fallback decision. Every visitor keeps the existing

@@ -35,6 +35,13 @@ function fixture({host='127.0.0.1',initial=run()}={}){
   const fetch=async(path,{signal,headers,method='GET'})=>{
     const url=new URL(path,'http://example.test/');
     calls.push({method,path:url.pathname,params:url.searchParams,at:now});
+    if(method==='HEAD'){
+      assert.equal(url.pathname,'/api/runs/tracked/wait');
+      const duration=Number(headers['X-LoopForge-Wait-Ms']);
+      assert.ok(duration>=5000&&duration<=300000);
+      const elected=state.elect?.(now,duration)||'leader';
+      return new Response(null,{status:204,headers:{'X-LoopForge-Run-Observer':elected}});
+    }
     if(url.pathname.endsWith('/stream')){
       assert.equal(headers['X-LoopForge-Watch'],'1');
       if(state.streamFailure)return state.streamFailure();
@@ -264,7 +271,7 @@ test('no frames trigger fallback, closing the final port aborts an in-flight rea
   await f.tick(6*60*60*1000);
   assert.equal(b.messages.at(-1).stop,'timeout');
   assert.equal(f.timers.size,0);
-  assert.ok(f.calls.every(c=>c.method==='GET'));
+  assert.ok(f.calls.every(c=>c.method==='GET'||c.method==='HEAD'&&c.path.endsWith('/wait')));
 });
 
 for(const status of ['running','failed']){
@@ -361,4 +368,43 @@ test('a stale receipt for the prior attempt cannot end a reset run during backof
   await f.tick(10000);
   assert.equal(a.messages.at(-2).run.nodes.dev.attempt,2);
   assert.equal(a.messages.at(-1).stop,'done');
+});
+
+test('unavailable SSE still permits an authoritative read after the initial delay',async()=>{
+  const f=fixture();
+  f.state.streamFailure=()=>new Response('',{status:503});
+  const tab=f.attach();
+  await flush();
+  f.state.run=run(22,'succeeded');
+  await f.tick(59999);
+  assert.deepEqual(f.checks(),[]);
+  await f.tick(1);
+  assert.deepEqual(f.checks(),[60000]);
+  assert.equal(tab.messages.at(-1).stop,'done');
+  assert.equal(f.timers.size,0);
+});
+
+test('independent browsers losing successive leader streams do not both poll',async()=>{
+  const a=fixture(),b=fixture();
+  let until=0;
+  a.state.elect=b.state.elect=(now,delay)=>{
+    if(now<until)return 'follower';
+    until=now+delay;
+    return 'leader';
+  };
+  const first=a.attach();
+  await flush();
+  a.streams[0].end();
+  await flush();
+  await b.tick(1000);
+  const second=b.attach();
+  await flush();
+  b.streams[0].end();
+  await flush();
+  await a.tick(5000);
+  await b.tick(5000);
+  assert.deepEqual(a.checks(),[0,5000]);
+  assert.deepEqual(b.checks(),[1000]);
+  assert.equal(second.messages.at(-1).stop,'manual');
+  first.detach();
 });

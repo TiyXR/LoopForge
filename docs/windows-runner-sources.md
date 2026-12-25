@@ -48,10 +48,10 @@ Build the platform, Runner and Gate from the same revision. Runner `0.13.12` adv
 
 - The original five-role template stays at version 1. Template 2 requires a `focus.version=1` brief, current rule and exact role bindings. Each attempt receives the current brief, selected handoffs, scoped feedback and its own test or read evidence.
 - Lifecycle events report segment sizes and SHA-256 for delivered input. A cancelled test can report `windows.test_stopped` with its paired process exit. Confirm every dispatched attempt and release the lease before reopening. A controller refusal before enqueue is recorded separately.
-- Read `windowsFocus` on the run detail. Confirm retry or cancellation against the observed revision. A correction cites the original attempt. After two consecutive failures of the same cause, supply the previous approach, new evidence and a different plan. Keep linked runs for history. The workbench uses one shared observer per target where supported. On unsupported browsers a lost stream requires a manual check.
+- Read `windowsFocus` on the run detail. Confirm retry or cancellation against the observed revision. A correction cites the original attempt. After two consecutive failures of the same cause, supply the previous approach, new evidence and a different plan. Keep linked runs for history. The workbench uses one shared observer per target where supported. On unsupported browsers a lost stream requires a manual check. On a single platform instance, an automatic fallback first uses HEAD on the existing run wait path with a 5–300 second interval in X-LoopForge-Wait-Ms. The response coordinates observers without returning run data. Only the elected observer reads the run. Keep HEAD available through the local proxy.
 
 平台、Runner 与 Gate 必须来自同一提交。Windows Runner `0.13.12` 声明 `windows_codex_loop_v2`。替换 `0.13.11` 的配套程序前须停派并确认退出。保留原版以便回退，重新探测本机目录、核对角色绑定并预检。版本变化后原选择失效。无需迁移数据库。
 
 - 保留第一版五角色模板。第二版要求 `focus.version=1` 简报、当前规则和准确的角色绑定。每次尝试仅接收当前简报、选定的上游结论、限定的反馈及本次测试或读取凭据。
 - 生命周期事件记录实发输入各段的长度与 SHA-256。测试取消时可用成对的进程退出记录和 `windows.test_stopped` 确认未启动模型。主控单独记录入队前拒派。重开前须逐次核实退出并释放租约。
-- 运行详情的 `windowsFocus` 提供纠正与退出状态。重做或取消须确认目标修订。纠正记录关联原尝试。连续两次同因失败时须补充已试方法、新证据和不同方案。保留关联运行以便追溯。浏览器支持时同一目标共用观察者，不支持时断流后须手动核对。
+- 运行详情的 `windowsFocus` 提供纠正与退出状态。重做或取消须确认目标修订。纠正记录关联原尝试。连续两次同因失败时须补充已试方法、新证据和不同方案。保留关联运行以便追溯。浏览器支持时同一目标共用观察者，不支持时断流后须手动核对。单平台实例中，自动回退先对运行的 wait 路径发 HEAD 请求，X-LoopForge-Wait-Ms 以毫秒传入 5 至 300 秒的间隔。服务端仅协调观察者，不返回运行数据。仅选中的观察者读取运行。本地代理须允许 HEAD。

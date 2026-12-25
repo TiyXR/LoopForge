@@ -200,6 +200,15 @@ function observeRun({id,lang,known={id},minimum=0,pause},notify,shared){
     connection=new AbortController();
     guard();
     try{
+      // The stream leader may already be offline when a second browser
+      // subscribes. Ask the same platform for the recovery window without
+      // reading the task. Only one browser proceeds to the detail endpoint.
+      const slot=await fetch(base+'/wait',{method:'HEAD',signal:connection.signal,cache:'no-store',redirect:'error',
+        headers:{...headers,'X-LoopForge-Wait-Ms':String(Math.min(300000,Math.max(floor,delay)))}});
+      if(closed)return;
+      if(!slot.ok)throw Object.assign(new Error('Observer unavailable'),{
+        status:slot.status,retry:runRetryDelay(slot.headers.get('Retry-After'))});
+      if(slot.headers.get('X-LoopForge-Run-Observer')!=='leader')return stop('manual');
       const changed=await verify();
       if(closed)return;
       if(!changed)delay=Math.min(300000,Math.max(delay,floor)*2);
@@ -239,7 +248,16 @@ function observeRun({id,lang,known={id},minimum=0,pause},notify,shared){
       });
       retry(new Error('Disconnected'));
     }catch(error){
-      if(resuming&&!latest)delay=Math.min(300000,delay*2);
+      if(resuming&&!latest){
+        // A permanently unavailable stream must not hide a finished run.
+        // Respect a server deadline before trying a different transport.
+        if(!closed&&!follower&&!connected&&!error.retry&&![401,403,404,429].includes(error.status)){
+          disconnect();
+          connected=true;
+          return check();
+        }
+        delay=Math.min(300000,delay*2);
+      }
       retry(error);
     }
   }

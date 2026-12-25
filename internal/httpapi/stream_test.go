@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"agentflow/internal/domain"
@@ -127,5 +128,51 @@ func TestWindowsFocusObserverSelection(t *testing.T) {
 	got := publicRun(domain.Run{WorkflowSnapshot: w}, true)
 	if tags := got.WorkflowSnapshot.Tags; len(tags) != 1 || tags[0] != "long-build" {
 		t.Fatal("lost build delay")
+	}
+}
+
+func TestWindowsFocusStaggeredBrowserRecovery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := &streamHandlers{}
+		g := gin.New()
+		g.HEAD("/api/runs/:id/wait", h.runObserverWindow)
+		check := func(id, delay, want string, code int) {
+			t.Helper()
+			r := httptest.NewRequest(http.MethodHead, "/api/runs/"+id+"/wait", nil)
+			r.Header.Set("X-LoopForge-Wait-Ms", delay)
+			w := httptest.NewRecorder()
+			g.ServeHTTP(w, r)
+			if w.Code != code || w.Body.Len() != 0 || w.Header().Get("X-LoopForge-Run-Observer") != want {
+				t.Fatalf("observer: %d %v", w.Code, w.Header())
+			}
+		}
+		check("a", "4999", "", 400)
+		check("a", "5000", "leader", 204)
+		time.Sleep(time.Second)
+		check("a", "5000", "follower", 204)
+		check("b", "60000", "leader", 204)
+		time.Sleep(4 * time.Second)
+		synctest.Wait()
+		check("a", "5000", "leader", 204)
+		check("b", "60000", "follower", 204)
+	})
+}
+
+func TestWindowsFocusLongBuildSummary(t *testing.T) {
+	st, err := repo.OpenTest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	r := domain.Run{ID: "tagged", WorkflowID: "build", Status: "queued", WorkflowSnapshot: domain.WorkflowDefinition{ID: "build", Tags: []string{"long-build", "unrelated"}}}
+	if err := st.PutRun(r); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := st.RunSummaries()
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("summary: %v rows=%d", err, len(rows))
+	}
+	if tags := publicRun(rows[0], true).WorkflowSnapshot.Tags; len(tags) != 1 || tags[0] != "long-build" {
+		t.Fatalf("summary tags=%v", tags)
 	}
 }
