@@ -28,7 +28,7 @@ func TestWindowsCodexTurnEvidence(t *testing.T) {
 	const gateEnd = `{"type":"item.completed","item":{` + submit + `,"result":{"content":[]},"status":"completed"}}`
 	const gate = gateStart + "\n" + gateEnd
 	const answer = `{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"item|4"}}`
-	const end = `{"type":"turn.completed","usage":{"input_tokens":45,"cached_input_tokens":5,"output_tokens":8,"reasoning_output_tokens":2}}`
+	const end = `{"type":"turn.completed","usage":{"input_tokens":45,"cached_input_tokens":5,"cache_write_input_tokens":0,"output_tokens":8,"reasoning_output_tokens":2}}`
 	run := func(events ...string) *windowsTurn {
 		result := newWindowsTurn("private test material\n", "材料 A/内容.txt", func(e domain.TelemetryEvent) {
 			raw, _ := json.Marshal(e)
@@ -68,9 +68,8 @@ func TestWindowsCodexTurnEvidence(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tc.proof.observe(domain.TelemetryEvent{Name: "process.finished", Attributes: map[string]any{"exitCode": tc.exit}})
-			a, _ := syntheticAppServer(`{"threadUsage":null}`)
-			_, err := a.checkUsage(thread, domain.WindowsCodexSelection{})
-			checkWindowsEvidence(t, tc.proof, err, errWindowsUsage, "missing_usage_proof", "usage_null", tc.want)
+			_, err := tc.proof.checkRollout(domain.WindowsCodexSelection{})
+			checkWindowsEvidence(t, tc.proof, err, errWindowsUsage, "missing_usage_proof", "rollout_file", tc.want)
 		})
 	}
 	readDetails := map[string]string{
@@ -130,6 +129,9 @@ func TestWindowsCodexTurnEvidence(t *testing.T) {
 		"duplicate-gate":     {started, turn, read, gate, gate, answer, end},
 		"other-server":       {started, turn, read, strings.ReplaceAll(gate, "agentflow-gate", "other"), answer, end},
 		"missing-usage":      {started, turn, read, gate, answer, `{"type":"turn.completed"}`},
+		"partial-usage":      {started, turn, read, gate, answer, strings.Replace(end, `"cache_write_input_tokens":0,`, "", 1)},
+		"negative-usage":     {started, turn, read, gate, answer, strings.Replace(end, `"reasoning_output_tokens":2`, `"reasoning_output_tokens":-1`, 1)},
+		"fractional-usage":   {started, turn, read, gate, answer, strings.Replace(end, `"input_tokens":45`, `"input_tokens":4.5`, 1)},
 		"failed":             {started, turn, read, gate, answer, `{"type":"turn.failed","error":{"message":"private"}}`},
 		"raw-error":          {started, turn, read, `{"type":"error","message":"private"}`, gate, answer, end},
 		"repeated-end":       {started, turn, read, gate, answer, end, end},
@@ -295,13 +297,16 @@ func checkWindowsEvidence(t *testing.T, turn *windowsTurn, err, cause error, kin
 }
 
 func TestWindowsCodexUsageProof(t *testing.T) {
-	expected := domain.WindowsCodexSelection{Model: "requested", Effort: "high"}
+	expected := windowsCodexEvidence{model: "requested", effort: "high", source: windowsCLIContext}
 	const record = `{"threadUsage":{"threadId":"one","groups":[{"model":"requested","reasoningEffort":"high"}]}}`
 	a, requests := syntheticAppServer(record)
 	if _, err := a.checkUsage("", expected); err == nil || requests.Len() != 0 {
 		t.Fatal("empty thread triggered global usage")
 	}
-	if actual, err := a.checkUsage("one", expected); err != nil || actual != "requested" || !strings.Contains(requests.String(), `"threadId":"one"`) {
+	if _, err := a.checkUsage("one", windowsCodexEvidence{}); err == nil || requests.Len() != 0 {
+		t.Fatal("usage lookup without CLI evidence")
+	}
+	if actual, err := a.checkUsage("one", expected); err != nil || actual != windowsServerUsage || !strings.Contains(requests.String(), `"threadId":"one"`) {
 		t.Fatal("missing verified model")
 	}
 	for _, tc := range []struct {
@@ -309,7 +314,8 @@ func TestWindowsCodexUsageProof(t *testing.T) {
 		cause          error
 	}{
 		{"private invalid JSON", "rpc_failed", errWindowsUsage},
-		{`{"threadUsage":null,"model":"requested"}`, "usage_null", errWindowsUsage},
+		{`{"threadUsage":"null"}`, "missing_fields", errWindowsUsage},
+		{`{"ThreadUsage":null}`, "missing_fields", errWindowsUsage},
 		{`{}`, "missing_fields", errWindowsUsage},
 		{`{"threadUsage":{"threadId":"one","groups":[]}}`, "empty_groups", errWindowsUsage},
 		{strings.ReplaceAll(record, "one", "private"), "thread_mismatch", errWindowsUsage},

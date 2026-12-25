@@ -126,29 +126,44 @@ func (s *WindowsCodex) checkOwner(ctx context.Context) error {
 	return nil
 }
 
-// One bounded lookup for this thread. Missing evidence blocks the run.
-func (s *WindowsCodex) actualModel(ctx context.Context, thread string) (string, error) {
-	if thread == "" {
-		return "", errWindowsUsageFields
+// Both outcomes require the same CLI proof. Check the account around the
+// single bounded usage lookup, including when the service returns null.
+func (s *WindowsCodex) actualModel(ctx context.Context, turn *windowsTurn) (windowsCodexEvidence, error) {
+	proof, err := turn.checkRollout(s.selection)
+	if err != nil {
+		return windowsCodexEvidence{}, err
 	}
 	check, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	var model string
-	err := withWindowsAppServer(s.cli(check, append(windowsCodexConfig(), "app-server", "--listen", "stdio://")...), func(a *windowsAppServer) error {
-		if err := a.checkProvider(); err != nil {
-			return err
-		}
-		if err := a.checkAccount(s.selection.Identity); err != nil {
-			return err
-		}
-		var err error
-		model, err = a.checkUsage(thread, s.selection)
-		if err != nil {
-			return err
-		}
-		return a.checkAccount(s.selection.Identity)
+	err = withWindowsAppServer(s.cli(check, append(windowsCodexConfig(), "app-server", "--listen", "stdio://")...), func(a *windowsAppServer) error {
+		return a.verifyUsage(turn.thread, s.selection.Identity, &proof)
 	})
-	return model, err
+	if err != nil {
+		return windowsCodexEvidence{}, err
+	}
+	if check.Err() != nil {
+		return windowsCodexEvidence{}, windowsEvidenceError{errWindowsUsage, "rpc_timeout"}
+	}
+	return proof, nil
+}
+
+func (a *windowsAppServer) verifyUsage(thread string, identity domain.WindowsCodexIdentity, proof *windowsCodexEvidence) error {
+	if err := a.checkProvider(); err != nil {
+		return err
+	}
+	if err := a.checkAccount(identity); err != nil {
+		return err
+	}
+	source, err := a.checkUsage(thread, *proof)
+	after := a.checkAccount(identity)
+	if err != nil {
+		return err
+	}
+	if after != nil {
+		return after
+	}
+	proof.source = source
+	return nil
 }
 
 func (t *windowsTurn) emitFailure(err error) {
@@ -235,18 +250,18 @@ func (s *WindowsCodex) runTurn(ctx context.Context, sink EventSink) (line string
 		return "", err
 	}
 	line, err = turn.result()
-	var model string
+	var proof windowsCodexEvidence
 	if processErr != nil && turn.failure == nil {
 		err = processErr
 	}
 	if err == nil {
-		model, err = s.actualModel(ctx, turn.thread)
+		proof, err = s.actualModel(ctx, turn)
 	}
 	if turn.finished {
 		event := domain.TelemetryEvent{Category: "usage", Name: "usage.final", Phase: "finish", Usage: &turn.usage, Metrics: usageMetrics(turn.usage)}
 		if err == nil {
-			event.Model = model
-			event.Attributes = map[string]any{"source": "account/usage/read", "effort": s.selection.Effort, "authMode": "local", "identity": s.selection.Identity}
+			event.Model = proof.model
+			event.Attributes = map[string]any{"source": proof.source, "effort": proof.effort, "authMode": "local", "identity": s.selection.Identity}
 		}
 		turn.emit(event)
 	}

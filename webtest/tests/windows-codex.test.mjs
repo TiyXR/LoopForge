@@ -194,6 +194,12 @@ test('Windows run detail shows evidence and the blocker without recovery actions
   assert.equal(detail.querySelector('.node-rerun-row,[data-retry-node],[data-pause-run],[data-resume-run],[data-pass-node],[data-run-pane="eval"]'),null);
   const evidence=app.evaluate(`telemetryItemHTML({name:'usage.final',category:'usage',model:'observed',attributes:{source:'account/usage/read',effort:'confirmed'}})`);
   assert.match(evidence,/observed · confirmed/);
+  assert.match(evidence,/服务端已核实|Verified by the service/);
+  const local=app.evaluate(`telemetryItemHTML({name:'usage.final',category:'usage',model:'checked',attributes:{source:'codex/turn_context',effort:'high'}})`);
+  assert.match(local,/CLI 已核对，服务端未核实|CLI verified, not verified by the service/);
+  assert.match(local,/checked · high/);
+  const missing=app.evaluate(`telemetryItemHTML({name:'usage.final',category:'usage',model:'requested',attributes:{effort:'high'}})`);
+  assert.doesNotMatch(missing,/服务端已核实|CLI 已核对|Verified by the service|CLI verified/);
   assert.doesNotMatch(evidence,/live · high/);
   const read=app.evaluate(`telemetryItemHTML({name:'codex.material.read',category:'tool',attributes:{pathMatched:true,exitCode:0,sha256:'fixture-digest'}})`);
   assert.match(read,/SHA-256 · fixture-digest/);

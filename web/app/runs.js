@@ -1184,7 +1184,9 @@ function telemetryItemHTML(e){
   if(e.name==='codex.material.read'&&verified?.pathMatched&&verified.exitCode===0&&verified.sha256){
     note=`SHA-256 · ${verified.sha256}`;
   }else if(e.name==='usage.final'&&verified?.source==='account/usage/read'&&e.model&&verified.effort){
-    note=`${lfT('实际模型和推理档位','Observed model and reasoning effort')} · ${e.model} · ${verified.effort}`;
+    note=`${lfT('服务端已核实','Verified by the service')} · ${e.model} · ${verified.effort}`;
+  }else if(e.name==='usage.final'&&verified?.source==='codex/turn_context'&&e.model&&verified.effort){
+    note=`${lfT('CLI 已核对，服务端未核实','CLI verified, not verified by the service')} · ${e.model} · ${verified.effort}`;
   }
   const message=details||['output','reasoning'].includes(e.category)?note:note.split('\n')[0].slice(0,320);
   return `<article class="telemetry-event ${escapeHTML(e.category||'')}"><time>${new Date(e.timestamp).toLocaleTimeString()}</time><span class="telemetry-category">${escapeHTML(telemetryLabel(e))}${tag?`<em class="adapter-tag">${tag}</em>`:''}</span><div><b data-i18n-data>${escapeHTML(title)}</b>${message?`<p class="msg" data-i18n-data>${escapeHTML(message)}</p>`:''}${traceArtifactPreviewHTML(e)}${knowledgeArtifactCitations(e)}${details&&hook?hookTraceDetails(e):''}<small data-i18n-data>${[node,repository,hook&&e.source?.provider,e.model].filter(Boolean).map(escapeHTML).join(' · ')}</small>${code?`<small class="telemetry-event-code"><code>${escapeHTML(code)}</code></small>`:''}</div></article>`;

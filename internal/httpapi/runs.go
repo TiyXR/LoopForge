@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"mime"
@@ -737,6 +738,33 @@ func expandedTelemetryEvent(event domain.TelemetryEvent) domain.TelemetryEvent {
 	return safe
 }
 
+// Preserve only the evidence rendered in the timeline. Account and workspace
+// aliases belong to the private execution record.
+func codexTimelineEvidence(e domain.TelemetryEvent) map[string]any {
+	if e.Provider != "codex" || e.Source.Adapter != "runner-v1" || e.Phase != "finish" || e.SessionID == "" {
+		return nil
+	}
+	a := e.Attributes
+	switch e.Name {
+	case "usage.final":
+		source, _ := a["source"].(string)
+		effort, _ := a["effort"].(string)
+		if e.Category == "usage" && e.Usage != nil && domain.ValidateCLIModelID(e.Model) == nil && a["authMode"] == "local" &&
+			(source == "account/usage/read" || source == "codex/turn_context") &&
+			effort != "" && strings.TrimSpace(effort) == effort && domain.ValidateAgentEffort(effort, "codex") == nil {
+			return map[string]any{"source": source, "effort": effort}
+		}
+	case "codex.material.read":
+		digest, _ := a["sha256"].(string)
+		if e.Category == "tool" && a["pathMatched"] == true && (a["exitCode"] == 0 || a["exitCode"] == float64(0)) && len(digest) == 64 {
+			if _, err := hex.DecodeString(digest); err == nil {
+				return map[string]any{"pathMatched": true, "exitCode": 0, "sha256": digest}
+			}
+		}
+	}
+	return nil
+}
+
 func slimTelemetryEvent(e domain.TelemetryEvent) domain.TelemetryEvent {
 	e.Message = clipRunText(e.Message, 800)
 	if observability.MatchAdapter(e, "hooks") {
@@ -767,7 +795,7 @@ func slimTelemetryEvent(e domain.TelemetryEvent) domain.TelemetryEvent {
 		e.Attributes = safe
 		e.Source = domain.TelemetrySource{Adapter: e.Source.Adapter, Protocol: e.Source.Protocol}
 	} else {
-		e.Attributes = nil
+		e.Attributes = codexTimelineEvidence(e)
 		e.Source = domain.TelemetrySource{Adapter: e.Source.Adapter, Protocol: e.Source.Protocol}
 	}
 	e.Metrics = nil

@@ -1,7 +1,6 @@
 package runtime
 
 import (
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"regexp"
@@ -95,8 +94,8 @@ func normalizedMaterial(s string) string {
 }
 
 var (
-	windowsPwsh  = regexp.MustCompile(`(?i)^"[a-z]:\\[^"\r\n]+\\pwsh\.exe" -NoProfile -Command `)
-	mxcPackageID = regexp.MustCompile(`(?i)^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$`)
+	windowsPwsh      = regexp.MustCompile(`(?i)^"[a-z]:\\[^"\r\n]+\\pwsh\.exe" -NoProfile -Command `)
+	windowsCodexUUID = regexp.MustCompile(`(?i)^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$`)
 )
 
 func (t *windowsTurn) matchesOutput(command, output string) bool {
@@ -116,7 +115,7 @@ func (t *windowsTurn) matchesOutput(command, output string) bool {
 	path, ok := strings.CutPrefix(line, prefix)
 	home, id, found := strings.Cut(path, `\tmp\Packages\sandbox.{`)
 	id, end := strings.CutSuffix(id, suffix)
-	if !ok || !found || !end || !mxcPackageID.MatchString(id) {
+	if !ok || !found || !end || !windowsCodexUUID.MatchString(id) {
 		return false
 	}
 	if home != t.home {
@@ -166,7 +165,7 @@ func (t *windowsTurn) observe(e domain.TelemetryEvent) {
 	var event struct {
 		Type   string
 		Thread string `json:"thread_id"`
-		Usage  map[string]any
+		Usage  json.RawMessage
 		Item   struct {
 			ID, Type, Status, Server, Tool, Message, Severity, Phase, Command, Text string
 			Exit                                                                    *int   `json:"exit_code"`
@@ -190,12 +189,11 @@ func (t *windowsTurn) observe(e domain.TelemetryEvent) {
 	item := event.Item
 	switch event.Type {
 	case "thread.started":
-		raw, err := hex.DecodeString(strings.ReplaceAll(event.Thread, "-", ""))
 		if t.thread != "" {
 			t.failure = windowsEventOrder
 			return
 		}
-		if len(event.Thread) != 36 || err != nil || len(raw) != 16 {
+		if !windowsCodexUUID.MatchString(event.Thread) {
 			t.failure = windowsInvalidThread
 			return
 		}
@@ -307,9 +305,14 @@ func (t *windowsTurn) observe(e domain.TelemetryEvent) {
 			return
 		}
 		t.finished = true
-		t.usage = ParseTokenUsage(event.Usage)
-		if t.usage.InputTokens <= 0 || t.usage.OutputTokens <= 0 {
+		usage, ok := windowsTokenCounts(event.Usage)
+		if !ok || usage[0] <= 0 || usage[1] <= 0 || usage[0]+usage[1] < 0 {
 			t.failure = windowsInvalidUsage
+			return
+		}
+		t.usage = domain.TokenUsage{
+			InputTokens: usage[0], OutputTokens: usage[1], TotalTokens: usage[0] + usage[1],
+			CacheReadTokens: usage[2], CacheWriteTokens: usage[3], ReasoningTokens: usage[4],
 		}
 	case "error":
 		t.failure = windowsTopLevelError
@@ -337,16 +340,14 @@ func (t *windowsTurn) result() (string, error) {
 	return line, nil
 }
 
-// The billing service's per-thread groups, never a request model or
-// a message, provide the actual model and reasoning effort.
-func (a *windowsAppServer) checkUsage(thread string, expected domain.WindowsCodexSelection) (string, error) {
-	if thread == "" {
+// Only an explicit null permits reporting the already verified CLI context
+// without server confirmation. Every available group must agree with it.
+func (a *windowsAppServer) checkUsage(thread string, proof windowsCodexEvidence) (string, error) {
+	if thread == "" || proof.source != windowsCLIContext || proof.model == "" || proof.effort == "" {
 		return "", errWindowsUsageFields
 	}
-	var response struct {
-		ThreadUsage json.RawMessage
-	}
-	if !a.call("account/usage/read", map[string]string{"threadId": thread}, &response) {
+	var response map[string]json.RawMessage
+	if !a.call(windowsServerUsage, map[string]string{"threadId": thread}, &response) {
 		return "", windowsEvidenceError{errWindowsUsage, "rpc_failed"}
 	}
 	// A successful RPC can explicitly return null. An absent or malformed
@@ -356,10 +357,10 @@ func (a *windowsAppServer) checkUsage(thread string, expected domain.WindowsCode
 		Groups   []struct{ Model, ReasoningEffort string }
 	}
 	switch {
-	case json.Unmarshal(response.ThreadUsage, &usage) != nil:
+	case json.Unmarshal(response["threadUsage"], &usage) != nil:
 		return "", errWindowsUsageFields
 	case usage == nil:
-		return "", windowsEvidenceError{errWindowsUsage, "usage_null"}
+		return windowsCLIContext, nil
 	case usage.ThreadID == "":
 		return "", errWindowsUsageFields
 	case usage.ThreadID != thread:
@@ -373,12 +374,12 @@ func (a *windowsAppServer) checkUsage(thread string, expected domain.WindowsCode
 		if g.Model == "" || g.ReasoningEffort == "" {
 			return "", errWindowsUsageFields
 		}
-		if g.Model != expected.Model {
+		if g.Model != proof.model {
 			return "", windowsEvidenceError{errWindowsModel, "model_mismatch"}
 		}
-		if g.ReasoningEffort != expected.Effort {
+		if g.ReasoningEffort != proof.effort {
 			return "", windowsEvidenceError{errWindowsModel, "effort_mismatch"}
 		}
 	}
-	return usage.Groups[0].Model, nil
+	return windowsServerUsage, nil
 }
