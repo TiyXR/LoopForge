@@ -23,13 +23,63 @@ func syntheticAppServer(results ...string) (*windowsAppServer, *bytes.Buffer) {
 	return &windowsAppServer{send: json.NewEncoder(&in), scanner: bufio.NewScanner(&out)}, &in
 }
 
+const windowsTestConfig = `{"config":{"cli_auth_credentials_store":"file","model_provider":null,"chatgpt_base_url":"https://chatgpt.com/backend-api/"}}`
+const windowsTestProviders = `{"defaultProviderId":"openai","data":[{"id":"openai","baseUrl":null,"settings":{"type":"openai"}}]}`
+
+func TestWindowsCodexEffectiveProvider(t *testing.T) {
+	const cfg, providers = windowsTestConfig, windowsTestProviders
+	explicit := strings.ReplaceAll(cfg, "null", `"openai"`)
+	for _, config := range []string{cfg, explicit} {
+		a, sent := syntheticAppServer(config, providers)
+		if a.checkProvider() != nil || !strings.Contains(sent.String(), `"method":"modelProvider/list"`) {
+			t.Fatal("official provider not verified")
+		}
+	}
+	for name, config := range map[string]string{
+		"keyring":          strings.ReplaceAll(cfg, "file", "keyring"),
+		"missing":          strings.ReplaceAll(cfg, `"model_provider":null,`, ""),
+		"empty":            strings.ReplaceAll(cfg, "null", `""`),
+		"external":         strings.ReplaceAll(cfg, "null", `"other"`),
+		"external-url":     strings.ReplaceAll(cfg, "chatgpt.com", "example.test"),
+		"api-override":     strings.ReplaceAll(cfg, "null", `null,"openai_base_url":"https://example.test"`),
+		"openai-override":  strings.ReplaceAll(cfg, "null", `null,"model_providers":{"openai":{}}`),
+		"catalog-override": strings.ReplaceAll(cfg, "null", `null,"model_catalog_json":"other"`),
+	} {
+		t.Run(name, func(t *testing.T) {
+			a, _ := syntheticAppServer(config, providers)
+			if a.checkProvider() != errWindowsProvider {
+				t.Fatal("invalid config accepted")
+			}
+		})
+	}
+	for name, list := range map[string]string{
+		"missing-default":  strings.ReplaceAll(providers, `"defaultProviderId":"openai",`, ""),
+		"policy-reroute":   strings.ReplaceAll(providers, `"defaultProviderId":"openai"`, `"defaultProviderId":"other"`),
+		"missing-openai":   strings.ReplaceAll(providers, `"id":"openai"`, `"id":"other"`),
+		"missing-settings": strings.ReplaceAll(providers, `"type":"openai"`, ""),
+		"gateway":          strings.ReplaceAll(providers, `"type":"openai"`, `"type":"customGateway"`),
+		"missing-url":      strings.ReplaceAll(providers, `"baseUrl":null,`, ""),
+		"custom-url":       strings.ReplaceAll(providers, "null", `"https://example.test"`),
+		"duplicate":        strings.ReplaceAll(providers, "[", `[{"id":"openai","baseUrl":null,"settings":{"type":"openai"}},`),
+	} {
+		t.Run(name, func(t *testing.T) {
+			for _, config := range []string{cfg, explicit} {
+				a, _ := syntheticAppServer(config, list)
+				if a.checkProvider() != errWindowsProvider {
+					t.Fatal("unknown effective provider accepted")
+				}
+			}
+		})
+	}
+}
+
 func TestWindowsCodexCatalogSession(t *testing.T) {
-	const config = `{"config":{"cli_auth_credentials_store":"file","model_provider":"openai","chatgpt_base_url":"https://chatgpt.com/backend-api/"}}`
+	const config, providers = windowsTestConfig, windowsTestProviders
 	const identity = `{"account":{"type":"chatgpt","email":"hidden@example.test"},"userId":"user-a","requiresOpenaiAuth":true,"workspaceRouting":{"chatgptAccountId":"account-a","backendOrigin":"https://chatgpt.com"}}`
 	const page = `{"data":[{"model":"one","displayName":"hidden","supportedReasoningEfforts":[{"reasoningEffort":"high"},{"reasoningEffort":"unknown"}]},{"model":"legacy"},{"model":"internal","hidden":true}],"nextCursor":"seek"}`
 	const last = `{"data":[{"model":"two","supportedReasoningEfforts":[{"reasoningEffort":"low"}]}]}`
 	id := windowsAliases("user-a", "account-a")
-	a, requests := syntheticAppServer(config, identity, page, last, identity)
+	a, requests := syntheticAppServer(config, providers, identity, page, last, identity)
 	c, err := a.catalog(id)
 	if err != nil || !c.Valid() || len(c.Models) != 2 || c.Models[0].ID != "one" || c.Models[1].ID != "two" || !slices.Equal(*c.Models[0].DiscoveredReasoningEfforts, []string{"high"}) ||
 		!strings.Contains(requests.String(), `"cursor":"seek"`) || strings.Count(requests.String(), `"refreshToken":false`) != 2 || strings.Contains(requests.String(), "turn/") {
@@ -50,21 +100,17 @@ func TestWindowsCodexCatalogSession(t *testing.T) {
 		t.Fatal("undiscovered effort accepted")
 	}
 	for name, results := range map[string][]string{
-		"keyring":         {strings.ReplaceAll(config, "file", "keyring")},
-		"external":        {strings.ReplaceAll(config, "\"openai\"", "\"other\"")},
-		"no-provider":     {strings.ReplaceAll(config, "\"openai\"", "\"\""), identity, page, last, identity},
-		"external-url":    {strings.ReplaceAll(config, "chatgpt.com", "example.test")},
-		"api-key":         {config, strings.ReplaceAll(identity, "\"chatgpt\"", "\"apiKey\"")},
-		"workspace":       {config, strings.ReplaceAll(identity, "account-a", "account-b")},
-		"missing-account": {config, `{"account":null}`},
-		"switch":          {config, identity, page, last, strings.ReplaceAll(identity, "user-a", "user-b")},
-		"cycle":           {config, identity, page, page},
-		"empty":           {config, identity, `{"data":[]}`, identity},
-		"no-efforts":      {config, identity, `{"data":[{"model":"one"}]}`, identity},
-		"default":         {config, identity, strings.ReplaceAll(last, "two", "default"), identity},
+		"api-key":         {strings.ReplaceAll(identity, "\"chatgpt\"", "\"apiKey\"")},
+		"workspace":       {strings.ReplaceAll(identity, "account-a", "account-b")},
+		"missing-account": {`{"account":null}`},
+		"switch":          {identity, page, last, strings.ReplaceAll(identity, "user-a", "user-b")},
+		"cycle":           {identity, page, page},
+		"empty":           {identity, `{"data":[]}`, identity},
+		"no-efforts":      {identity, `{"data":[{"model":"one"}]}`, identity},
+		"default":         {identity, strings.ReplaceAll(last, "two", "default"), identity},
 	} {
 		t.Run(name, func(t *testing.T) {
-			a, _ := syntheticAppServer(results...)
+			a, _ := syntheticAppServer(append([]string{config, providers}, results...)...)
 			if c, err := a.catalog(id); err == nil || c.Valid() {
 				t.Fatal("accepted invalid login or catalog")
 			}

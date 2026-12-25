@@ -146,9 +146,9 @@ func (a *windowsAppServer) checkProvider() error {
 	var reply struct {
 		Config *struct {
 			Store     string                     `json:"cli_auth_credentials_store"`
-			Provider  string                     `json:"model_provider"`
+			Provider  json.RawMessage            `json:"model_provider"`
 			Base      string                     `json:"chatgpt_base_url"`
-			APIBase   string                     `json:"openai_base_url"`
+			APIBase   *string                    `json:"openai_base_url"`
 			Catalog   string                     `json:"model_catalog_json"`
 			Providers map[string]json.RawMessage `json:"model_providers"`
 		}
@@ -157,8 +157,39 @@ func (a *windowsAppServer) checkProvider() error {
 		return errWindowsProvider
 	}
 	cfg := reply.Config
-	if cfg.Store != "file" || cfg.Provider != "openai" || cfg.APIBase != "" ||
+	// Codex 0.179.0 reports a required nullable model_provider. Only
+	// JSON null means "use the default", not a missing field or "".
+	switch string(cfg.Provider) {
+	case "null", `"openai"`:
+	default:
+		return errWindowsProvider
+	}
+	if cfg.Store != "file" || cfg.APIBase != nil ||
 		cfg.Catalog != "" || cfg.Providers["openai"] != nil || strings.TrimRight(cfg.Base, "/") != "https://chatgpt.com/backend-api" {
+		return errWindowsProvider
+	}
+	// Managed requirements may select a different effective default.
+	var providers struct {
+		DefaultProviderID string
+		Data              []struct {
+			ID       string
+			BaseURL  json.RawMessage
+			Settings struct{ Type string }
+		}
+	}
+	if !a.call("modelProvider/list", struct{}{}, &providers) || providers.DefaultProviderID != "openai" {
+		return errWindowsProvider
+	}
+	found := false
+	for _, p := range providers.Data {
+		if p.ID == "openai" {
+			if found || string(p.BaseURL) != "null" || p.Settings.Type != "openai" {
+				return errWindowsProvider
+			}
+			found = true
+		}
+	}
+	if !found {
 		return errWindowsProvider
 	}
 	return nil

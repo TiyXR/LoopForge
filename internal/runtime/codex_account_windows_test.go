@@ -1,10 +1,22 @@
 package runtime
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"testing"
+	"time"
 )
+
+func TestWindowsCodexDefaultProvider(t *testing.T) {
+	s, _ := windowsProbeFixture(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	cmd := s.cli(ctx, append(windowsCodexConfig(), "app-server", "--listen", "stdio://")...)
+	if err := withWindowsAppServer(cmd, (*windowsAppServer).checkProvider); err != nil {
+		t.Fatal(err)
+	}
+}
 
 // Explicit operator-only verification. Never print an account response,
 // full path, credential, raw event, or provider diagnostic.
