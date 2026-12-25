@@ -25,6 +25,9 @@ var (
 )
 
 type runnerTaskPayload struct {
+	// Needed only until the first successful Start. This is the platform's
+	// run lease generation, never a field supplied by the worker.
+	RoleGeneration    int                              `json:"roleGeneration,omitempty"`
 	Prompt            string                           `json:"prompt"`
 	Workspace         string                           `json:"workspace,omitempty"`
 	Args              []string                         `json:"args,omitempty"`
@@ -93,6 +96,11 @@ func (t *runnerTaskTime) toTime() *time.Time {
 }
 
 func runnerTaskFromRow(row runnerTaskRow) domain.RunnerTask {
+	task, _ := decodeRunnerTask(row)
+	return task
+}
+
+func decodeRunnerTask(row runnerTaskRow) (domain.RunnerTask, int) {
 	t := domain.RunnerTask{
 		ID: row.ID, RunnerID: row.RunnerID, Provider: row.Provider, Status: row.Status,
 		LeaseOwner: row.LeaseOwner, DesiredState: row.DesiredState,
@@ -132,10 +140,10 @@ func runnerTaskFromRow(row runnerTaskRow) domain.RunnerTask {
 		t.Artifacts = p.Artifacts
 		t.Outputs = p.Outputs
 	}
-	return t
+	return t, p.RoleGeneration
 }
 
-func runnerTaskPayloadBytes(v domain.RunnerTask) []byte {
+func runnerTaskPayloadBytes(v domain.RunnerTask, generation int) []byte {
 	if v.Invocation != nil && (len(v.Invocation.GitSSHKeys) > 0 || v.Invocation.GitHTTPCredentials != nil) {
 		invocation := *v.Invocation
 		invocation.GitSSHKeys = nil
@@ -143,7 +151,8 @@ func runnerTaskPayloadBytes(v domain.RunnerTask) []byte {
 		v.Invocation = &invocation
 	}
 	return mustJSON(runnerTaskPayload{
-		Prompt: v.Prompt, Workspace: v.Workspace, Args: v.Args, ExitCode: v.ExitCode,
+		RoleGeneration: generation,
+		Prompt:         v.Prompt, Workspace: v.Workspace, Args: v.Args, ExitCode: v.ExitCode,
 		Result: v.Result, Error: v.Error, StartedAt: newRunnerTaskTime(v.StartedAt),
 		CompletedAt: newRunnerTaskTime(v.CompletedAt), RunID: v.RunID, NodeID: v.NodeID,
 		Invocation: v.Invocation, Sandbox: v.Sandbox, Command: v.Command, Action: v.Action,
@@ -154,10 +163,14 @@ func runnerTaskPayloadBytes(v domain.RunnerTask) []byte {
 }
 
 func runnerTaskRowValues(v domain.RunnerTask) map[string]any {
+	return runnerTaskValuesAtGeneration(v, 0)
+}
+
+func runnerTaskValuesAtGeneration(v domain.RunnerTask, generation int) map[string]any {
 	return map[string]any{
 		"id": v.ID, "runner_id": v.RunnerID, "provider": v.Provider, "status": v.Status,
 		"lease_owner": v.LeaseOwner, "lease_until": v.LeaseUntil, "desired_state": v.DesiredState,
-		"attempt": v.Attempt, "max_attempts": v.MaxAttempts, "payload": runnerTaskPayloadBytes(v),
+		"attempt": v.Attempt, "max_attempts": v.MaxAttempts, "payload": runnerTaskPayloadBytes(v, generation),
 		"created_at": timePtr(v.CreatedAt), "updated_at": timePtr(v.UpdatedAt),
 	}
 }
@@ -614,10 +627,24 @@ func (r *RunnersRepo) MarkRunnerOffline(id string, now time.Time) error {
 // ---------- Runner tasks ----------
 
 func (r *RunnersRepo) PutRunnerTask(v domain.RunnerTask) error {
-	return r.putRunnerTask(r.DB, v)
+	// A role invocation requires the scheduler's live run lease. A caller
+	// cannot remove its frozen selection to send it as a generic CLI task.
+	if windowsRoleTask(v) {
+		return ErrRunnerTaskNotClaimable
+	}
+	if v.RunID != "" && v.Action == "" {
+		var run runRow
+		if err := r.DB.Select("execution_context").Where("id = ?", v.RunID).Limit(1).Find(&run).Error; err != nil {
+			return err
+		}
+		if windowsRolesRun(run) {
+			return ErrRunnerTaskNotClaimable
+		}
+	}
+	return r.putRunnerTask(r.DB, v, nil)
 }
 
-func (r *RunnersRepo) putRunnerTask(tx *gorm.DB, v domain.RunnerTask) error {
+func (r *RunnersRepo) putRunnerTask(tx *gorm.DB, v domain.RunnerTask, roleRun *runRow) error {
 	if strings.TrimSpace(v.ID) == "" {
 		return fmt.Errorf("runner task id is required")
 	}
@@ -634,19 +661,48 @@ func (r *RunnersRepo) putRunnerTask(tx *gorm.DB, v domain.RunnerTask) error {
 	if v.MaxAttempts < 1 {
 		v.MaxAttempts = 1
 	}
+	if roleRun != nil && v.Status != domain.RunnerTaskQueued {
+		return ErrRunnerTaskNotClaimable
+	}
 	if v.Status == domain.RunnerTaskQueued {
 		runner, err := windowsRunner(r.locking(tx), v.RunnerID)
 		if err != nil {
 			return err
 		}
-		if runner.IsWindows() || v.Invocation != nil && v.Invocation.WindowsCodex != nil {
+		if roleRun != nil || runner.IsWindows() || v.Invocation != nil && v.Invocation.WindowsCodex != nil {
 			if err := r.checkWindowsDispatch(tx, runner, v); err != nil {
 				return err
 			}
 		}
 	}
 	v.UpdatedAt = now
-	return upsert(tx, "runner_tasks", runnerTaskRowValues(v))
+	if roleRun != nil {
+		if err := checkWindowsRoleDispatch(tx, *roleRun, v, now); err != nil {
+			return err
+		}
+		// A reused ID must never replace an earlier attempt or its evidence.
+		return tx.Table("runner_tasks").Create(runnerTaskValuesAtGeneration(v, roleRun.Generation)).Error
+	}
+	// Keep ordinary upserts, but never let a caller replace a role task
+	// (including a terminal one) by omitting the invocation on a reused ID.
+	values := runnerTaskRowValues(v)
+	if err := tx.Table("runner_tasks").Create(values).Error; !errors.Is(err, gorm.ErrDuplicatedKey) {
+		return err
+	}
+	ordinary := "id = ? AND " + r.sqlPayloadJSONText("invocation.windowsRole") + " IS NULL"
+	update := tx.Model(&runnerTaskRow{}).Where(ordinary, v.ID).Updates(values)
+	if update.Error != nil || update.RowsAffected > 0 {
+		return update.Error
+	}
+	if r.isMySQL() {
+		// An unchanged MySQL row can report zero rows affected.
+		var row runnerTaskRow
+		err := r.locking(tx).Select("id").Where(ordinary, v.ID).Take(&row).Error
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
+	}
+	return ErrRunnerTaskNotClaimable
 }
 
 func (r *RunnersRepo) RunnerTask(id string) (domain.RunnerTask, bool) {
@@ -743,8 +799,9 @@ func (r *RunnersRepo) ClaimRunnerTask(runnerID string, providers []string, now t
 			return err
 		}
 		var rows []runnerTaskRow
-		// Select only what the lease update needs; see RunnerTasks.
-		if err := r.locking(q).Select("id", "attempt").
+		// Sort only IDs; see RunnerTasks. Read the selected payload once
+		// under the task lock, even if the target has since changed OS.
+		if err := r.locking(q).Select("id").
 			Order("created_at").Limit(1).
 			Find(&rows).Error; err != nil {
 			return err
@@ -752,24 +809,24 @@ func (r *RunnersRepo) ClaimRunnerTask(runnerID string, providers []string, now t
 		if len(rows) == 0 {
 			return nil
 		}
-		taskID := rows[0].ID
-		if runner.IsWindows() {
-			row, ok := takeRunnerTask(tx, taskID)
-			if !ok {
-				return fmt.Errorf("queued task %s disappeared", taskID)
-			}
-			task := runnerTaskFromRow(row)
-			if err := r.checkWindowsDispatch(tx, runner, task); err != nil {
+		row, ok := takeRunnerTask(tx, rows[0].ID)
+		if !ok {
+			return fmt.Errorf("queued task %s disappeared", rows[0].ID)
+		}
+		task, generation := decodeRunnerTask(row)
+		if runner.IsWindows() || windowsRoleTask(task) || task.Invocation != nil && task.Invocation.WindowsCodex != nil {
+			if err := r.checkWindowsLease(tx, runner, task, generation, now); err != nil {
 				// A changed selection must finish explicitly without ever acquiring
 				// a lease or handing a stale invocation to the runner.
 				return failQueuedTask(tx, task, err, now)
 			}
 		}
+		until := now.Add(leaseTTL)
 		res := tx.Model(&runnerTaskRow{}).
-			Where("id = ? AND status = ?", taskID, domain.RunnerTaskQueued).
+			Where("id = ? AND status = ?", task.ID, domain.RunnerTaskQueued).
 			Updates(map[string]any{
 				"status": domain.RunnerTaskLeased, "lease_owner": runnerID,
-				"lease_until": now.Add(leaseTTL), "attempt": rows[0].Attempt + 1,
+				"lease_until": until, "attempt": task.Attempt + 1,
 				"desired_state": "", "updated_at": now,
 			})
 		if res.Error != nil {
@@ -778,11 +835,9 @@ func (r *RunnersRepo) ClaimRunnerTask(runnerID string, providers []string, now t
 		if res.RowsAffected == 0 {
 			return nil
 		}
-		row, ok := takeRunnerTask(tx, taskID)
-		if !ok {
-			return fmt.Errorf("claimed task %s disappeared", taskID)
-		}
-		claimed = runnerTaskFromRow(row)
+		task.Status, task.LeaseOwner, task.LeaseUntil = domain.RunnerTaskLeased, runnerID, &until
+		task.Attempt, task.DesiredState, task.UpdatedAt = task.Attempt+1, "", now
+		claimed = task
 		found = true
 		return nil
 	})
@@ -794,14 +849,26 @@ func (r *RunnersRepo) ClaimRunnerTask(runnerID string, providers []string, now t
 
 // StartRunnerTask moves a leased task into running.
 func (r *RunnersRepo) StartRunnerTask(id, runnerID string, now time.Time) error {
-	return r.DB.Transaction(func(tx *gorm.DB) error {
+	var refused bool
+	err := r.DB.Transaction(func(tx *gorm.DB) error {
 		row, ok := r.takeRunnerTaskForLease(tx, id, runnerID)
 		// Preparing the sandbox may take longer than a cancellation. Keep
 		// the lease for completion, but do not authorize a late launch.
 		if !ok || row.DesiredState == domain.RunnerTaskDesiredCancel {
 			return ErrRunnerTaskLeaseLost
 		}
-		task := runnerTaskFromRow(row)
+		task, generation := decodeRunnerTask(row)
+		if task.StartedAt == nil && windowsRoleTask(task) {
+			// The task is locked. Do not take a runner lock in reverse order.
+			runner, err := windowsRunner(tx, runnerID)
+			if err != nil {
+				return err
+			}
+			if err := r.checkWindowsLease(tx, runner, task, generation, now); err != nil {
+				refused = true
+				return failQueuedTask(tx, task, err, now)
+			}
+		}
 		task.Status = domain.RunnerTaskRunning
 		if task.StartedAt == nil {
 			started := now
@@ -809,9 +876,13 @@ func (r *RunnersRepo) StartRunnerTask(id, runnerID string, now time.Time) error 
 		}
 		task.UpdatedAt = now
 		return tx.Model(&runnerTaskRow{}).Where("id = ?", id).Updates(map[string]any{
-			"status": task.Status, "payload": runnerTaskPayloadBytes(task), "updated_at": now,
+			"status": task.Status, "payload": runnerTaskPayloadBytes(task, 0), "updated_at": now,
 		}).Error
 	})
+	if err == nil && refused {
+		return ErrRunnerTaskLeaseLost
+	}
+	return err
 }
 
 // takeRunnerTaskForLease loads a task that must currently be leased by runnerID.
@@ -924,7 +995,7 @@ func (r *RunnersRepo) CancelRunnerTask(id string, now time.Time) error {
 				completed := now
 				task.CompletedAt = &completed
 				return tx.Model(&runnerTaskRow{}).Where("id = ?", id).Updates(map[string]any{
-					"payload": runnerTaskPayloadBytes(task), "updated_at": now,
+					"payload": runnerTaskPayloadBytes(task, 0), "updated_at": now,
 				}).Error
 			}
 			return nil

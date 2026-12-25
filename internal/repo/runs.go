@@ -386,21 +386,8 @@ func (r *RunsRepo) runState(id string, withArtifactContents bool) (domain.Run, b
 	if err != nil || run.ID == "" {
 		return domain.Run{}, false
 	}
-	// Engine decisions only need nodes, events and artifacts. Loading thousands
-	// of historical telemetry rows on every lease/heartbeat-adjacent state read
-	// made long LOOP runs miss their 30s lease: finishAt then refused to persist
-	// succeeded, and ResumeInterruptedRuns parked a completed graph forever.
-	// Live telemetry still lands through the observation queue (sequence comes
-	// from the header); the paginated API keeps the history.
-	var eventRows []runEventRow
-	if err := r.DB.Where("run_id = ?", run.ID).Order("seq").Find(&eventRows).Error; err != nil {
+	if err := r.loadRunEvents(&run); err != nil {
 		return domain.Run{}, false
-	}
-	for _, row := range eventRows {
-		var ev domain.RunEvent
-		if json.Unmarshal(row.Payload, &ev) == nil {
-			run.Events = append(run.Events, ev)
-		}
 	}
 	if withArtifactContents {
 		err = r.loadArtifactContents(&run)
@@ -411,6 +398,26 @@ func (r *RunsRepo) runState(id string, withArtifactContents bool) (domain.Run, b
 		return domain.Run{}, false
 	}
 	return run, true
+}
+
+func (r *RunsRepo) loadRunEvents(run *domain.Run) error {
+	// Engine decisions only need nodes, events and artifacts. Loading thousands
+	// of historical telemetry rows on every lease/heartbeat-adjacent state read
+	// made long LOOP runs miss their 30s lease: finishAt then refused to persist
+	// succeeded, and ResumeInterruptedRuns parked a completed graph forever.
+	// Live telemetry still lands through the observation queue (sequence comes
+	// from the header); the paginated API keeps the history.
+	var eventRows []runEventRow
+	if err := r.DB.Where("run_id = ?", run.ID).Order("seq").Find(&eventRows).Error; err != nil {
+		return err
+	}
+	for _, row := range eventRows {
+		var ev domain.RunEvent
+		if json.Unmarshal(row.Payload, &ev) == nil {
+			run.Events = append(run.Events, ev)
+		}
+	}
+	return nil
 }
 
 // RunView returns header/nodes/artifacts for the UI without hydrating logs.
@@ -1522,7 +1529,11 @@ func (r *RunsRepo) RenewRunLease(runID, instanceID string, generation int, ttl t
 // lease and enqueue nothing, even if it spent a long time preparing the task.
 func (r *RunsRepo) QueueRunnerTaskAtLease(task domain.RunnerTask, instanceID string, generation int) error {
 	return r.DB.Transaction(func(tx *gorm.DB) error {
-		current, err := r.takeRunForUpdate(tx.Select("status", "owner_instance_id", "execution_generation", "lease_until"), task.RunID)
+		q := tx
+		if !windowsRoleTask(task) {
+			q = tx.Select("status", "owner_instance_id", "execution_generation", "lease_until", "execution_context")
+		}
+		current, err := r.takeRunForUpdate(q, task.RunID)
 		if err != nil {
 			return err
 		}
@@ -1531,8 +1542,15 @@ func (r *RunsRepo) QueueRunnerTaskAtLease(task domain.RunnerTask, instanceID str
 			current.LeaseUntil == nil || !current.LeaseUntil.After(time.Now().UTC()) {
 			return ErrRunLeaseLost
 		}
-		// Serialize one-shot dispatches on the existing run lock. Expired
-		// leases and already settled tasks also count as a previous attempt.
+		// A v2 dispatch must lock the machine before the first non-locking
+		// read creates the MySQL REPEATABLE READ snapshot.
+		if windowsRoleTask(task) {
+			return r.runners.putRunnerTask(tx, task, &current)
+		}
+		if windowsRolesRun(current) {
+			return ErrRunnerTaskNotClaimable
+		}
+		// Legacy Windows runs are one-shot, including settled attempts.
 		if task.Invocation != nil && task.Invocation.WindowsCodex != nil {
 			var count int64
 			if err := tx.Model(&runnerTaskRow{}).Where("runner_id = ?", task.RunnerID).
@@ -1543,7 +1561,7 @@ func (r *RunsRepo) QueueRunnerTaskAtLease(task domain.RunnerTask, instanceID str
 				return errors.New("Windows 只读任务已派发，请先核对原任务状态")
 			}
 		}
-		return r.runners.putRunnerTask(tx, task)
+		return r.runners.putRunnerTask(tx, task, nil)
 	})
 }
 

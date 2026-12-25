@@ -38,6 +38,19 @@ func (r *RunnersRepo) checkWindowsDispatch(tx *gorm.DB, runner domain.Runner, ta
 	return nil
 }
 
+func (r *RunnersRepo) checkWindowsLease(tx *gorm.DB, runner domain.Runner, task domain.RunnerTask, generation int, now time.Time) error {
+	if err := r.checkWindowsDispatch(tx, runner, task); err != nil || !windowsRoleTask(task) {
+		return err
+	}
+	// Claim and Start already hold the task lock. Use the transaction's
+	// consistent snapshot: a run lock here would invert dispatch's order.
+	run, ok := takeRun(tx, task.RunID)
+	if !ok || generation != run.Generation {
+		return ErrRunLeaseLost
+	}
+	return checkWindowsRoleDispatch(tx, run, task, now)
+}
+
 // The preflight and lease use the same targeting rules. An actual claim locks
 // the machine row before checking its single slot, including across daemons.
 func (r *RunnersRepo) runnerTaskQueue(tx *gorm.DB, runnerID string, providers []string, lease bool) (*gorm.DB, domain.Runner, error) {
@@ -84,10 +97,17 @@ func (r *RunnersRepo) recheckWindowsQueue(tx *gorm.DB, id string, now time.Time)
 	return nil
 }
 
+// A role may lose its authorization during sandbox preparation. Settle that
+// lease as well, but never finalize a process that has already started.
 func failQueuedTask(tx *gorm.DB, task domain.RunnerTask, reason error, now time.Time) error {
+	status := task.Status
+	if status != domain.RunnerTaskQueued && (status != domain.RunnerTaskLeased || task.StartedAt != nil) {
+		return ErrRunnerTaskLeaseLost
+	}
+	task.LeaseOwner, task.LeaseUntil = "", nil
 	task.Status, task.Error, task.CompletedAt, task.UpdatedAt = domain.RunnerTaskFailed, reason.Error(), &now, now
 	scrubRunnerTaskCredentials(&task)
-	return tx.Model(&runnerTaskRow{}).Where("id = ? AND status = ?", task.ID, domain.RunnerTaskQueued).Updates(runnerTaskRowValues(task)).Error
+	return tx.Model(&runnerTaskRow{}).Where("id = ? AND status = ?", task.ID, status).Updates(runnerTaskRowValues(task)).Error
 }
 
 func (r *RunnersRepo) updateWindowsRunner(id string, ownerID int64, runtimes []domain.RunnerRuntime, values map[string]any, now time.Time) error {
