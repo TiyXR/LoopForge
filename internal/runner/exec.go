@@ -65,7 +65,19 @@ func (d *Daemon) executeSandboxProcess(ctx context.Context, task domain.RunnerTa
 		err                error
 	}
 	done := make(chan outcome, 1)
+	windowsCodex := windowsRunner && task.Invocation != nil && task.Invocation.WindowsCodex != nil
 	sink := func(event domain.TelemetryEvent) {
+		if windowsCodex {
+			// Keep command arguments, raw CLI output and private paths local.
+			// Only report lifecycle fields from the native process wrapper.
+			batcher.touchActivity()
+			switch event.Name {
+			case "process.started", "process.finished":
+				event.Message = event.Name
+				batcher.addObservation(event)
+			}
+			return
+		}
 		if event.Name == "process.stdout" {
 			batcher.addLine("stdout", event.Message)
 		} else if event.Name == "process.stderr" {
@@ -103,6 +115,9 @@ func (d *Daemon) executeSandboxProcess(ctx context.Context, task domain.RunnerTa
 			stoppedAfterDrain = true
 			cancel()
 		case completed := <-done:
+			if windowsCodex {
+				completed.output = ""
+			}
 			err := batcher.protocolProcessError(completed.err, stoppedAfterDrain)
 			if execCtx.Err() != nil && runnerTaskSandboxDriver(task) == "docker" && completed.dockerExit == "" {
 				completed.dockerExit = domain.RunnerDockerExitUnconfirmed
@@ -133,6 +148,9 @@ func (d *Daemon) executeSandboxProcess(ctx context.Context, task domain.RunnerTa
 				result.status = domain.RunnerTaskFailed
 				result.errMsg = err.Error()
 				result.recoveryState = runnerErrorRecoveryState(err)
+				if windowsCodex {
+					result.errMsg = "Windows Codex CLI 或 MXC 只读沙箱检查失败"
+				}
 			} else {
 				result.status = domain.RunnerTaskSuccess
 			}
@@ -184,7 +202,7 @@ func tailString(value string, limit int) string {
 
 func newEventBatcher(task domain.RunnerTask, client *Client) *eventBatcher {
 	b := &eventBatcher{taskID: task.ID, client: client, lastActivity: time.Now()}
-	if task.Invocation != nil {
+	if task.Invocation != nil && (!windowsRunner || task.Invocation.WindowsCodex == nil) {
 		b.observer = flowruntime.NewProtocolObserver(task.Invocation.Executor, b.addObservation)
 	}
 	return b

@@ -1061,6 +1061,9 @@ func (d *Daemon) mcpTarget(requireCredentials bool, hostCredentials ...map[strin
 // On success it uploads the declared artifact files so the engine can
 // continue its verification pipeline.
 func (d *Daemon) executeInvocation(ctx context.Context, task domain.RunnerTask) (execResult, map[string]string) {
+	if windowsRunner {
+		return d.executeWindowsCodex(ctx, task), nil
+	}
 	inv := task.Invocation
 	workspace := d.taskWorkspace(task)
 	if err := os.MkdirAll(workspace, 0o755); err != nil {
