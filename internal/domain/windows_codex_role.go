@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/url"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -23,16 +24,23 @@ type WindowsCodexRole struct {
 
 var errWindowsRole = errors.New("Windows Codex 角色、规则、输入或产物契约未冻结或已变化")
 
-var windowsRoleArtifacts = map[string]string{
-	"requirements": "requirement", "design": "design", "development": "change", "review": "review", "test": "test-report",
+var windowsRoleArtifacts = map[string]struct {
+	name   string
+	output reflect.Type
+}{
+	"requirements": {"requirement", reflect.TypeFor[windowsRequirements]()},
+	"design":       {"design", reflect.TypeFor[windowsDesign]()},
+	"development":  {"change", reflect.TypeFor[windowsChange]()},
+	"review":       {"review", reflect.TypeFor[windowsReview]()},
+	"test":         {"test-report", reflect.TypeFor[windowsTestReport]()},
 }
 
 // WindowsRoleKey resolves the contract independently of deployment-specific
 // role IDs, display names and workflow node IDs.
 func WindowsRoleKey(agent AgentDefinition) string {
 	if len(agent.ArtifactOutputs) == 1 {
-		for key, name := range windowsRoleArtifacts {
-			if agent.ArtifactOutputs[0] == (ArtifactContract{Name: name, Path: name + ".json", Required: true, MediaType: "application/json"}) {
+		for key, a := range windowsRoleArtifacts {
+			if agent.ArtifactOutputs[0] == (ArtifactContract{Name: a.name, Path: a.name + ".json", Required: true, MediaType: "application/json"}) {
 				return key
 			}
 		}

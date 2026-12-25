@@ -6,41 +6,6 @@ import (
 	"strings"
 )
 
-// Check the project's closed output contract before accepting it. The
-// project owns the role-specific properties and their definitions.
-func (a AgentDefinition) ValidWindowsOutputSchema() bool {
-	key := WindowsRoleKey(a)
-	var schema struct {
-		Type                 string                     `json:"type"`
-		Properties           map[string]json.RawMessage `json:"properties"`
-		Required             []string                   `json:"required"`
-		AdditionalProperties *bool                      `json:"additionalProperties"`
-	}
-	var role struct {
-		Type string
-		Enum []string
-	}
-	if key == "" || !decodeWindowsReport(a.WindowsOutputSchema, &schema) || schema.Type != "object" ||
-		schema.AdditionalProperties == nil || *schema.AdditionalProperties || len(schema.Required) != len(schema.Properties) ||
-		json.Unmarshal(schema.Properties["role"], &role) != nil || role.Type != "string" || !slices.Equal(role.Enum, []string{key}) ||
-		key == "design" && (schema.Properties["decision"] == nil || schema.Properties["sources"] == nil) {
-		return false
-	}
-	for _, name := range []string{"summary", "requirementId", "revision", "repository", "baselineSha", "service", "ruleVersion", "roleVersion", "acceptanceIds"} {
-		if schema.Properties[name] == nil {
-			return false
-		}
-	}
-	for _, name := range schema.Required {
-		var field struct{ Type json.RawMessage }
-		if name == "" || json.Unmarshal(schema.Properties[name], &field) != nil || field.Type == nil || string(field.Type) == "null" {
-			return false
-		}
-		delete(schema.Properties, name)
-	}
-	return len(schema.Properties) == 0
-}
-
 func (f WindowsDesignFacts) commonRule(b WindowsDesignBrief) (RuleDefinition, error) {
 	var common RuleDefinition
 	for _, r := range f.Rules {

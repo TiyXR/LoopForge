@@ -104,6 +104,9 @@ func (r *CatalogRepo) PutAgent(v domain.AgentDefinition) error {
 	if strings.TrimSpace(v.ID) == "" || strings.TrimSpace(v.Name) == "" {
 		return errors.New("agent id and name are required")
 	}
+	if v.WindowsOutputSchema != "" && !v.ValidWindowsOutputSchema() {
+		return errors.New("Windows 角色输出契约与声明的产物不一致")
+	}
 	if v.Loop.Enabled {
 		if v.Loop.MaxIterations < 1 || v.Loop.MaxIterations > 12 {
 			return errors.New("agent loop maxIterations must be between 1 and 12")

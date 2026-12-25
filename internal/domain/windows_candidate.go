@@ -32,7 +32,12 @@ type WindowsTestExecution struct {
 	ExitCode            *int   `json:"exitCode"`
 }
 
-type windowsTestCase struct{ AcceptanceID, Expected, Actual, Status string }
+type windowsTestCase struct {
+	AcceptanceID string `json:"acceptanceId"`
+	Expected     string `json:"expected"`
+	Actual       string `json:"actual"`
+	Status       string `json:"status"`
+}
 
 func (t WindowsTestExecution) passedCases(ids []string) ([]windowsTestCase, error) {
 	var result struct{ Cases []windowsTestCase }
@@ -66,22 +71,18 @@ var (
 
 type windowsChange struct {
 	windowsStatement
-	CandidateSHA                                                                     json.RawMessage
-	Files, Dependencies, RemoveDependencies, Removals, LocalTests, Risks, OpenIssues []string
+	CandidateSHA       json.RawMessage `json:"candidateSha"`
+	Files              []string        `json:"files"`
+	Dependencies       []string        `json:"dependencies"`
+	RemoveDependencies []string        `json:"removeDependencies"`
+	Removals           []string        `json:"removals"`
+	LocalTests         []string        `json:"localTests"`
+	Risks              []string        `json:"risks"`
+	OpenIssues         []string        `json:"openIssues"`
 }
 
 func sameWindowsSet(values, expected []string) bool {
 	return len(values) == len(expected) && within(values, expected)
-}
-
-// Downstream schemas identify the goal through the revision, scope and
-// acceptance IDs. Only requirement.json and design.json repeat the text.
-func (s windowsStatement) downstream(b WindowsDesignBrief, task RunnerTask) bool {
-	if s.Goal != "" || task.Invocation == nil || task.Invocation.WindowsRole == nil {
-		return false
-	}
-	s.Goal = b.Goal
-	return s.matches(b, task)
 }
 
 // CheckWindowsChange is shared by the host before staging and the platform
@@ -91,7 +92,7 @@ func CheckWindowsChange(task RunnerTask, raw, designRaw string) ([]string, error
 	var d windowsDesign
 	var c windowsChange
 	if err != nil || !decodeWindowsDocument(designRaw, &d) || d.Decision != "implement" ||
-		!decodeWindowsReport(raw, &c) || c.Role != "development" || !c.downstream(b, task) ||
+		!decodeWindowsReport(raw, &c) || c.Role != "development" || !c.matches(b, task) ||
 		string(c.CandidateSHA) != "null" || len(c.Files) == 0 || !within(c.Files, d.AllowedFiles) || !within(c.Files, b.AllowedFiles) ||
 		!sameWindowsSet(c.Dependencies, d.Dependencies) || !sameWindowsSet(c.RemoveDependencies, d.RemoveDependencies) ||
 		!uniqueList(c.Removals) || !uniqueList(c.LocalTests) || !uniqueList(c.Risks) || c.OpenIssues == nil || len(c.OpenIssues) > 0 {

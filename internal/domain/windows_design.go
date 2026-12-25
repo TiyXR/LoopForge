@@ -23,7 +23,6 @@ type windowsGoal struct {
 	Repository    string   `json:"repository"`
 	BaselineSHA   string   `json:"baselineSha"`
 	Service       string   `json:"service"`
-	Goal          string   `json:"goal"`
 	AcceptanceIDs []string `json:"acceptanceIds"`
 	RuleVersion   string   `json:"ruleVersion"`
 }
@@ -39,6 +38,7 @@ type WindowsDesignBrief struct {
 	RuleSHA256    string `json:"ruleSha256"`
 	TaskBranch    string `json:"taskBranch"`
 	Configuration string `json:"configuration,omitempty"`
+	Goal          string `json:"goal"`
 	windowsGoal
 	windowsScope
 }

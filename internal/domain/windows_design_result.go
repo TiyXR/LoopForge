@@ -19,22 +19,50 @@ type WindowsDesignDecision struct {
 
 type windowsStatement struct {
 	windowsGoal
-	Role, Summary string
-	RoleVersion   int
+	Role        string `json:"role"`
+	Summary     string `json:"summary"`
+	RoleVersion int    `json:"roleVersion"`
 }
 
 type windowsRequirements struct {
 	windowsStatement
-	NonGoals, Materials, Exclusions, Superseded, RelatedTasks, OpenQuestions []string
-	Criteria                                                                 []struct{ ID, Expected string }
+	Goal          string   `json:"goal"`
+	NonGoals      []string `json:"nonGoals"`
+	Materials     []string `json:"materials"`
+	Exclusions    []string `json:"exclusions"`
+	Superseded    []string `json:"superseded"`
+	RelatedTasks  []string `json:"relatedTasks"`
+	OpenQuestions []string `json:"openQuestions"`
+	Criteria      []struct {
+		ID       string `json:"id"`
+		Expected string `json:"expected"`
+	} `json:"criteria"`
 }
 
 type windowsDesign struct {
 	windowsStatement
 	windowsScope
-	Coverage, Decision, Rationale, Scope, RiskAndRollback                       string
-	Alternatives, SearchQueries, Removals, Preserve, Verification, ExceptionIDs []string
-	Sources                                                                     []struct{ URL, Version, License, Maintenance, Compatibility, Cost, Findings string }
+	Goal            string   `json:"goal"`
+	Coverage        string   `json:"coverage"`
+	Decision        string   `json:"decision"`
+	Rationale       string   `json:"rationale"`
+	Scope           string   `json:"scope"`
+	RiskAndRollback string   `json:"riskAndRollback"`
+	Alternatives    []string `json:"alternatives"`
+	SearchQueries   []string `json:"searchQueries"`
+	Removals        []string `json:"removals"`
+	Preserve        []string `json:"preserve"`
+	Verification    []string `json:"verification"`
+	ExceptionIDs    []string `json:"exceptionIds"`
+	Sources         []struct {
+		URL           string `json:"url"`
+		Version       string `json:"version"`
+		License       string `json:"license"`
+		Maintenance   string `json:"maintenance"`
+		Compatibility string `json:"compatibility"`
+		Cost          string `json:"cost"`
+		Findings      string `json:"findings"`
+	} `json:"sources"`
 }
 
 func within(values, allowed []string) bool {
@@ -42,10 +70,11 @@ func within(values, allowed []string) bool {
 }
 
 func (s windowsStatement) matches(b WindowsDesignBrief, task RunnerTask) bool {
-	return s.Role == task.Invocation.WindowsRole.Key && s.RoleVersion == task.Invocation.Agent.Version &&
+	return task.Invocation != nil && task.Invocation.WindowsRole != nil &&
+		s.Role == task.Invocation.WindowsRole.Key && s.RoleVersion == task.Invocation.Agent.Version &&
 		s.Summary == task.Result && s.RequirementID == b.RequirementID && s.Revision == b.Revision &&
 		s.Repository == b.Repository && s.BaselineSHA == b.BaselineSHA && s.Service == b.Service &&
-		s.Goal == b.Goal && s.RuleVersion == b.RuleVersion && len(s.AcceptanceIDs) == len(b.AcceptanceIDs) &&
+		s.RuleVersion == b.RuleVersion && len(s.AcceptanceIDs) == len(b.AcceptanceIDs) &&
 		within(s.AcceptanceIDs, b.AcceptanceIDs)
 }
 
@@ -62,7 +91,7 @@ func (f WindowsDesignFacts) checkRequirementResult(flow WindowsDesignFlow, a Art
 		return err
 	}
 	var req windowsRequirements
-	if !decodeWindowsDocument(a.Content, &req) || !req.matches(flow.Brief, f.Requirements.Task) ||
+	if !decodeWindowsDocument(a.Content, &req) || !req.matches(flow.Brief, f.Requirements.Task) || req.Goal != flow.Brief.Goal ||
 		!uniqueList(req.NonGoals) || !uniqueList(req.Materials) || !uniqueList(req.Exclusions) ||
 		!uniqueList(req.Superseded) || !uniqueList(req.RelatedTasks) || req.OpenQuestions == nil ||
 		len(req.OpenQuestions) != 0 || len(req.Criteria) != len(req.AcceptanceIDs) {
@@ -104,7 +133,7 @@ func (f WindowsDesignFacts) checkResult(flow WindowsDesignFlow, a Artifact, stat
 	task, b := f.Design.Task, flow.Brief
 	var d windowsDesign
 	if task.NodeID != flow.Design || task.ID == f.Requirements.Task.ID || a.ID == req.ID || !matchesWindowsInputs(task.Invocation.Inputs, req) ||
-		!decodeWindowsDocument(a.Content, &d) || !d.matches(b, task) ||
+		!decodeWindowsDocument(a.Content, &d) || !d.matches(b, task) || d.Goal != b.Goal ||
 		!nonblank(d.Coverage, d.Rationale, d.Scope, d.RiskAndRollback) || !uniqueList(d.Alternatives) || len(d.Alternatives) == 0 ||
 		!uniqueList(d.Removals) || !uniqueList(d.Preserve) || len(d.Preserve) == 0 ||
 		!uniqueList(d.Verification) || len(d.Verification) == 0 || !within(d.AllowedFiles, b.AllowedFiles) ||
