@@ -1,0 +1,91 @@
+name: TiyLoop P01 candidate
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency: tiyloop-p01-${{ github.sha }}
+
+jobs:
+  candidate:
+    if: github.repository == 'TiyXR/LoopForge' && github.ref == 'refs/heads/codex/tiyloop'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      UPSTREAM: 86bcbcd7cc033f259ff92d69694b8f1561e48445
+      PLATFORM: linux/amd64
+      LOOPFORGE_IMAGE: tiyloop/loopforge:sha-${{ github.sha }}
+    steps:
+      - name: Sample runner disk use
+        run: |
+          date +%s > "$RUNNER_TEMP/start"
+          (while [[ ! -f "$RUNNER_TEMP/finished" ]]; do
+            df -B1 --output=used,avail / | tail -1
+            sleep 5
+          done) > "$RUNNER_TEMP/disk" 2>&1 </dev/null &
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+          filter: blob:none
+
+      - name: Verify source and archive only the offline installer and notices
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git merge-base --is-ancestor "$UPSTREAM" HEAD
+          git diff --exit-code --quiet "$UPSTREAM" HEAD -- .env.example
+          test -z "$(git status --porcelain)"
+          # A tree and fixed timestamp keep identical installer layers reusable across builds.
+          git archive --mtime='2000-01-01T00:00:00Z' --output="$RUNNER_TEMP/install.tar" "HEAD^{tree}" \
+            start.sh compose.yaml .env.example migrations/ \
+            scripts/{configure,docker-access,ghcr-mirror,offline-images,install}.sh \
+            scripts/install-{schema-extensions,observability-schema}.sh scripts/install-{address,compose}.py \
+            LICENSE THIRD_PARTY_NOTICES.md third_party/go/THIRD_PARTY_NOTICES.txt \
+            'chatbot/*LICENSE*' 'web/*LICENSE*' 'web/*license.txt' 'web/*NOTICE' 'web/*ThirdPartyNotices.txt'
+
+      - name: Build and check the commit without starting the service
+        run: |
+          docker build --load --platform "$PLATFORM" --provenance=false \
+            --metadata-file "$RUNNER_TEMP/build.json" --tag "$LOOPFORGE_IMAGE" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --build-arg LOOPFORGE_COMMIT="$GITHUB_SHA" --build-arg CODEBUDDY_PACKAGE= .
+          commit=$(docker run --rm --pull never --network none --entrypoint cat "$LOOPFORGE_IMAGE" /app/loopforge-commit)
+          test "$commit" = "$GITHUB_SHA"
+
+      - name: Verify regctl v0.12.0
+        working-directory: ${{ runner.temp }}
+        run: |
+          mkdir p01-bin
+          curl -fsSL --retry 3 -o p01-bin/regctl https://github.com/regclient/regclient/releases/download/v0.12.0/regctl-linux-amd64
+          echo '5d29de7d03b04b50e03d7504bf57430d0d0cb434ffa126989b09960f1b0180e4  p01-bin/regctl' | sha256sum -c -
+          chmod +x p01-bin/regctl
+          echo "$PWD/p01-bin" >> "$GITHUB_PATH"
+          echo "DOCKER_CONFIG=$PWD/p01-docker" >> "$GITHUB_ENV"
+
+      - name: Sign in to GHCR
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+
+      - name: Publish and verify the components and candidate manifest
+        run: python3 scripts/tiyloop/candidate.py
+
+      - name: Sign out and report runner usage
+        if: always()
+        working-directory: ${{ runner.temp }}
+        run: |
+          touch finished
+          df -B1 --output=used,avail / | tail -1 >> disk
+          {
+            echo "Runner: ubuntu-24.04, $PLATFORM · elapsed $(( $(date +%s) - $(cat start) )) s"
+            awk 'NR==1 {base=$1; low=$2} {if ($1>peak) peak=$1; if ($2<low) low=$2}
+              END {printf "Root disk (5 s samples): peak %.0f B used (+%.0f B), minimum %.0f B free\n",peak,peak-base,low}' disk
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          if [[ -f p01-docker/config.json ]]; then docker logout ghcr.io; fi
