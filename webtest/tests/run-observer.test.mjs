@@ -408,3 +408,33 @@ test('independent browsers losing successive leader streams do not both poll',as
   assert.equal(second.messages.at(-1).stop,'manual');
   first.detach();
 });
+
+for(const first of [true,false]){
+  test('a progress update respects the previous slot before shortening the delay, cold='+first,async()=>{
+    const f=fixture();
+    let next=0;
+    f.state.elect=(now,delay)=>{
+      if(now<next)return 'follower';
+      next=now+delay;
+      return 'leader';
+    };
+    const offline=()=>new Response('',{status:503});
+    if(first)f.state.streamFailure=offline;
+    const tab=f.attach();
+    await flush();
+    if(!first){
+      f.state.streamFailure=offline;
+      f.streams[0].end();
+      await flush();
+      await f.tick(5000);
+    }
+    f.state.run=run(22);
+    await f.tick(first?60000:10000);
+    assert.equal(tab.messages.at(-1).retryAt,next);
+    f.state.run=run(23,'succeeded');
+    await f.tick(first?60000:10000);
+    assert.deepEqual(f.checks(),first?[60000,120000]:[0,5000,15000,25000]);
+    assert.equal(tab.messages.at(-1).stop,'done');
+    assert.equal(f.timers.size,0);
+  });
+}

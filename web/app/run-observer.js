@@ -94,7 +94,7 @@ function observeRun({id,lang,known={id},minimum=0,pause},notify,shared){
   const deadline=setTimeout(()=>stop('timeout'),6*60*60*1000);
   let current=known,after=0,logsAfter=0,closed=false,connection,quietTimer,retryTimer;
   let floor=Math.max(runWaitFloor(),minimum,pause?.floor||0),delay=Math.max(floor,pause?.delay||0),latest;
-  let watermark=known.revision||0,advanced=[],follower=false,connected=false,waiting;
+  let windowEnd=0,watermark=known.revision||0,advanced=[],follower=false,connected=false,waiting;
   function disconnect(){
     clearTimeout(quietTimer);
     connection?.abort();
@@ -168,7 +168,7 @@ function observeRun({id,lang,known={id},minimum=0,pause},notify,shared){
   }
   function schedule(since,until){
     clearTimeout(retryTimer);
-    const retryAt=Math.max(since+delay,since+floor,until);
+    const retryAt=Math.max(since+delay,since+floor,until,windowEnd);
     waiting={since,retryAt,delay,floor};
     notify(waiting);
     if(!shared||follower)return stop('manual');
@@ -203,12 +203,16 @@ function observeRun({id,lang,known={id},minimum=0,pause},notify,shared){
       // The stream leader may already be offline when a second browser
       // subscribes. Ask the same platform for the recovery window without
       // reading the task. Only one browser proceeds to the detail endpoint.
+      const duration=Math.min(300000,Math.max(floor,delay));
       const slot=await fetch(base+'/wait',{method:'HEAD',signal:connection.signal,cache:'no-store',redirect:'error',
-        headers:{...headers,'X-LoopForge-Wait-Ms':String(Math.min(300000,Math.max(floor,delay)))}});
+        headers:{...headers,'X-LoopForge-Wait-Ms':String(duration)}});
       if(closed)return;
       if(!slot.ok)throw Object.assign(new Error('Observer unavailable'),{
         status:slot.status,retry:runRetryDelay(slot.headers.get('Retry-After'))});
       if(slot.headers.get('X-LoopForge-Run-Observer')!=='leader')return stop('manual');
+      // Progress can shorten the next delay, but it cannot shorten the
+      // slot already granted by the platform. Count from the response.
+      windowEnd=Date.now()+duration;
       const changed=await verify();
       if(closed)return;
       if(!changed)delay=Math.min(300000,Math.max(delay,floor)*2);
