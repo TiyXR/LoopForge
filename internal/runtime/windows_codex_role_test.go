@@ -291,3 +291,70 @@ func TestWindowsCodexRoleEvidence(t *testing.T) {
 		})
 	}
 }
+
+func TestWindowsCodexRoleDispatch(t *testing.T) {
+	task, role := windowsRoleFixture(t, "requirements", "requirement", "short brief")
+	inv := task.Invocation
+	sel := inv.WindowsCodex
+	sel.Identity = domain.WindowsCodexIdentity{AccountAlias: strings.Repeat("1", 24), WorkspaceAlias: strings.Repeat("2", 24)}
+	sel.OwnerUserID, sel.WorkflowRevision, sel.SandboxProfileID = 1, 2, "native"
+	sel.RunnerVersion = domain.RunnerVersionWindowsRoles
+	catalog := domain.WindowsCodexCatalog{Version: sel.CLIVersion, Identity: sel.Identity, Models: []domain.CLIModel{{ID: sel.Model, DiscoveredReasoningEfforts: &[]string{sel.Effort}}}}
+	rt := catalog.Runtime("codex.exe")
+	rt.Capabilities = []string{domain.RuntimeCapabilityWindowsRoles}
+	runner := domain.Runner{ID: task.RunnerID, OwnerUserID: 1, OS: "windows", Arch: "amd64", RunnerVersion: sel.RunnerVersion, Status: domain.RunnerStatusOnline, MaxConcurrency: 1, RunLimit: 1,
+		SharedProjectIDs: []string{sel.ProjectID}, Runtimes: []domain.RunnerRuntime{rt}, LoginModels: map[string][]domain.CLIModel{"codex": catalog.Models}}
+	inv.CredentialSource = domain.RuntimeAuthLocal
+	inv.NodeAttempt, inv.DisableBrowser, inv.ReportOutputs = 1, true, true
+	inv.OutputFiles = []string{inv.Agent.ArtifactOutputs[0].Path, inv.GateResultPath}
+	task.Provider, task.MaxAttempts = "codex", 1
+	task.Workspace = domain.WindowsRoleWorkspace(task.RunID, task.NodeID, inv.NodeAttempt)
+	task.Sandbox = &domain.RunnerSandboxSpec{Profile: domain.SandboxProfile{ID: sel.SandboxProfileID, Driver: domain.SandboxDriverNative, ProjectID: sel.ProjectID}}
+	binding, err := domain.FreezeWindowsCodexRole(task, role.Key, role.RuleVersion, role.Schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inv.WindowsRole = &binding
+	if err := runner.CheckWindowsCodexDispatch(task); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var delivered domain.RunnerTask
+	if err := json.Unmarshal(raw, &delivered); err != nil {
+		t.Fatal(err)
+	}
+	if err := runner.CheckWindowsCodexDispatch(delivered); err != nil {
+		t.Fatal("wire", err)
+	}
+	old := runner
+	old.RunnerVersion = domain.RunnerVersionWindowsCodex
+	if old.WindowsCodexReady() {
+		t.Fatal("mismatched capability")
+	}
+	old.Runtimes = []domain.RunnerRuntime{catalog.Runtime("codex.exe")}
+	if !old.WindowsCodexReady() || old.CheckWindowsCodexDispatch(task) == nil {
+		t.Fatal("v1 readiness or version boundary")
+	}
+	for name, change := range map[string]func(*domain.RunnerTask){
+		"wrong-node":      func(q *domain.RunnerTask) { q.Workspace = domain.WindowsRoleWorkspace(q.RunID, "other", 1) },
+		"changed-attempt": func(q *domain.RunnerTask) { q.Invocation.NodeAttempt++ },
+		"changed-input": func(q *domain.RunnerTask) {
+			q.Invocation.Inputs = []domain.RunnerInputFile{{Path: "requirement.json", ArtifactID: "other", SHA256: strings.Repeat("a", 64)}}
+		},
+		"unbound-file":  func(q *domain.RunnerTask) { q.Invocation.OutputFiles = []string{"other.json", inv.GateResultPath} },
+		"no-contract":   func(q *domain.RunnerTask) { q.Invocation.WindowsRole = nil },
+		"extra-command": func(q *domain.RunnerTask) { q.Command = "blocked" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			copyTask, copyInv := task, *inv
+			copyTask.Invocation = &copyInv
+			change(&copyTask)
+			if runner.CheckWindowsCodexDispatch(copyTask) == nil {
+				t.Fatal("stale dispatch accepted")
+			}
+		})
+	}
+}

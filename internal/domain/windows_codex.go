@@ -4,14 +4,17 @@ import (
 	"encoding/hex"
 	"errors"
 	"slices"
+	"strconv"
 	"strings"
 )
 
-// This capability describes one verified, read-only Codex LOOP. It never
-// means that Windows can run arbitrary native or Docker sandbox commands.
+// Each Windows runner build advertises exactly one matching Codex protocol.
+// Neither capability enables a general native or Docker command runner.
 const (
 	RunnerVersionWindowsCodex     = "0.13.10"
 	RuntimeCapabilityWindowsCodex = "windows_codex_loop_v1"
+	RunnerVersionWindowsRoles     = "0.13.11"
+	RuntimeCapabilityWindowsRoles = "windows_codex_loop_v2"
 	WindowsCodexMaterialPath      = "材料 A/库存.txt"
 	WindowsCodexUnavailable       = "Windows 个人机器的 Codex 只读沙箱与本机账号登录尚未验证，不能执行任务"
 	WindowsWorkspaceUnavailable   = "Windows 个人机器不支持工作区操作、对话或维护"
@@ -24,18 +27,29 @@ func (r Runner) IsWindows() bool {
 // WindowsCodexReady requires the complete capability, never just a binary
 // discovered on PATH or the presence of a non-disabled runtime.
 func (r Runner) WindowsCodexReady() bool {
-	if !r.IsWindows() || r.Arch != "amd64" || r.RunnerVersion != RunnerVersionWindowsCodex ||
+	if !r.IsWindows() || r.Arch != "amd64" ||
 		r.OwnerUserID <= 0 || r.Status != RunnerStatusOnline || r.NativeSandboxAvailable ||
 		r.MaxConcurrency != 1 || r.RunLimit != 1 || len(r.Runtimes) != 1 {
 		return false
 	}
-	return r.Runtimes[0].WindowsCodexReady()
+	return r.Runtimes[0].WindowsCodexReady() && r.Runtimes[0].windowsRunnerVersion() == r.RunnerVersion
 }
 
 func (rt RunnerRuntime) WindowsCodexReady() bool {
 	return rt.Provider == "codex" && rt.Status == RuntimeStatusOnline && rt.AuthMode == RuntimeAuthLocal &&
-		rt.WindowsIdentity.Valid() && rt.Version == WindowsCodexVersion && len(rt.Capabilities) == 1 &&
-		rt.Capabilities[0] == RuntimeCapabilityWindowsCodex
+		rt.WindowsIdentity.Valid() && rt.Version == WindowsCodexVersion && rt.windowsRunnerVersion() != ""
+}
+
+func (rt RunnerRuntime) windowsRunnerVersion() string {
+	if len(rt.Capabilities) == 1 {
+		switch rt.Capabilities[0] {
+		case RuntimeCapabilityWindowsCodex:
+			return RunnerVersionWindowsCodex
+		case RuntimeCapabilityWindowsRoles:
+			return RunnerVersionWindowsRoles
+		}
+	}
+	return ""
 }
 
 // WindowsCodexSelection is frozen in the Run and carried by its invocation.
@@ -139,30 +153,40 @@ func (t RunnerTask) CheckWindowsCodexTask(runnerID string, runtimes []RunnerRunt
 		return nil
 	}
 	inv := t.Invocation
-	if t.Action != "" || t.MaxAttempts != 1 || t.Workspace != "runs/"+t.RunID+"/workspace" ||
+	if t.Action != "" || t.MaxAttempts != 1 ||
 		t.NodeID == "" || inv == nil || inv.WindowsCodex == nil || inv.InvocationID == "" ||
 		inv.RunID != t.RunID || inv.NodeID != t.NodeID || inv.CredentialSource != RuntimeAuthLocal ||
 		inv.ResumeSessionID != "" || !inv.DisableBrowser || !inv.ReportOutputs ||
 		!SafeWorkspaceRelPath(inv.GateResultPath) || !strings.HasPrefix(inv.GateResultPath, ".agentflow/gate-results/") ||
-		inv.GateResultPath != inv.WindowsCodex.GateResultPath || len(inv.OutputFiles) != 1 || inv.OutputFiles[0] != inv.GateResultPath {
-		return errors.New("Windows 仅接受使用本机登录、含内置 Gate 的全新单节点 Codex 调用")
+		inv.GateResultPath != inv.WindowsCodex.GateResultPath {
+		return errors.New("Windows 仅接受使用本机登录、含内置 Gate 的全新 Codex 调用")
 	}
 	s, ex := inv.WindowsCodex, inv.Executor
-	if !s.ValidMaterial() || s.WorkflowID == "" || s.WorkflowRevision < 1 || s.RunnerVersion != RunnerVersionWindowsCodex ||
+	if s.WorkflowID == "" || s.WorkflowRevision < 1 || s.RunnerVersion != runtimes[0].windowsRunnerVersion() ||
 		s.AuthMode != RuntimeAuthLocal || s.SandboxProfileID != t.Sandbox.Profile.ID || t.Sandbox.Profile.ProjectID != s.ProjectID ||
-		t.Sandbox.Profile.Shared || t.Prompt != inv.Agent.Prompt {
-		return errors.New("Windows 只读任务的材料、流程、沙箱、登录或角色说明未冻结")
+		t.Sandbox.Profile.Shared {
+		return errors.New("Windows 任务的流程、执行器、沙箱或登录未冻结")
 	}
 	if s.RunnerID != runnerID || s.OwnerUserID <= 0 || s.ProjectID == "" || s.NodeID != t.NodeID ||
 		s.Identity != runtimes[0].WindowsIdentity || s.CLIVersion != runtimes[0].Version || !s.validModel() || ex.Kind != "codex" || ex.ID != "codex" ||
 		ex.Binary != "" || len(ex.Args) != 0 || ex.Protocol != "jsonl" || ex.Model != s.Model || ex.Effort != s.Effort {
 		return errors.New("Windows Codex 调用与冻结的机器、版本、模型或推理等级不一致")
 	}
-	if err := s.CheckRole(inv.Agent); err != nil {
-		return err
-	}
 	a := inv.Assets
-	if len(a.Rules)+len(a.Skills)+len(a.MCPServers)+len(a.MCPFiles)+len(a.SkillFiles)+len(inv.MCPCallServers) != 0 ||
+	if inv.WindowsRole != nil {
+		if err := t.checkWindowsRoleInvocation(); err != nil {
+			return err
+		}
+	} else {
+		if inv.NodeAttempt != 0 || t.Workspace != "runs/"+t.RunID+"/workspace" || t.Prompt != inv.Agent.Prompt ||
+			len(a.Rules)+len(inv.Inputs) != 0 || len(inv.OutputFiles) != 1 || inv.OutputFiles[0] != inv.GateResultPath || !s.ValidMaterial() {
+			return errors.New("Windows 只读任务的材料、工作区或角色说明未冻结")
+		}
+		if err := s.CheckRole(inv.Agent); err != nil {
+			return err
+		}
+	}
+	if len(a.Skills)+len(a.MCPServers)+len(a.MCPFiles)+len(a.SkillFiles)+len(inv.MCPCallServers) != 0 ||
 		inv.HumanContext != "" || inv.CodexContextWindow != 0 || inv.ArtifactDirectory != "" || inv.RecoverOutputs ||
 		inv.GitUserEmail != "" || inv.GitUserName != "" || inv.CodeBuddyInternetEnvironment != "" ||
 		inv.AgentCLIProtocol != "" || len(inv.AgentCLIModels)+len(inv.RetainedOutputSHA256) != 0 ||
@@ -170,8 +194,38 @@ func (t RunnerTask) CheckWindowsCodexTask(runnerID string, runtimes []RunnerRunt
 		inv.GitSSHUserID != 0 || inv.GitHTTPUserID != 0 || len(inv.GitSSHKeys)+len(inv.GitHTTPCredentials) != 0 ||
 		inv.CodexAPIKey != "" || inv.CodexBaseURL != "" || inv.ClaudeCodeAPIKey != "" || inv.ClaudeCodeBaseURL != "" ||
 		inv.CodeBuddyAPIKey != "" || inv.CodeBuddyBaseURL != "" || inv.AgentCLIAPIKey != "" || inv.AgentCLIBaseURL != "" ||
-		len(inv.Artifacts)+len(inv.Inputs)+len(inv.StaleInputs)+len(inv.ArchivedFiles)+len(inv.FreshOutputFiles) != 0 {
+		len(inv.Artifacts)+len(inv.StaleInputs)+len(inv.ArchivedFiles)+len(inv.FreshOutputFiles) != 0 {
 		return errors.New("Windows Codex 不支持额外资产、仓库、凭据或外部调用设置")
+	}
+	return nil
+}
+
+// The worker owns this empty per-attempt directory. It never contains the
+// host checkout and can be collected by the existing run cleanup operation.
+func WindowsRoleWorkspace(runID, nodeID string, attempt int) string {
+	return "runs/" + runID + "/nodes/" + nodeID + "/" + strconv.Itoa(attempt) + "/workspace"
+}
+
+func (t RunnerTask) checkWindowsRoleInvocation() error {
+	inv := t.Invocation
+	if inv.WindowsCodex.RunnerVersion != RunnerVersionWindowsRoles || inv.NodeAttempt < 1 ||
+		!SafeWorkspaceRelPath(t.NodeID) || strings.Contains(t.NodeID, "/") ||
+		t.Workspace != WindowsRoleWorkspace(t.RunID, t.NodeID, inv.NodeAttempt) ||
+		inv.GateResultPath != ".agentflow/gate-results/"+t.NodeID+"/attempt-"+strconv.Itoa(inv.NodeAttempt)+".json" {
+		return errWindowsRole
+	}
+	if err := inv.WindowsRole.Check(t); err != nil {
+		return err
+	}
+	if !slices.Equal(inv.OutputFiles, []string{inv.Agent.ArtifactOutputs[0].Path, inv.GateResultPath}) {
+		return errWindowsRole
+	}
+	for _, input := range inv.Inputs {
+		if _, err := hex.DecodeString(input.SHA256); err != nil || input.ArtifactID == "" || len(input.SHA256) != 64 ||
+			input.Restore || !SafeWorkspaceRelPath(input.Path) || !strings.HasPrefix(input.Path, ".agentflow/inputs/") ||
+			input.Content != "" && windowsDigest(input.Content) != input.SHA256 {
+			return errWindowsRole
+		}
 	}
 	return nil
 }
