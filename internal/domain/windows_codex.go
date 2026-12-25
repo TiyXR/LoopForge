@@ -15,7 +15,6 @@ const (
 	RuntimeCapabilityWindowsCodex = "windows_codex_loop_v1"
 	RunnerVersionWindowsRoles     = "0.13.11"
 	RuntimeCapabilityWindowsRoles = "windows_codex_loop_v2"
-	WindowsCodexMaterialPath      = "材料 A/库存.txt"
 	WindowsCodexUnavailable       = "Windows 个人机器的 Codex 只读沙箱与本机账号登录尚未验证，不能执行任务"
 	WindowsWorkspaceUnavailable   = "Windows 个人机器不支持工作区操作、对话或维护"
 )
@@ -89,9 +88,20 @@ type WindowsCodexSelection struct {
 	Effort           string                `json:"effort"`
 }
 
+func ValidWindowsMaterialPath(name string) bool {
+	if !SafeWorkspaceRelPath(name) || ValidateRelativeFilePath(name) != nil || strings.ContainsAny(name, "*?") || name != strings.TrimSpace(name) {
+		return false
+	}
+	for _, part := range strings.Split(name, "/") {
+		if strings.HasPrefix(part, ".") {
+			return false
+		}
+	}
+	return true
+}
 func (s WindowsCodexSelection) ValidMaterial() bool {
 	_, err := hex.DecodeString(s.MaterialSHA256)
-	return s.MaterialPath == WindowsCodexMaterialPath && len(s.MaterialSHA256) == 64 && err == nil &&
+	return ValidWindowsMaterialPath(s.MaterialPath) && len(s.MaterialSHA256) == 64 && err == nil &&
 		s.RoleSetSHA256 == "" && s.Roles == [5]WindowsRoleSummary{} && s.RepositoryID == "" &&
 		s.TaskBranch == "" && s.Service == "" && s.BaselineSHA == ""
 }
@@ -142,12 +152,12 @@ func (r Runner) CheckWindowsCodexSelection(s *WindowsCodexSelection) error {
 func (s WindowsCodexSelection) CheckRole(role AgentDefinition) error {
 	if role.WindowsOutputSchema != "" || role.ProjectID != s.ProjectID || role.Shared || role.ExecutionRunnerID != s.RunnerID ||
 		role.ExecutorID != "codex" || role.ID != s.AgentID || role.Version < 1 || role.Version != s.AgentVersion ||
-		!strings.Contains(role.Prompt, WindowsCodexMaterialPath) || !strings.Contains(role.Prompt, "submit_gate_result") ||
+		role.WindowsMaterialPath != s.MaterialPath || !ValidWindowsMaterialPath(s.MaterialPath) || !strings.Contains(role.Prompt, s.MaterialPath) || !strings.Contains(role.Prompt, "submit_gate_result") ||
 		strings.Contains(role.Prompt, "{{") || ContentHash(role.Prompt) != s.AgentPromptHash ||
 		role.Model != s.Model || role.Effort != s.Effort || role.PlatformMCP || role.KnowledgeBase ||
 		len(role.Hooks)+len(role.Rules)+len(role.Skills)+len(role.MCPServers)+len(role.ArtifactOutputs)+
 			len(role.Verification)+len(role.Interventions) != 0 || role.Loop.Enabled {
-		return errors.New("请使用本项目同机的固定 Codex 角色，说明中指定材料 A/库存.txt 和 submit_gate_result，关闭变量、附加资产和循环")
+		return errors.New("请使用本项目同机的固定 Codex 角色，在角色和说明中指定同一份只读材料并声明 submit_gate_result，关闭变量、附加资产和循环")
 	}
 	return nil
 }
@@ -201,7 +211,7 @@ func (t RunnerTask) CheckWindowsCodexTask(runnerID string, runtimes []RunnerRunt
 			return err
 		}
 	} else {
-		if inv.NodeAttempt != 0 || t.Workspace != "runs/"+t.RunID+"/workspace" || t.Prompt != inv.Agent.Prompt ||
+		if inv.WindowsCandidateSHA != "" || inv.WindowsFeedback != "" || inv.NodeAttempt != 0 || t.Workspace != "runs/"+t.RunID+"/workspace" || t.Prompt != inv.Agent.Prompt ||
 			len(a.Rules)+len(inv.Inputs) != 0 || len(inv.OutputFiles) != 1 || inv.OutputFiles[0] != inv.GateResultPath || !s.ValidMaterial() {
 			return errors.New("Windows 只读任务的材料、工作区或角色说明未冻结")
 		}

@@ -114,6 +114,13 @@ func (h *catalogHandlers) validateRoleRunnerBinding(c *gin.Context, role domain.
 	if !h.requireRunnerBinding(c, role.ProjectID, role.ExecutionRunnerID, stored) {
 		return false
 	}
+	if role.WindowsMaterialPath != "" {
+		runner, ok := h.repo.Runner(role.ExecutionRunnerID)
+		if !ok || !runner.IsWindows() || role.ProjectID == "" || role.Shared || role.WindowsOutputSchema != "" || !domain.ValidWindowsMaterialPath(role.WindowsMaterialPath) || !strings.Contains(role.Prompt, role.WindowsMaterialPath) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "请在 Windows 只读角色和说明中指定同一份材料的相对路径"})
+			return false
+		}
+	}
 	if role.WindowsOutputSchema != "" {
 		runner, ok := h.repo.Runner(role.ExecutionRunnerID)
 		if !ok || !runner.IsWindows() || runner.RunnerVersion != domain.RunnerVersionWindowsRoles ||

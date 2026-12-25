@@ -1028,6 +1028,9 @@ func catalogAgents(agents []domain.AgentDefinition, languages ...locale.Language
 			Loop:            domain.AgentLoopPolicy{Enabled: agent.Loop.Enabled, MaxIterations: agent.Loop.MaxIterations, OnExhausted: agent.Loop.OnExhausted},
 			UpdatedAt:       agent.UpdatedAt,
 		}
+		if agent.ProjectID != "" && !agent.Shared {
+			out[i].ExecutionRunnerID = agent.ExecutionRunnerID
+		}
 	}
 	return out
 }

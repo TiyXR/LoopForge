@@ -145,7 +145,7 @@ func TestWindowsRolesStartRefusals(t *testing.T) {
 	for name, change := range map[string]func(*domain.WindowsCodexSelection){
 		"original protocol": func(v *domain.WindowsCodexSelection) { v.RunnerVersion = domain.RunnerVersionWindowsCodex },
 		"material": func(v *domain.WindowsCodexSelection) {
-			v.MaterialPath = domain.WindowsCodexMaterialPath
+			v.MaterialPath = "inputs/review.txt"
 			v.MaterialSHA256 = strings.Repeat("a", 64)
 		},
 		"missing digest": func(v *domain.WindowsCodexSelection) { v.RoleSetSHA256 = "" },

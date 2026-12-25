@@ -27,7 +27,7 @@ func TestWindowsCodexRuntimeLifecycle(t *testing.T) {
 	server, store, engine := newDaemonTestServer(t)
 	user, _ := store.User(1)
 	root := filepath.Join(t.TempDir(), "原生 任务")
-	file := filepath.Join(root, domain.WindowsCodexMaterialPath)
+	file := filepath.Join(root, "materials", "材料 A/库存.txt")
 	if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -189,7 +189,7 @@ func boundWindowsTask(runnerID, runID string) domain.RunnerTask {
 	selected := &domain.WindowsCodexSelection{RunnerID: runnerID, OwnerUserID: 1, ProjectID: "fixture", NodeID: "read", AgentID: "reader", AgentVersion: 1, CLIVersion: "0.179.0", Model: "synthetic", Effort: "high", GateResultPath: gate}
 	selected.Identity = domain.WindowsCodexIdentity{AccountAlias: "111111111111111111111111", WorkspaceAlias: "222222222222222222222222"}
 	const prompt = "Read 材料 A/库存.txt and call submit_gate_result"
-	selected.MaterialPath, selected.MaterialSHA256 = domain.WindowsCodexMaterialPath, runtime.WorkspaceContentSHA("synthetic")
+	selected.MaterialPath, selected.MaterialSHA256 = "材料 A/库存.txt", runtime.WorkspaceContentSHA("synthetic")
 	selected.RunnerVersion, selected.AuthMode = Version(), domain.RuntimeAuthLocal
 	selected.WorkflowID, selected.WorkflowRevision, selected.SandboxProfileID = "wf", 1, "native"
 	selected.AgentPromptHash = domain.ContentHash(prompt)
@@ -201,7 +201,7 @@ func boundWindowsTask(runnerID, runID string) domain.RunnerTask {
 		Invocation: &domain.RunnerInvocation{
 			WindowsCodex: selected, RunID: runID, NodeID: "read", InvocationID: "invocation", CredentialSource: domain.RuntimeAuthLocal,
 			Executor:       domain.ExecutorDefinition{ID: "codex", Kind: "codex", Protocol: "jsonl", Model: selected.Model, Effort: selected.Effort},
-			Agent:          domain.AgentDefinition{ID: "reader", Version: 1, ProjectID: "fixture", ExecutionRunnerID: runnerID, Prompt: prompt, ExecutorID: "codex", Model: selected.Model, Effort: selected.Effort},
+			Agent:          domain.AgentDefinition{ID: "reader", Version: 1, ProjectID: "fixture", ExecutionRunnerID: runnerID, WindowsMaterialPath: selected.MaterialPath, Prompt: prompt, ExecutorID: "codex", Model: selected.Model, Effort: selected.Effort},
 			DisableBrowser: true, ReportOutputs: true, GateResultPath: gate, OutputFiles: []string{gate},
 		},
 	}

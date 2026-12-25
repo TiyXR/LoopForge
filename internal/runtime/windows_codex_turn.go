@@ -26,12 +26,12 @@ func WindowsCodexError(err error) string {
 // directory are outside the one-shot MXC workspace.
 func (s *WindowsCodex) stageMaterial(base string, selection domain.WindowsCodexSelection) error {
 	s.selection = selection
-	text, err := windowsMaterial(base, selection)
+	text, err := windowsMaterial(filepath.Join(base, "materials"), selection)
 	if err != nil {
 		return err
 	}
 	rel := filepath.FromSlash(selection.MaterialPath)
-	if err := os.Mkdir(filepath.Join(s.workspace, filepath.Dir(rel)), 0700); err != nil {
+	if err := os.MkdirAll(filepath.Join(s.workspace, filepath.Dir(rel)), 0700); err != nil {
 		return errWindowsMaterial
 	}
 	if digest, err := WriteWorkspaceFile(s.workspace, rel, text, "missing"); err != nil || digest != selection.MaterialSHA256 {

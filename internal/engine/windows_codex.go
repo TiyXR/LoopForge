@@ -74,7 +74,7 @@ func (e *Engine) selectWindowsCodex(wf domain.WorkflowDefinition, ec *domain.Tel
 	selection := &domain.WindowsCodexSelection{
 		WorkflowID: wf.ID, WorkflowRevision: wf.Revision, SandboxProfileID: wf.SandboxProfileID,
 		RunnerVersion: r.RunnerVersion, AuthMode: r.Runtimes[0].AuthMode, AgentPromptHash: domain.ContentHash(role.Prompt),
-		MaterialPath: domain.WindowsCodexMaterialPath,
+		MaterialPath: role.WindowsMaterialPath,
 		Identity:     r.Runtimes[0].WindowsIdentity,
 		RunnerID:     r.ID, ProjectID: wf.ProjectID, OwnerUserID: r.OwnerUserID, CLIVersion: r.Runtimes[0].Version,
 		NodeID: n.ID, AgentID: n.AgentID, AgentVersion: role.Version, Model: role.Model, Effort: role.Effort,

@@ -114,7 +114,7 @@ func (f WindowsDesignFacts) roleSelection(flow WindowsDesignFlow, machine Window
 			n.Command != "" || n.Script != "" || n.RunOnWorkspaceRebuild || n.SOPWorkflowID != "" || n.TaskPrompt != "" ||
 			n.Approvers != nil || n.RejectTo != "" || n.OnFailure != "fail" || n.MaxAttempts != 1 || n.MaxReworks != 0 ||
 			len(n.CredentialEnv)+len(n.KnowledgeRefs)+len(n.CarryOver)+len(n.ClaimedFiles) != 0 ||
-			a.Model != s.Model || a.Effort != s.Effort || strings.Contains(a.Prompt, "{{") ||
+			a.WindowsMaterialPath != "" || a.Model != s.Model || a.Effort != s.Effort || strings.Contains(a.Prompt, "{{") ||
 			a.Loop.Enabled || a.PlatformMCP || a.KnowledgeBase || !a.ValidWindowsOutputSchema() ||
 			len(a.Hooks)+len(a.Skills)+len(a.MCPServers)+len(a.Verification)+len(a.Interventions) != 0 {
 			return none, errWindowsRole

@@ -53,7 +53,7 @@ func windowsCodexVersionFixture(t *testing.T, version string, verified bool) (cv
 	check(f.s.PutUser(domain.User{ID: 602, LoginName: "other-member"}))
 	check(f.s.PutProject(project))
 	check(f.s.SetRunnerSharedProjects(bound.RunnerID, f.user.ID, []string{project.ID}))
-	role := domain.AgentDefinition{ID: "windows-review", Version: 1, ProjectID: project.ID, Name: "Review", ExecutionRunnerID: bound.RunnerID, ExecutorID: "codex", Model: "live", Effort: "high", Prompt: windowsTestBrief}
+	role := domain.AgentDefinition{ID: "windows-review", Version: 1, ProjectID: project.ID, Name: "Review", ExecutionRunnerID: bound.RunnerID, ExecutorID: "codex", Model: "live", Effort: "high", Prompt: windowsTestBrief, WindowsMaterialPath: "材料 A/库存.txt"}
 	check(f.s.PutAgent(role))
 	check(f.s.PutSandbox(domain.SandboxProfile{ID: "native-read", Name: "Native", Driver: "native", ProjectID: project.ID}))
 	wf := domain.WorkflowDefinition{

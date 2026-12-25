@@ -46,7 +46,7 @@ func TestWindowsRoleJSONContracts(t *testing.T) {
 			t.Fatalf("accepted ambiguous report %s", invalid)
 		}
 	}
-	old := WindowsCodexSelection{RunnerVersion: RunnerVersionWindowsRoles, MaterialPath: WindowsCodexMaterialPath, MaterialSHA256: strings.Repeat("a", 64)}
+	old := WindowsCodexSelection{RunnerVersion: RunnerVersionWindowsRoles, MaterialPath: "inputs/readme.txt", MaterialSHA256: strings.Repeat("a", 64)}
 	wire, err := json.Marshal(old)
 	if err != nil || strings.Contains(string(wire), `"roles"`) || !old.ValidMaterial() {
 		t.Fatal("single-node selection compatibility")

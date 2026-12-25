@@ -344,11 +344,11 @@ func TestWindowsCodexMaterialVersion(t *testing.T) {
 		t.Fatal("empty selection accepted")
 	}
 	const material = "synthetic\n"
-	s.selection.MaterialPath = domain.WindowsCodexMaterialPath
+	s.selection.MaterialPath = "收货/本周/示例.csv"
 	s.selection.MaterialSHA256 = WorkspaceContentSHA(material)
 	base := t.TempDir()
-	path := filepath.Join(base, s.selection.MaterialPath)
-	if err := os.Mkdir(filepath.Dir(path), 0700); err != nil {
+	path := filepath.Join(base, "materials", s.selection.MaterialPath)
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(path, []byte(material), 0600); err != nil {
@@ -366,7 +366,7 @@ func TestWindowsCodexMaterialVersion(t *testing.T) {
 	if err := os.WriteFile(path, []byte("replacement"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := windowsMaterial(base, s.selection); err == nil {
+	if _, err := windowsMaterial(filepath.Join(base, "materials"), s.selection); err == nil {
 		t.Fatal("changed source material accepted")
 	}
 	if err := os.WriteFile(filepath.Join(s.workspace, s.selection.MaterialPath), []byte("replacement"), 0600); err != nil {
@@ -378,7 +378,7 @@ func TestWindowsCodexMaterialVersion(t *testing.T) {
 }
 
 func TestWindowsCodexFixedPrompt(t *testing.T) {
-	const prompt = "fixed fixture " + domain.WindowsCodexMaterialPath + " submit_gate_result"
+	const prompt = "fixed fixture " + "收货/本周/示例.csv" + " submit_gate_result"
 	const mutable = "private name model_reasoning_effort"
 	s := &WindowsCodex{id: "test", binary: "codex.exe", workspace: t.TempDir(), lock: &os.File{}, home: HostAgentCLIHome(t.TempDir())}
 	task := domain.RunnerTask{ID: s.id, Prompt: prompt, Invocation: &domain.RunnerInvocation{
@@ -396,7 +396,7 @@ func TestWindowsCodexFixedPrompt(t *testing.T) {
 		t.Fatalf("fixed prompt or effort changed: %s", args)
 	}
 	probe := cmd.Argv
-	task.Invocation.WindowsCodex.MaterialPath = domain.WindowsCodexMaterialPath
+	task.Invocation.WindowsCodex.MaterialPath = "收货/本周/示例.csv"
 	task.Invocation.WindowsCodex.MaterialSHA256 = WorkspaceContentSHA("synthetic")
 	cmd, err = s.Prepare(NewExecutorRunner(), task)
 	if err != nil {

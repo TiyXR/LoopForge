@@ -97,8 +97,9 @@ type AgentDefinition struct {
 	Loop              AgentLoopPolicy          `json:"loop"`
 	Interventions     []HumanInterventionPoint `json:"interventions,omitempty"`
 	ArtifactOutputs   []ArtifactContract       `json:"artifactOutputs,omitempty"`
-	// WindowsOutputSchema is supplied by the project with its private role.
-	// The platform and the runner do not ship a copy of the role templates.
+	// The project supplies either a material name relative to the owner's
+	// materials directory or a private workflow role's output contract.
+	WindowsMaterialPath string             `json:"windowsMaterialPath,omitempty"`
 	WindowsOutputSchema string             `json:"windowsOutputSchema,omitempty"`
 	Verification        []VerificationGate `json:"verification"`
 	UpdatedAt           time.Time          `json:"updatedAt"`

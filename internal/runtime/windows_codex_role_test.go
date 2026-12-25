@@ -72,7 +72,7 @@ func TestWindowsCodexRoleBinding(t *testing.T) {
 		"output":       func(task *domain.RunnerTask) { task.Invocation.Agent.ArtifactOutputs[0].Path = "unapproved.json" },
 		"resume":       func(task *domain.RunnerTask) { task.Invocation.ResumeSessionID = "old" },
 		"v1-material": func(task *domain.RunnerTask) {
-			task.Invocation.WindowsCodex.MaterialPath = domain.WindowsCodexMaterialPath
+			task.Invocation.WindowsCodex.MaterialPath = "project/notes.txt"
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
