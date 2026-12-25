@@ -162,6 +162,31 @@ func (s *WindowsCodex) actualModel(ctx context.Context, thread string) (string, 
 	return model, err
 }
 
+func (t *windowsTurn) emitFailure(err error) {
+	kind := "execution"
+	if failure, ok := err.(windowsEventFailure); ok {
+		kind = string(failure)
+	} else {
+		switch err {
+		case errWindowsRerouted:
+			kind = "model_rerouted"
+		case errWindowsRead:
+			kind = "material_read"
+		case errWindowsGate:
+			kind = "gate_result"
+		case errWindowsUsage:
+			kind = "missing_usage_proof"
+		case errWindowsModel:
+			kind = "model_mismatch"
+		}
+	}
+	t.emit(domain.TelemetryEvent{
+		Category: "error", Name: "model.error", Phase: "finish", Level: "error",
+		Error:      &domain.ErrorObservation{Type: kind},
+		Attributes: map[string]any{"turnStarted": t.started, "commandStarted": t.commandStarted, "turnCompleted": t.finished},
+	})
+}
+
 func (s *WindowsCodex) runTurn(ctx context.Context, sink EventSink) (line string, err error) {
 	material, err := s.material()
 	if err != nil {
@@ -222,7 +247,7 @@ func (s *WindowsCodex) runTurn(ctx context.Context, sink EventSink) (line string
 		turn.emit(event)
 	}
 	if err != nil {
-		turn.emit(domain.TelemetryEvent{Category: "error", Name: "model.error", Phase: "finish", Level: "error"})
+		turn.emitFailure(err)
 		return "", err
 	}
 	turn.emit(domain.TelemetryEvent{Category: "lifecycle", Name: "agent.completed", Phase: "finish"})

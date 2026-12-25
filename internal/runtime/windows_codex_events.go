@@ -20,6 +20,28 @@ var (
 	errWindowsMaterial      = errors.New("Windows Codex 输入材料未冻结或已发生变化")
 )
 
+// Only locally defined categories reach model.error. Keep the existing task
+// error and errors.Is contract without retaining the rejected frame.
+type windowsEventFailure string
+
+const (
+	windowsMalformedJSON    windowsEventFailure = "invalid_json"
+	windowsInvalidFrame     windowsEventFailure = "invalid_event_shape"
+	windowsInvalidThread    windowsEventFailure = "invalid_thread"
+	windowsEventOrder       windowsEventFailure = "event_order"
+	windowsTopLevelError    windowsEventFailure = "top_level_error"
+	windowsTurnFailed       windowsEventFailure = "turn_failed"
+	windowsItemError        windowsEventFailure = "item_error"
+	windowsUnknownEvent     windowsEventFailure = "unknown_event"
+	windowsUnsupportedItem  windowsEventFailure = "unsupported_item"
+	windowsInvalidUsage     windowsEventFailure = "invalid_usage"
+	windowsOutputIncomplete windowsEventFailure = "output_incomplete"
+	windowsMissingTerminal  windowsEventFailure = "missing_terminal"
+)
+
+func (windowsEventFailure) Error() string { return errWindowsEvents.Error() }
+func (windowsEventFailure) Unwrap() error { return errWindowsEvents }
+
 // Never forward the CLI transcript. The observer is local and has no
 // requested model, so it cannot fill a missing actual model with the request.
 type windowsTurn struct {
@@ -67,8 +89,8 @@ func (t *windowsTurn) matchesMaterial(command string) bool {
 
 func (t *windowsTurn) observe(e domain.TelemetryEvent) {
 	if e.Name != "process.stdout" {
-		if e.Name == "process.finished" && e.Attributes["outputIncomplete"] == true {
-			t.failure = errWindowsEvents
+		if e.Name == "process.finished" && t.failure == nil && e.Attributes["outputIncomplete"] == true {
+			t.failure = windowsOutputIncomplete
 		}
 		if t.sink != nil && (e.Name == "process.started" || e.Name == "process.finished") {
 			e.Message = e.Name
@@ -92,23 +114,34 @@ func (t *windowsTurn) observe(e domain.TelemetryEvent) {
 			Arguments                                                           struct{ Decision, Reason string }
 		}
 	}
-	if json.Unmarshal([]byte(e.Message), &event) != nil || t.finished {
-		t.failure = errWindowsEvents
+	if t.finished {
+		t.failure = windowsEventOrder
+		return
+	}
+	if err := json.Unmarshal([]byte(e.Message), &event); err != nil {
+		t.failure = windowsInvalidFrame
+		if _, syntax := err.(*json.SyntaxError); syntax {
+			t.failure = windowsMalformedJSON
+		}
 		return
 	}
 	item := event.Item
 	switch event.Type {
 	case "thread.started":
 		raw, err := hex.DecodeString(strings.ReplaceAll(event.Thread, "-", ""))
-		if t.thread != "" || len(event.Thread) != 36 || err != nil || len(raw) != 16 {
-			t.failure = errWindowsEvents
+		if t.thread != "" {
+			t.failure = windowsEventOrder
+			return
+		}
+		if len(event.Thread) != 36 || err != nil || len(raw) != 16 {
+			t.failure = windowsInvalidThread
 			return
 		}
 		t.thread = event.Thread
 		t.emit(domain.TelemetryEvent{Category: "lifecycle", Name: "agent.initialized", Phase: "start"})
 	case "turn.started":
 		if t.thread == "" || t.started {
-			t.failure = errWindowsEvents
+			t.failure = windowsEventOrder
 			return
 		}
 		t.started = true
@@ -119,18 +152,18 @@ func (t *windowsTurn) observe(e domain.TelemetryEvent) {
 			if strings.HasPrefix(item.Message, "model rerouted:") {
 				t.failure = errWindowsRerouted
 			} else if item.Severity != "warning" {
-				t.failure = errWindowsEvents
+				t.failure = windowsItemError
 			}
 			return
 		}
 		if !t.started {
-			t.failure = errWindowsEvents
+			t.failure = windowsEventOrder
 			return
 		}
 		switch item.Type {
 		case "command_execution", "mcp_tool_call", "agent_message", "reasoning":
 		default:
-			t.failure = errWindowsEvents
+			t.failure = windowsUnsupportedItem
 			return
 		}
 		if event.Type == "item.started" && item.Type == "command_execution" {
@@ -173,17 +206,20 @@ func (t *windowsTurn) observe(e domain.TelemetryEvent) {
 		}
 	case "turn.completed":
 		if !t.started {
-			t.failure = errWindowsEvents
+			t.failure = windowsEventOrder
 			return
 		}
 		t.finished = true
 		t.usage = ParseTokenUsage(event.Usage)
 		if t.usage.InputTokens <= 0 || t.usage.OutputTokens <= 0 {
-			t.failure = errWindowsEvents
+			t.failure = windowsInvalidUsage
 		}
+	case "error":
+		t.failure = windowsTopLevelError
+	case "turn.failed":
+		t.failure = windowsTurnFailed
 	default:
-		// Includes turn.failed, top-level error and unknown protocol versions.
-		t.failure = errWindowsEvents
+		t.failure = windowsUnknownEvent
 	}
 }
 
@@ -192,7 +228,7 @@ func (t *windowsTurn) result() (string, error) {
 		return "", t.failure
 	}
 	if !t.finished {
-		return "", errWindowsEvents
+		return "", windowsMissingTerminal
 	}
 	if !t.read {
 		return "", errWindowsRead

@@ -81,6 +81,84 @@ func TestWindowsCodexTurnEvidence(t *testing.T) {
 	}
 }
 
+func TestWindowsCodexFailureObservation(t *testing.T) {
+	const thread = `{"type":"thread.started","thread_id":"11111111-2222-4333-8444-555555555555"}`
+	const start = `{"type":"turn.started"}`
+	const command = `{"type":"item.started","item":{"type":"command_execution","command":"private command"}}`
+	const failed = `{"type":"turn.failed","error":{"message":"private request"}}`
+	for _, tc := range []struct {
+		kind   string
+		frames []string
+	}{
+		{"top_level_error", []string{thread, `{"type":"error","message":"private response"}`, failed}},
+		{"turn_failed", []string{thread, start, command, failed}},
+		{"item_error", []string{thread, start, `{"type":"item.completed","item":{"type":"error","severity":"private","message":"private details"}}`}},
+		{"unsupported_item", []string{thread, start, `{"type":"item.started","item":{"type":"private tool"}}`}},
+		{"unknown_event", []string{thread, start, `{"type":"private event"}`}},
+		{"invalid_json", []string{thread, start, "private malformed frame"}},
+		{"invalid_event_shape", []string{thread, start, `{"type":"item.completed","item":"private"}`}},
+		{"invalid_thread", []string{`{"type":"thread.started","thread_id":"private"}`}},
+		{"event_order", []string{thread, start, start}},
+		{"invalid_usage", []string{thread, start, `{"type":"turn.completed","usage":{"input_tokens":1}}`}},
+		{"missing_terminal", []string{thread, start}},
+		{"output_incomplete", []string{thread, start}},
+		{"model_rerouted", []string{thread, start, `{"type":"item.completed","item":{"type":"error","severity":"warning","message":"model rerouted: private"}}`}},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			var observation domain.TelemetryEvent
+			turn := newWindowsTurn("private material", "private path", func(e domain.TelemetryEvent) {
+				raw, err := json.Marshal(e)
+				if err != nil || strings.Contains(string(raw), "private") {
+					t.Fatal("observation contains private input")
+				}
+				if e.Name == "model.error" {
+					observation = e
+				}
+			})
+			for _, frame := range tc.frames {
+				turn.observe(domain.TelemetryEvent{Name: "process.stdout", Message: frame})
+			}
+			// The process can finish with incomplete output after the first
+			// rejection cancels it. Preserve the original diagnostic.
+			turn.observe(domain.TelemetryEvent{Name: "process.finished", Message: "private process", Attributes: map[string]any{"outputIncomplete": tc.kind != "missing_terminal"}})
+			line, err := turn.result()
+			want := errWindowsEvents
+			if tc.kind == "model_rerouted" {
+				want = errWindowsRerouted
+			}
+			if line != "" || !errors.Is(err, want) || WindowsCodexError(err) != want.Error() {
+				t.Fatal("changed failure or returned a result")
+			}
+			turn.emitFailure(err)
+			if observation.Error == nil || observation.Error.Type != tc.kind || observation.Error.Message != "" || observation.Error.Retryable || observation.Message != "model.error" {
+				t.Fatal("missing or unsafe error classification")
+			}
+			a := observation.Attributes
+			if len(a) != 3 || a["turnStarted"] != (len(tc.frames) > 1 && tc.frames[1] == start) ||
+				a["commandStarted"] != (tc.kind == "turn_failed") || a["turnCompleted"] != (tc.kind == "invalid_usage") {
+				t.Fatal("incorrect rejection stage")
+			}
+		})
+	}
+}
+
+func TestWindowsCodexFailureOmitsProcessText(t *testing.T) {
+	for kind, cause := range map[string]error{
+		"material_read": errWindowsRead, "gate_result": errWindowsGate,
+		"missing_usage_proof": errWindowsUsage, "model_mismatch": errWindowsModel,
+		"execution": errors.New("private process details"),
+	} {
+		var event domain.TelemetryEvent
+		turn := newWindowsTurn("private input", "private path", func(e domain.TelemetryEvent) { event = e })
+		turn.emitFailure(cause)
+		raw, err := json.Marshal(event)
+		if err != nil || event.Error == nil || event.Error.Type != kind ||
+			event.Error.Message != "" || strings.Contains(string(raw), "private") {
+			t.Fatalf("unexpected classification or process text for %s", kind)
+		}
+	}
+}
+
 func TestWindowsCodexUsageProof(t *testing.T) {
 	expected := domain.WindowsCodexSelection{Model: "requested", Effort: "high"}
 	const record = `{"threadUsage":{"threadId":"one","groups":[{"model":"requested","reasoningEffort":"high"}]}}`
