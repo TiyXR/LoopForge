@@ -126,11 +126,10 @@ func (s *WindowsCodex) checkOwner(ctx context.Context) error {
 	return nil
 }
 
-// Query only this thread. A delayed billing record may be read again,
-// never by resubmitting the turn or querying account-wide usage.
+// One bounded lookup for this thread. Missing evidence blocks the run.
 func (s *WindowsCodex) actualModel(ctx context.Context, thread string) (string, error) {
 	if thread == "" {
-		return "", errWindowsUsage
+		return "", errWindowsUsageFields
 	}
 	check, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
@@ -142,27 +141,23 @@ func (s *WindowsCodex) actualModel(ctx context.Context, thread string) (string, 
 		if err := a.checkAccount(s.selection.Identity); err != nil {
 			return err
 		}
-		for attempt := 0; attempt < 3; attempt++ {
-			var err error
-			model, err = a.checkUsage(thread, s.selection)
-			if err == nil {
-				return a.checkAccount(s.selection.Identity)
-			}
-			if !errors.Is(err, errWindowsUsage) || attempt == 2 {
-				return err
-			}
-			select {
-			case <-check.Done():
-				return errWindowsUsage
-			case <-time.After(time.Second):
-			}
+		var err error
+		model, err = a.checkUsage(thread, s.selection)
+		if err != nil {
+			return err
 		}
-		return errWindowsUsage
+		return a.checkAccount(s.selection.Identity)
 	})
 	return model, err
 }
 
 func (t *windowsTurn) emitFailure(err error) {
+	attrs := map[string]any{"turnStarted": t.started, "commandStarted": t.commandID != "", "turnCompleted": t.finished}
+	var evidence windowsEvidenceError
+	if errors.As(err, &evidence) {
+		attrs["detail"] = evidence.detail
+		err = evidence.error
+	}
 	kind := "execution"
 	if failure, ok := err.(windowsEventFailure); ok {
 		kind = string(failure)
@@ -180,10 +175,18 @@ func (t *windowsTurn) emitFailure(err error) {
 			kind = "model_mismatch"
 		}
 	}
+	// A verified Gate answer is useful for comparison, but cannot prove
+	// which model ran or turn a failed attribution check into success.
+	if t.cliSucceeded && (err == errWindowsUsage || err == errWindowsModel) {
+		if line, resultErr := t.result(); resultErr == nil {
+			attrs["gateVerified"] = true
+			attrs["answerSHA256"] = WorkspaceContentSHA(line)
+		}
+	}
 	t.emit(domain.TelemetryEvent{
 		Category: "error", Name: "model.error", Phase: "finish", Level: "error",
 		Error:      &domain.ErrorObservation{Type: kind},
-		Attributes: map[string]any{"turnStarted": t.started, "commandStarted": t.commandID != "", "turnCompleted": t.finished},
+		Attributes: attrs,
 	})
 }
 

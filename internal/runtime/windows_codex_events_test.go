@@ -53,6 +53,31 @@ func TestWindowsCodexTurnEvidence(t *testing.T) {
 	if _, err := run(started, turn, open, read, close, gate, answer, end).result(); err != nil {
 		t.Fatal(err)
 	}
+	for _, tc := range []struct {
+		name  string
+		proof *windowsTurn
+		exit  int
+		want  string
+	}{
+		{"verified", proof, 0, "item|4"},
+		{"cli-error", run(started, turn, read, gate, answer, end), 1, ""},
+		{"unverified-read", run(started, turn, gate, answer, end), 0, ""},
+		{"unverified-gate", run(started, turn, read, gateStart, answer, end), 0, ""},
+		{"unverified-answer", run(started, turn, read, gate, end), 0, ""},
+		{"incomplete-turn", run(started, turn, read, gate, answer), 0, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.proof.observe(domain.TelemetryEvent{Name: "process.finished", Attributes: map[string]any{"exitCode": tc.exit}})
+			a, _ := syntheticAppServer(`{"threadUsage":null}`)
+			_, err := a.checkUsage(thread, domain.WindowsCodexSelection{})
+			checkWindowsEvidence(t, tc.proof, err, errWindowsUsage, "missing_usage_proof", "usage_null", tc.want)
+		})
+	}
+	readDetails := map[string]string{
+		"mismatched-read": "command_order", "two-commands": "command_order", "other-path": "command_path",
+		"changed-command": "command_changed", "nonzero-read": "command_exit", "missing-exit": "command_status",
+		"other-read": "output_mismatch", "gate-during-read": "early_gate", "exec-across-gate": "early_gate",
+	}
 	for name, events := range map[string][]string{
 		"unknown-wrapper":    {started, turn, strings.Replace(open, "exec", "tool_search", 1), read, close, gate, answer, end},
 		"unknown-tool":       {started, turn, strings.Replace(close, "exec", "private", 1), read, gate, answer, end},
@@ -99,6 +124,7 @@ func TestWindowsCodexTurnEvidence(t *testing.T) {
 		"extra-space":        {started, turn, read, gate, strings.ReplaceAll(answer, "item|4", " item|4"), end},
 		"other-read":         {started, turn, strings.ReplaceAll(read, "test material", "other material"), gate, answer, end},
 		"nonzero-read":       {started, turn, strings.ReplaceAll(read, "\"exit_code\":0", "\"exit_code\":1"), gate, answer, end},
+		"missing-exit":       {started, turn, strings.Replace(read, `,"exit_code":0`, "", 1), gate, answer, end},
 		"different-result":   {started, turn, read, gate, strings.ReplaceAll(answer, "item|4", "item|5"), end},
 		"missing-gate":       {started, turn, read, answer, end},
 		"duplicate-gate":     {started, turn, read, gate, gate, answer, end},
@@ -111,8 +137,13 @@ func TestWindowsCodexTurnEvidence(t *testing.T) {
 		"missing-end":        {started, turn, read, gate, answer},
 	} {
 		t.Run(name, func(t *testing.T) {
-			if line, err := run(events...).result(); err == nil || line != "" {
+			failed := run(events...)
+			line, err := failed.result()
+			if err == nil || line != "" {
 				t.Fatal("incomplete or inconsistent transcript accepted")
+			}
+			if detail := readDetails[name]; detail != "" {
+				checkWindowsEvidence(t, failed, err, errWindowsRead, "material_read", detail, "")
 			}
 		})
 	}
@@ -239,6 +270,30 @@ func TestWindowsCodexFailureOmitsProcessText(t *testing.T) {
 	}
 }
 
+func checkWindowsEvidence(t *testing.T, turn *windowsTurn, err, cause error, kind, detail, answer string) {
+	t.Helper()
+	if !errors.Is(err, cause) || WindowsCodexError(err) != cause.Error() {
+		t.Fatalf("changed error contract for %s", detail)
+	}
+	var observed domain.TelemetryEvent
+	turn.sink = func(e domain.TelemetryEvent) { observed = e }
+	turn.emitFailure(err)
+	raw, marshalErr := json.Marshal(observed)
+	if marshalErr != nil || strings.Contains(string(raw), "private") || strings.Contains(string(raw), "item|4") ||
+		observed.Name != "model.error" || observed.Model != "" || observed.Error == nil || observed.Error.Type != kind ||
+		observed.Attributes["detail"] != detail {
+		t.Fatalf("unsafe or incorrect %s/%s observation", kind, detail)
+	}
+	a := observed.Attributes
+	if answer == "" {
+		if a["gateVerified"] != nil || a["answerSHA256"] != nil {
+			t.Fatal("unverified answer evidence")
+		}
+	} else if a["gateVerified"] != true || a["answerSHA256"] != WorkspaceContentSHA(answer) {
+		t.Fatal("missing verified answer evidence")
+	}
+}
+
 func TestWindowsCodexUsageProof(t *testing.T) {
 	expected := domain.WindowsCodexSelection{Model: "requested", Effort: "high"}
 	const record = `{"threadUsage":{"threadId":"one","groups":[{"model":"requested","reasoningEffort":"high"}]}}`
@@ -249,18 +304,31 @@ func TestWindowsCodexUsageProof(t *testing.T) {
 	if actual, err := a.checkUsage("one", expected); err != nil || actual != "requested" || !strings.Contains(requests.String(), `"threadId":"one"`) {
 		t.Fatal("missing verified model")
 	}
-	for _, record := range []string{
-		`{"threadUsage":null,"model":"requested"}`,
-		strings.ReplaceAll(record, "one", "other"),
-		strings.ReplaceAll(record, "requested", "other"),
-		strings.ReplaceAll(record, "requested", ""),
-		strings.ReplaceAll(record, "high", "low"),
-		strings.ReplaceAll(record, "]", `,{"model":"other","reasoningEffort":"high"}]`),
+	for _, tc := range []struct {
+		record, detail string
+		cause          error
+	}{
+		{"private invalid JSON", "rpc_failed", errWindowsUsage},
+		{`{"threadUsage":null,"model":"requested"}`, "usage_null", errWindowsUsage},
+		{`{}`, "missing_fields", errWindowsUsage},
+		{`{"threadUsage":{"threadId":"one","groups":[]}}`, "empty_groups", errWindowsUsage},
+		{strings.ReplaceAll(record, "one", "private"), "thread_mismatch", errWindowsUsage},
+		{strings.ReplaceAll(record, "requested", ""), "missing_fields", errWindowsUsage},
+		{strings.ReplaceAll(record, "high", ""), "missing_fields", errWindowsUsage},
+		{strings.ReplaceAll(record, "requested", "private"), "model_mismatch", errWindowsModel},
+		{strings.ReplaceAll(record, "high", "private"), "effort_mismatch", errWindowsModel},
+		{strings.ReplaceAll(record, "]", `,{"model":"private","reasoningEffort":"high"}]`), "model_mismatch", errWindowsModel},
 	} {
-		a, _ := syntheticAppServer(record)
-		if model, err := a.checkUsage("one", expected); err == nil || model != "" {
-			t.Fatal("unverified model or effort")
+		a, requests := syntheticAppServer(tc.record)
+		model, err := a.checkUsage("one", expected)
+		if model != "" || strings.Count(requests.String(), "account/usage/read") != 1 {
+			t.Fatal("unverified model or repeated lookup")
 		}
+		kind := "missing_usage_proof"
+		if tc.cause == errWindowsModel {
+			kind = "model_mismatch"
+		}
+		checkWindowsEvidence(t, &windowsTurn{}, err, tc.cause, kind, tc.detail, "")
 	}
 }
 

@@ -46,6 +46,19 @@ const (
 func (windowsEventFailure) Error() string { return errWindowsEvents.Error() }
 func (windowsEventFailure) Unwrap() error { return errWindowsEvents }
 
+// Preserve the task error and expose only a local reason code to telemetry.
+type windowsEvidenceError struct {
+	error
+	detail string
+}
+
+func (e windowsEvidenceError) Unwrap() error { return e.error }
+
+var (
+	errWindowsCommandOrder = windowsEvidenceError{errWindowsRead, "command_order"}
+	errWindowsUsageFields  = windowsEvidenceError{errWindowsUsage, "missing_fields"}
+)
+
 // Never forward the CLI transcript. The observer is local and has no
 // requested model, so it cannot fill a missing actual model with the request.
 type windowsTurn struct {
@@ -56,6 +69,7 @@ type windowsTurn struct {
 	execID, commandID, gateID    string
 	started, finished, read      bool
 	execOpen, gateDone, answered bool
+	cliSucceeded                 bool
 	usage                        domain.TokenUsage
 	failure                      error
 }
@@ -134,8 +148,11 @@ func (t *windowsTurn) matchesMaterial(command string) bool {
 
 func (t *windowsTurn) observe(e domain.TelemetryEvent) {
 	if e.Name != "process.stdout" {
-		if e.Name == "process.finished" && t.failure == nil && e.Attributes["outputIncomplete"] == true {
-			t.failure = windowsOutputIncomplete
+		if e.Name == "process.finished" {
+			t.cliSucceeded = e.Attributes["exitCode"] == 0
+			if t.failure == nil && e.Attributes["outputIncomplete"] == true {
+				t.failure = windowsOutputIncomplete
+			}
 		}
 		if t.sink != nil && (e.Name == "process.started" || e.Name == "process.finished") {
 			e.Message = e.Name
@@ -220,26 +237,34 @@ func (t *windowsTurn) observe(e domain.TelemetryEvent) {
 			}
 		case "command_execution":
 			if event.Type == "item.started" {
-				if t.commandID != "" || strings.TrimSpace(item.ID) == "" || item.ID == t.execID ||
-					item.Status != "in_progress" || !t.matchesMaterial(item.Command) {
-					t.failure = errWindowsRead
-					return
+				if t.commandID != "" || strings.TrimSpace(item.ID) == "" || item.ID == t.execID || item.Status != "in_progress" {
+					t.failure = errWindowsCommandOrder
+				} else if !t.matchesMaterial(item.Command) {
+					t.failure = windowsEvidenceError{errWindowsRead, "command_path"}
+				} else {
+					t.commandID, t.command = item.ID, item.Command
 				}
-				t.commandID, t.command = item.ID, item.Command
 				return
 			}
-			if event.Type != "item.completed" || t.read || t.commandID == "" || item.ID != t.commandID ||
-				item.Status != "completed" || item.Exit == nil || *item.Exit != 0 ||
-				item.Command != t.command || !t.matchesOutput(item.Command, item.Output) {
-				t.failure = errWindowsRead
-				return
+			switch {
+			case event.Type != "item.completed" || t.read || t.commandID == "" || item.ID != t.commandID:
+				t.failure = errWindowsCommandOrder
+			case item.Exit != nil && *item.Exit != 0:
+				t.failure = windowsEvidenceError{errWindowsRead, "command_exit"}
+			case item.Exit == nil || item.Status != "completed":
+				t.failure = windowsEvidenceError{errWindowsRead, "command_status"}
+			case item.Command != t.command:
+				t.failure = windowsEvidenceError{errWindowsRead, "command_changed"}
+			case !t.matchesOutput(item.Command, item.Output):
+				t.failure = windowsEvidenceError{errWindowsRead, "output_mismatch"}
+			default:
+				t.read = true
+				t.command = ""
+				t.emit(domain.TelemetryEvent{Category: "tool", Name: "codex.material.read", Phase: "finish", Attributes: map[string]any{"sha256": WorkspaceContentSHA(t.material), "pathMatched": true, "exitCode": 0}})
 			}
-			t.read = true
-			t.command = ""
-			t.emit(domain.TelemetryEvent{Category: "tool", Name: "codex.material.read", Phase: "finish", Attributes: map[string]any{"sha256": WorkspaceContentSHA(t.material), "pathMatched": true, "exitCode": 0}})
 		case "mcp_tool_call":
 			if !t.read || t.execOpen {
-				t.failure = errWindowsRead
+				t.failure = windowsEvidenceError{errWindowsRead, "early_gate"}
 				return
 			}
 			if item.Server != gateMCPServerID || item.Tool != "submit_gate_result" || item.Error != nil ||
@@ -303,7 +328,7 @@ func (t *windowsTurn) result() (string, error) {
 		return "", windowsMissingTerminal
 	}
 	if !t.read || t.execOpen {
-		return "", errWindowsRead
+		return "", errWindowsCommandOrder
 	}
 	line := t.observer.VisibleOutput()
 	if !t.answered || line == "" || len(line) > 4000 || strings.ContainsAny(line, "\r\n\x00") || line != t.gate {
@@ -316,25 +341,44 @@ func (t *windowsTurn) result() (string, error) {
 // a message, provide the actual model and reasoning effort.
 func (a *windowsAppServer) checkUsage(thread string, expected domain.WindowsCodexSelection) (string, error) {
 	if thread == "" {
-		return "", errWindowsUsage
+		return "", errWindowsUsageFields
 	}
 	var response struct {
-		ThreadUsage *struct {
-			ThreadID string
-			Groups   []struct{ Model, ReasoningEffort string }
-		}
+		ThreadUsage json.RawMessage
 	}
-	if !a.call("account/usage/read", map[string]string{"threadId": thread}, &response) || response.ThreadUsage == nil ||
-		response.ThreadUsage.ThreadID != thread || len(response.ThreadUsage.Groups) == 0 {
-		return "", errWindowsUsage
+	if !a.call("account/usage/read", map[string]string{"threadId": thread}, &response) {
+		return "", windowsEvidenceError{errWindowsUsage, "rpc_failed"}
 	}
-	for _, g := range response.ThreadUsage.Groups {
+	// A successful RPC can explicitly return null. An absent or malformed
+	// field is a different failure and cannot establish the actual model.
+	var usage *struct {
+		ThreadID string
+		Groups   []struct{ Model, ReasoningEffort string }
+	}
+	switch {
+	case json.Unmarshal(response.ThreadUsage, &usage) != nil:
+		return "", errWindowsUsageFields
+	case usage == nil:
+		return "", windowsEvidenceError{errWindowsUsage, "usage_null"}
+	case usage.ThreadID == "":
+		return "", errWindowsUsageFields
+	case usage.ThreadID != thread:
+		return "", windowsEvidenceError{errWindowsUsage, "thread_mismatch"}
+	case usage.Groups == nil:
+		return "", errWindowsUsageFields
+	case len(usage.Groups) == 0:
+		return "", windowsEvidenceError{errWindowsUsage, "empty_groups"}
+	}
+	for _, g := range usage.Groups {
 		if g.Model == "" || g.ReasoningEffort == "" {
-			return "", errWindowsUsage
+			return "", errWindowsUsageFields
 		}
-		if g.Model != expected.Model || g.ReasoningEffort != expected.Effort {
-			return "", errWindowsModel
+		if g.Model != expected.Model {
+			return "", windowsEvidenceError{errWindowsModel, "model_mismatch"}
+		}
+		if g.ReasoningEffort != expected.Effort {
+			return "", windowsEvidenceError{errWindowsModel, "effort_mismatch"}
 		}
 	}
-	return response.ThreadUsage.Groups[0].Model, nil
+	return usage.Groups[0].Model, nil
 }
