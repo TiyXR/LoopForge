@@ -1,6 +1,9 @@
 package domain
 
-import "errors"
+import (
+	"errors"
+	"reflect"
+)
 
 // CheckRetry grants no new scope. Returning to design is allowed before
 // there is a code candidate. A changed brief or post-commit redesign needs
@@ -106,7 +109,10 @@ func (f WindowsDesignFacts) retiredDevelopment(design Artifact) bool {
 func (e WindowsRoleEvidence) confirmedExit() bool {
 	t := e.Task
 	if t.StartedAt == nil {
-		return t.Status == RunnerTaskFailed && t.Outputs == nil && len(e.Events) == 0
+		// A Runner rejection before StartTask carries only the default
+		// recovery marker. Never reopen a partial output or a lost lease.
+		empty := t.Outputs == nil || reflect.DeepEqual(t.Outputs, &RunnerTaskOutputs{RecoveryState: RunRecoveryNone})
+		return t.Status == RunnerTaskFailed && t.Error != RunnerTaskLeaseExpired && empty && len(e.Events) == 0
 	}
 	if t.CompletedAt.Before(*t.StartedAt) {
 		return false

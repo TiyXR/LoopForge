@@ -302,7 +302,9 @@ func (e WindowsRoleEvidence) checkTrace(a *Artifact) ([]WindowsCodexSearch, erro
 		completed, searches = true, v.WebSearch
 	}
 	if a == nil {
-		if step == 0 || step%2 != 0 || e.Task.ExitCode == nil || *e.Task.ExitCode != lastExit ||
+		// Successful isolation alone cannot prove that the CLI exited.
+		// A failed isolation probe is the only conclusive early stop.
+		if step != len(stages) && (step != 2 || lastExit == 0) || e.Task.ExitCode == nil || *e.Task.ExitCode != lastExit ||
 			e.Task.Status == RunnerTaskSuccess && (!completed || lastExit != 0) {
 			return nil, errDesignEvidence
 		}

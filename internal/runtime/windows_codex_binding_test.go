@@ -133,6 +133,10 @@ func TestWindowsCodexRoleToolEvidence(t *testing.T) {
 	progress := plan + todo + strings.Replace(todo, "started", "updated", 1) + end
 	verify(progress+roleGateEvents+strings.Replace(todo, "started", "completed", 1), true)
 	verify(progress, false)
+	verify(todo+end+roleGateEvents+strings.Replace(todo, "started", "completed", 1), true)
+	verify(end+end+roleGateEvents, false)
+	verify(strings.Replace(end, "update_plan", "exec", 1)+roleGateEvents, false)
+	verify(roleGateEvents+end, false)
 	verify(plan+strings.Replace(end, "update_plan", "exec", 1)+roleGateEvents, false)
 	verify(roleGateEvents+plan+end, false)
 	verify(roleGateEvents+start+finish, false)

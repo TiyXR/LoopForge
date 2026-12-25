@@ -36,6 +36,12 @@ func (t *windowsTurn) roleTool(event, kind, id, tool string, item windowsSearchI
 	}
 	key := kind + ":" + tool + ":" + item.CallID
 	previous, seen := r.tools[id]
+	// CLI 0.179.0 emits a bare completed item for a raw function
+	// without a typed item. A plan is progress only, never evidence.
+	if !seen && kind == "tool_call" && tool == "update_plan" && event == "item.completed" {
+		r.tools[id] = ""
+		return nil
+	}
 	if event == "item.started" && !seen {
 		r.tools[id] = key
 		return nil

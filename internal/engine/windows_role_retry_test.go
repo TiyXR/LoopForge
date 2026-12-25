@@ -70,7 +70,23 @@ func TestWindowsRoleOnlyRetrySettledAttempt(t *testing.T) {
 	if f.CheckRetry("n2") == nil {
 		t.Fatal("no process events")
 	}
+	f.Development.Task.StartedAt = nil
+	f.Development.Task.Outputs = &domain.RunnerTaskOutputs{RecoveryState: domain.RunRecoveryNone}
+	if f.CheckRetry("n2") != nil {
+		t.Fatal("refused before StartTask")
+	}
+	f.Development.Task.Outputs.Files = map[string]string{"unexpected": "partial"}
+	if f.CheckRetry("n2") == nil {
+		t.Fatal("partial before StartTask")
+	}
+	f.Development.Task = task
 	events := slices.Clone(f.Design.Events[:4])
+	f.Development.Events = events[:2]
+	f.Development.Task.ExitCode = new(int)
+	if f.CheckRetry("n2") == nil {
+		t.Fatal("missing entire Codex event batch")
+	}
+	f.Development.Task = task
 	f.Development.Events = events
 	if f.CheckRetry("n2") == nil {
 		t.Fatal("task exit mismatch")
