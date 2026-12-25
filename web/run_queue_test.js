@@ -75,18 +75,20 @@ async function main() {
   load(paint,['patchRunLive']);paint.renderRunDetail=()=>redraw++;
   paint.patchRunLive({id:'r',status:'running'});assert.equal(redraw,1);
 
-  const timers=new Map(),listeners={};let nextTimer=0,refreshes=0,view='runs';
+  const observers=new Map(),listeners={};let refreshes=0,view='runs';
   const section={hidden:false};
-  const refresh={state:{data:{runs:[{id:'r',status:'queued'}]}},document:{hidden:false,addEventListener:(name,fn)=>listeners[name]=fn},activeViewName:()=>view,$:()=>section,scopedRuns:r=>r,clearInterval:id=>timers.delete(id),setInterval:fn=>{timers.set(++nextTimer,fn);return nextTimer;},refreshRuns:()=>refreshes++};
+  const refresh={state:{data:{runs:[{id:'r',status:'queued'}]}},document:{hidden:false,addEventListener:(name,fn)=>listeners[name]=fn},activeViewName:()=>view,$:()=>section,scopedRuns:r=>r,
+    watchRun:(id,notify)=>{observers.set(id,notify);return {id,close:()=>observers.delete(id)}},patchCachedRun:()=>{},renderRuns:()=>{},refreshRuns:()=>refreshes++};
   load(refresh,['isSOPRun','sopRuns']);
-  vm.runInContext(bundle.slice(bundle.indexOf('let queuedRunRefreshTimer='),bundle.indexOf('let refreshRunsPending=')),refresh);
-  refresh.syncQueuedRunRefresh();refresh.syncQueuedRunRefresh();assert.equal(timers.size,1);
-  [...timers.values()][0]();assert.equal(refreshes,1);
-  refresh.document.hidden=true;listeners.visibilitychange();assert.equal(timers.size,0);
-  refresh.document.hidden=false;listeners.visibilitychange();assert.equal(timers.size,1);assert.equal(refreshes,2);
-  section.hidden=true;refresh.syncQueuedRunRefresh();assert.equal(timers.size,0);
-  section.hidden=false;view='issues';refresh.syncQueuedRunRefresh();assert.equal(timers.size,0);
-  view='runs';refresh.state.data.runs=[{status:'running'}];refresh.syncQueuedRunRefresh();assert.equal(timers.size,0);
+  vm.runInContext(bundle.slice(bundle.indexOf('let queuedRunWatch='),bundle.indexOf("window.addEventListener('pagehide'",bundle.indexOf('let queuedRunWatch='))),refresh);
+  refresh.syncQueuedRunRefresh();refresh.syncQueuedRunRefresh();assert.equal(observers.size,1);
+  observers.get('r')({run:{status:'queued'}});assert.equal(refreshes,0);
+  observers.get('r')({run:{status:'running'}});assert.equal(refreshes,1);assert.equal(observers.size,0);
+  refresh.document.hidden=true;listeners.visibilitychange();assert.equal(observers.size,0);
+  refresh.document.hidden=false;listeners.visibilitychange();assert.equal(observers.size,1);assert.equal(refreshes,1);
+  section.hidden=true;refresh.syncQueuedRunRefresh();assert.equal(observers.size,0);
+  section.hidden=false;view='issues';refresh.syncQueuedRunRefresh();assert.equal(observers.size,0);
+  view='runs';refresh.state.data.runs=[{status:'running'}];refresh.syncQueuedRunRefresh();assert.equal(observers.size,0);
 
   const calls=[],messages=[],run={id:'run/1',status:'waiting',pauseRequested:true,admissionState:'released',workspaceCleanedAt:'2026-11-25T00:00:00Z'};
   const control={state:{selectedRun:run.id,activeRun:run,data:{runs:[run],issues:[]},issueDetailData:{run}},api:async(path,opts)=>{calls.push([path,opts?.method||'GET']);return{id:run.id,status:'queued',pauseRequested:false,admissionState:'queued'};},toast:m=>messages.push(m),readHumanContext:()=>'',refreshIssues:async()=>{},refreshRuns:async()=>{},startLiveRun:id=>calls.push(['stream',id]),stopLiveRun:()=>{},renderRunDetail:()=>{},renderRuns:()=>{},renderIssueDetailTab:()=>{}};
@@ -160,12 +162,8 @@ async function main() {
     assert.equal(evaluationClosed,true,name);
     assert.equal(context.runEvalStream,null,name);
   }
-  const liveState={selectedRun:'r',data:{runs:[]}},intervals=new Map();let timer=0,status='queued',applied=[];
-  const polling={state:liveState,api:async()=>({id:'r',status}),setInterval:fn=>{intervals.set(++timer,fn);return timer},clearInterval:id=>intervals.delete(id),patchCachedRun:()=>{},applyRunPayload:r=>applied.push(r.status),refreshRunPagesDelta:async()=>{},renderRuns:()=>{},renderIssueDetailTab:()=>{}};
-  load(polling,['normalizeRunStatus','startPollingFallback']);polling.startPollingFallback('r');await flush();assert.equal(intervals.size,1);assert.deepEqual(applied,['queued']);
-  status='running';[...intervals.values()][0]();await flush();assert.equal(intervals.size,1);
-  status='succeeded';[...intervals.values()][0]();await flush();assert.equal(intervals.size,0);assert.equal(liveState.poll,null);assert.deepEqual(applied,['queued','running','succeeded']);
-
+  // Fallback timing, terminal confirmation and cancellation use the shared
+  // observer exercised in webtest/tests/run-observer.test.mjs.
   const machinePaths=[];
   const machine=load({state:{selectedRun:'auto',runners:[{id:'m',name:'local',ownerUserId:9}]},escapeHTML:String,
     api:async path=>{machinePaths.push(path);return [{id:'shared',name:'Team machine',ownerUserId:3}]}},

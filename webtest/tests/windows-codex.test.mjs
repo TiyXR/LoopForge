@@ -221,7 +221,7 @@ test('Windows run detail shows evidence and the blocker without recovery actions
   assert.match(read,/SHA-256 · fixture-digest/);
 });
 
-const rolesMachine = { ...runner, runnerVersion: '0.13.11',
+const rolesMachine = { ...runner, runnerVersion: '0.13.12',
   runtimes: [{ ...runner.runtimes[0], capabilities: ['windows_codex_loop_v2'] }] };
 const roles = ['requirements', 'design', 'development', 'review', 'test'].map((key, i) => ({
   key, nodeId: `step-${i}`, agentId: `private-${key}`, agentVersion: i + 4,
@@ -490,4 +490,127 @@ for(const status of [200,409])test('retry refreshes the same run after a step re
   await settle(6);
   assert.equal(app.router.calls.filter(c=>c.path===path+'/retry').length,1);
   assert.equal(app.evaluate('state.activeRun.revision'),13);
+});
+
+function focusedRun(app,patch={}){
+  const brief={requirementId:'R-7',revision:2,service:'example-svc',ruleVersion:'rules-1',goal:'Keep <batch> & report invalid numbers',
+    acceptanceIds:['A02','B01'],allowedFiles:['lib/file.go'],baselineSha:'e'.repeat(40),focus:{version:1,
+      nonGoals:['New format'],stopWhen:['A02 & B01'],supersedes:['R1/A02'],previousRunId:'previous',
+      references:['log/archive'],read:{role:'test',path:'table.csv',startLine:2,endLine:4,sha256:'b'.repeat(64)}}};
+  const executionContext={projectId:'one',windowsCodex:{...published,requirementId:brief.requirementId,requirementRevision:brief.revision,
+    previousRunId:'previous',roles:roles.map(r=>({...r,agentVersion:2}))}};
+  const windowsFocus={revision:12,currentRevision:2,current:true,exitConfirmed:true,retryTargets:['step-2'],corrections:[
+    {runId:'previous',revision:2,nodeId:'step-4',attempt:2,criterion:'A02',category:'behavior',diagnosis:'empty-value',streak:1,
+     evidence:'case1',change:'old change',verify:'old test',actorUserId:1,targetId:'step-2',at:'2026-12-20T12:00:00Z'}],
+    attempts:[{taskId:'test-4',nodeId:'step-4',attempt:4,status:'failed',exitConfirmed:true,readVerified:true,
+      readStartLine:2,readEndLine:5,readSHA256:'b'.repeat(64),testExitCode:1},
+      {taskId:'test-5',nodeId:'step-4',attempt:5,status:'failed',exitConfirmed:true,testExitCode:0,readVerified:true,
+      changedFiles:['lib/file.go'],candidateSha:'99'.repeat(20),instructionsSHA256:'1'.repeat(64),promptSHA256:'2'.repeat(64),
+      stdinSHA256:'3'.repeat(64),stdinBytes:402,inputs:[{artifactId:'plan',sha256:'a'.repeat(64)}],
+      readStartLine:2,readEndLine:4,readSHA256:'b'.repeat(64)}]};
+  app.evaluate(`state.workflow.nodes[0].nodePrompt=${JSON.stringify(JSON.stringify(brief))}`);
+  const run=renderRoleFailure(app,4,{executionContext,windowsFocus,...patch});
+  return {...run,workflowSnapshot:app.evaluate('structuredClone(state.workflow)')};
+}
+
+test('focus evidence stays with its frozen role, requirement and attempt in either language', async t=>{
+  const {app,get,set}=await setupRoles(t);
+  const {windowsFocus}=focusedRun(app);
+  const panel=()=>get('[data-windows-focus]');
+  assert.equal(panel().querySelectorAll('.focus-panels section').length,4);
+  assert.match(panel().textContent,/该次使用 R2.*当前生效 R2/);
+  assert.match(panel().textContent,/Keep <batch> &/);
+  assert.equal(panel().querySelector('batch'),null);
+  assert.match(panel().textContent,/已提交正文.*已核实读取/);
+  assert.match(panel().textContent,/仅有引用.*log\/archive/);
+  assert.match(panel().textContent,/测试退出码0/);
+  assert.equal(panel().querySelector('a').getAttribute('href'),'#/runs/previous');
+  const before=app.router.calls.length;
+  panel().querySelector('summary').click();
+  set('[data-focus-attempt]','4','change');
+  assert.match(panel().textContent,/test-4/);
+  assert.match(panel().textContent,/未核实/);
+  assert.doesNotMatch(panel().textContent,/已核实读取|test-5|99999999/);
+  assert.equal(app.router.calls.length,before);
+  set('[data-focus-node]','step-2','change');
+  assert.equal(get('#runDetail').dataset.nodeId,'step-2');
+  assert.doesNotMatch(panel().textContent,/test-5/);
+  for(const invalid of [{exitConfirmed:false},{revision:11},{current:false,currentRevision:3},{retryTargets:[]}]){
+    focusedRun(app,{windowsFocus:{...windowsFocus,...invalid}});
+    assert.equal(get('[data-windows-retry]'),null);
+  }
+  assert.match(panel().textContent,/暂无可重做/);
+  app.evaluate('window.lfT=(zh,en)=>en');
+  focusedRun(app,{windowsFocus:{...windowsFocus,current:false,currentRevision:3}});
+  assert.match(panel().textContent,/Used R2.*Current R3/);
+  assert.match(panel().textContent,/Verified read/);
+  assert.equal(get('[data-windows-retry]'),null);
+});
+
+test('focus retry requires owner, a current GET, a different solution and evidence on repeated failure',async t=>{
+  const {app,get,set}=await setupRoles(t);
+  const run=focusedRun(app);
+  const path='/api/runs/role-run',posts=()=>app.router.calls.filter(c=>c.path===path+'/retry'&&c.method==='POST');
+  app.router.get(path,run);
+  app.router.post(path+'/retry',{status:409,body:{error:'updated'}});
+  const open=()=>{
+    const target=get('[data-windows-retry="step-2"]');
+    target.click();target.click();
+    assert.equal(app.document.querySelectorAll('.windows-correction').length,1);
+    assert.equal(get('[data-windows-retry="step-4"]'),null);
+    return get('#confirmOkBtn');
+  };
+  const field=(key,value)=>set(`.windows-correction [name="${key}"]`,value);
+  const details={criterion:'A02',category:'behavior',diagnosis:'empty-value',evidence:'case2',
+    example:'A02',expected:'error',actual:'0',tried:'first',change:'use parser',verify:'rerun A02'};
+  const complete=()=>{for(const [key,value] of Object.entries(details))field(key,value)};
+  const ok=open();
+  assert.equal(ok.disabled,true);
+  complete();
+  for(const [fieldName,value] of [['category','technology'],['category','dependency'],['category','scope'],
+    ['evidence','case1'],['tried',''],['change','old change'],['diagnosis','invalid id']]){
+    field(fieldName,value);
+    assert.equal(ok.disabled,true,fieldName);
+    field(fieldName,details[fieldName]);
+  }
+  assert.equal(ok.disabled,false);
+  ok.click();
+  await settle(6);
+  assert.equal(posts().length,1);
+  assert.deepEqual(JSON.parse(posts()[0].body.reason),details);
+  assert.deepEqual(posts()[0].body.expected,{revision:12,status:'succeeded',attempt:3,reworkCount:1});
+  assert.equal(posts()[0].body.windowsCodex.requirementRevision,2);
+  assert.equal(get('.windows-correction'),null);
+  assert.equal(get('#confirmOkBtn').disabled,false);
+  app.router.get(path,{...run,revision:13});
+  open();complete();ok.click();
+  await settle(6);
+  assert.equal(posts().length,1);
+  assert.equal(get('[data-windows-retry]'),null);
+  app.evaluate('state.currentUser={id:2}');
+  focusedRun(app);
+  assert.equal(get('[data-windows-retry]'),null);
+});
+
+test('focus cancellation is bound to the active revision and only requests a stop once',async t=>{
+  const {app,get}=await setupRoles(t);
+  const {nodes}=renderRoleFailure(app,4);
+  Object.assign(nodes['step-4'],{status:'running',error:''});
+  const run=focusedRun(app,{status:'running',nodes});
+  const path='/api/runs/role-run';
+  app.router.post(path+'/cancel',{status:409,body:{error:'stale request'}});
+  app.router.get(path,{...run,revision:13,status:'cancelled',
+    windowsFocus:{...run.windowsFocus,revision:13,exitConfirmed:false,retryTargets:[]}});
+  const button=get('[data-cancel-run]');
+  button.click();button.click();
+  get('#confirmOkBtn').click();
+  await settle(6);
+  const calls=app.router.calls.filter(c=>c.path===path+'/cancel');
+  assert.equal(calls.length,1);
+  assert.deepEqual(calls[0].body,{expected:{revision:12}});
+  assert.match(get('[data-windows-focus]').textContent,/退出未确认/);
+  assert.equal(get('[data-cancel-run]'),null);
+  app.evaluate('state.currentUser={id:2}');
+  focusedRun(app,{status:'running',nodes});
+  assert.equal(get('[data-cancel-run]').disabled,true);
 });

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { loadApp } from '../lib/load-app.mjs';
+import { loadApp, settle } from '../lib/load-app.mjs';
 
 test('failed script cards show bounded, escaped output next to the exit code', async (t) => {
   const app = await loadApp();
@@ -63,10 +63,10 @@ test('run helpers merge streams and format timing, output, logs, telemetry, prev
     nodes: { approve: { status: 'waiting_approval' } }
   });
   app.router.get(/^\/api\/runs\/run-live\/logs\?/, {
-    logs: [{ sequence: 3, body: 'delta log', context: { nodeId: '' } }]
+    logs: [{ sequence: 3, body: 'delta log', context: { nodeId: 'node-1' } }]
   });
   app.router.get(/^\/api\/runs\/run-live\/telemetry\?/, {
-    events: [{ id: 'delta', sequence: 3, nodeId: '', category: 'output', name: 'answer', message: 'delta' }]
+    events: [{ id: 'delta', sequence: 3, nodeId: 'node-1', category: 'output', name: 'answer', message: 'delta' }]
   });
   app.router.get('/api/runs/run-live/logs.txt', 'worker logs');
   app.router.get('/api/runs/run-select', {
@@ -326,14 +326,16 @@ test('run helpers merge streams and format timing, output, logs, telemetry, prev
   app.router.post('/api/runs/run-x/cancel', { ok: true });
   await app.evaluate(`runAction('run-x','cancel',{})`);
   assert.equal(app.router.calls.find(c => c.path.endsWith('/cancel')).method, 'POST');
-  app.evaluate(`
-    state.activeRun={id:'run-live',status:'running',nodes:{},telemetry:[]};
+  app.router.get('/api/runs/run-live',{id:'run-live',revision:1,status:'running',nodes:{},telemetry:[]});
+  await app.evaluate(`
+    state.activeRun={id:'run-live',revision:1,status:'running',nodes:{},telemetry:[]};
     state.selectedRun='run-live';state.data.runs=[state.activeRun];
     startLiveRun('run-live');
-    const es=EventSource.instances.at(-1);
-    es.emit({run:{id:'run-live',status:'succeeded',nodes:{},telemetry:[]},
-      telemetryDelta:[],logDelta:[]},'run');
   `);
+  const finalRun={id:'run-live',revision:2,status:'succeeded',nodes:{},telemetry:[]};
+  app.router.get('/api/runs/run-live',finalRun);
+  app.router.stream('run-live').emit({run:finalRun,telemetryDelta:[],logDelta:[]});
+  await settle(4);
   assert.equal(app.evaluate(`state.activeRun.status`), 'succeeded');
   app.evaluate(`
     const parent={id:'parent-1',status:'waiting',workflowId:'flow-parent',
@@ -358,9 +360,9 @@ test('run helpers merge streams and format timing, output, logs, telemetry, prev
   assert.match(child.callout, /待人工确认/);
   assert.deepEqual(child.ids, ['child-1']);
   app.evaluate(`
-    state.activeRun={id:'run-live',status:'running',nodes:{},telemetry:[]};state.selectedRun='run-live';state.selectedRunNode='';
-    state.runLogs={runId:'run-live',nodeId:'',items:[],maxSeq:0,loaded:true};
-    state.runTelemetry={runId:'run-live',nodeId:'',adapter:'live',items:[],maxSeq:0,loaded:true};
+    state.activeRun={id:'run-live',status:'running',nodes:{},telemetry:[]};state.selectedRun='run-live';state.selectedRunNode='node-1';
+    state.runLogs={runId:'run-live',nodeId:'node-1',items:[],maxSeq:0,loaded:true};
+    state.runTelemetry={runId:'run-live',nodeId:'node-1',adapter:'live',items:[],maxSeq:0,loaded:true};
   `);
   await app.evaluate(`refreshRunPagesDelta('run-live')`);
   assert.deepEqual(structuredClone(app.evaluate(`state.runLogs.items.map(x=>x.sequence)`)), [3]);

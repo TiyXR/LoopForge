@@ -537,6 +537,11 @@ function windowsRetryTargets(run){
      !Number.isSafeInteger(run.revision)||run.revision<1)return [];
   const roles=selection.roles||[],failed=roles.filter(role=>run.nodes?.[role.nodeId]?.status==='failed');
   if(failed.length!==1||!(run.nodes[failed[0].nodeId].attempt>0))return [];
+  if(windowsFocusRun(run)){
+    const view=run.windowsFocus;
+    if(!windowsFocusFresh(run)||!view.exitConfirmed)return [];
+    return roles.filter(role=>view.retryTargets?.includes(role.nodeId)&&run.nodes[role.nodeId]?.attempt>0);
+  }
   const source=failed[0],rework=run.nodes[source.nodeId].gateResult?.decision==='rework';
   const development=roles.find(r=>r.key==='development');
   const status=run.nodes[development?.nodeId]?.status;
@@ -585,18 +590,31 @@ async function retryWindowsRole(run,button){
     const source=`${failedId} (#${run.nodes[failedId].attempt})`;
     const label=`${target.agentId} v${target.agentVersion} · ${nodeId}`;
     const warning=target.key==='design'?lfT('已有候选提交时不能退回设计。',' A committed candidate prevents a return to design.'):'';
-    const answer=await afPrompt({
+    const prompt={
       title:button.textContent,multiline:true,messageData:true,
       message:lfT(`失败节点 ${source}。将重做 ${label}，当前为第 ${node.attempt} 次尝试。目标和下游的旧结果将失效，须重新核验。请先核对原分支，已写文件不会自动丢弃。${warning}`,
         `Failed step ${source}. Retry ${label} after attempt ${node.attempt}. Earlier results for this step and downstream steps will be invalidated and need rechecking. Check the original branch first. Existing edits will be kept.${warning}`),
       label:lfT('反例（必填，最多 4000 个 UTF-8 字节）','Counterexample (required, up to 4000 UTF-8 bytes)'),
       confirmText:lfT('确认重做','Confirm retry')
-    });
+    };
+    const focused=windowsFocusRun(run);
+    const answer=await (focused?promptWindowsCorrection(run,target,prompt):afPrompt(prompt));
     if(answer==null)return;
     const reason=answer.trim();
     if(!reason||reason.includes('\0')||new Blob([reason]).size>4000)return toast(lfT('反例不能为空、包含空字符或超过 4000 个 UTF-8 字节。','Enter a nonempty counterexample without NUL, within 4000 UTF-8 bytes.'),'err');
     if(!current())return toast(lfT('运行已变更，请重新核对。','The run changed. Review it again.'),'err');
     try{
+      if(focused){
+        const latest=await api('/api/runs/'+encodeURIComponent(id),{silent:true,cache:'no-store'});
+        const checked=latest?.nodes?.[nodeId];
+        if(!current()||latest.id!==id||latest.revision!==expected.revision||checked?.attempt!==expected.attempt||
+           failedNodeId(latest)!==failedId||latest.nodes[failedId].attempt!==run.nodes[failedId].attempt||
+           checked?.status!==expected.status||(checked?.reworkCount||0)!==expected.reworkCount||
+           !windowsRetryTargets(latest).some(t=>t.nodeId===nodeId)||
+           JSON.stringify(latest.executionContext.windowsCodex)!==reviewed){
+          throw new Error(lfT('运行已变更，请重新核对。','The run changed. Review it again.'));
+        }
+      }
       // Windows only accepts the confirmed attempt. Never replay after workspace restoration.
       await api(`/api/runs/${encodeURIComponent(id)}/retry`,{method:'POST',body:JSON.stringify({nodeId,reason,windowsCodex:JSON.parse(reviewed),expected})});
     }catch(error){

@@ -197,7 +197,7 @@ test('a failed parent keeps checking for recovery while its child runs an unchan
   assert.ok(parentReads > readsBeforeRecovery);
   assert.equal(app.evaluate('state.activeRun.status'), 'running');
   assert.equal(app.evaluate('state.childRunWatchMode'), 'live');
-  assert.match(app.evaluate('state.runStream?.url'), /run-delayed-parent\/stream/);
+  assert.equal(app.evaluate('state.runStream?.id'), 'run-delayed-parent');
 });
 
 test('a failed parent keeps polling with backoff after its child succeeds until long workspace recovery completes', async (t) => {
@@ -268,10 +268,13 @@ test('a failed parent keeps polling with backoff after its child succeeds until 
   parent = { ...parent, status: 'running', nodes: { audit: { ...parent.nodes.audit, status: 'running', attempt: 2 } } };
   recoveryTick();
   await settle(8);
-  assert.equal(parentReads, readsAt72s + 1);
+  assert.equal(parentReads, readsAt72s + 2, 'recovery read, then authority read after subscription');
+  const path='/api/runs/run-slow-restore-parent';
+  assert.deepEqual(app.router.calls.map(c=>c.path).filter(p=>p===path||p===path+'/stream').slice(-3),
+    [path,path+'/stream',path]);
   assert.equal(app.evaluate('state.activeRun.status'), 'running');
   assert.equal(app.evaluate('state.childRunWatchMode'), 'live');
-  assert.match(app.evaluate('state.runStream?.url'), /run-slow-restore-parent\/stream/);
+  assert.equal(app.evaluate('state.runStream?.id'), 'run-slow-restore-parent');
 });
 
 test('English project repo card and project header keep user Chinese names intact and translate chrome', async (t) => {

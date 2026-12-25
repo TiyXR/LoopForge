@@ -206,9 +206,11 @@ for (const entry of ['showRunDetail', 'applyRunPayload']) {
     await settle(8);
 
     if (live) {
-      const stream = app.evaluate('state.runStream');
+      const stream = app.router.stream('run-1');
       const update = { ...run, executionContext: { ...run.executionContext, executionMode: '' } };
+      app.router.get('/api/runs/run-1', update);
       stream.emit({ run: update, telemetryDelta: [], logDelta: [] }, 'run');
+      await settle(4);
     }
     const callout = app.document.querySelector('#runDetail .run-detail-header + .approval-callout');
     assert.equal(callout?.querySelector('b')?.textContent, '自动分配失败');
@@ -246,11 +248,12 @@ test('live run redraws keep the current IDE document until the workspace is recy
   const frame = detail.querySelector('[data-vscode-frame]');
   const frameWindow = frame.contentWindow;
   assert.ok(frameWindow);
-  const stream = app.evaluate('state.runStream');
+  const stream = app.router.stream('run-1');
   const sandbox = header.querySelector('[data-run-sandbox]');
   assert.equal(sandbox.title, 'project-toolchain');
   const events = [{ type: 'sandbox.selected', message: 'Agent 选择沙箱 project-toolchain' }];
   stream.emit({ run: { ...run, revision: 2, events } }, 'run');
+  await settle(4);
   assert.equal(detail.querySelector('.run-detail-header'), header, 'a passed gate needs no prompt');
   assert.equal(sandbox.title, events[0].message);
 
@@ -263,6 +266,7 @@ test('live run redraws keep the current IDE document until the workspace is recy
     },
   };
   stream.emit({ run: withOutput }, 'run');
+  await settle(4);
   assert.notEqual(detail.querySelector('.run-detail-header'), header, 'new output redraws details');
   assert.equal(detail.querySelector('.node-output pre').textContent, 'New result');
   assert.equal(detail.querySelector('[data-vscode-frame]'), frame);
@@ -453,14 +457,14 @@ test('run detail waits for an authoritative response and reacts to a failure whi
   const run = {id:'run-loading',workflowId:workflow.id,workflowSnapshot:workflow,
     revision:3,status:'running',createdAt:new Date().toISOString(),executionContext:{projectId:'project-1'},
     nodes:{'node-1':{status:'failed',error:'exit 1'},'node-2':{status:'succeeded',attempt:1}}};
-  let release;
-  app.router.get('/api/runs/run-loading',()=>new Promise(resolve=>{release=resolve}));
+  const request=Promise.withResolvers();
+  app.router.get('/api/runs/run-loading',()=>request.promise);
   app.evaluate(`state.data.runs=[${JSON.stringify({...run,revision:2,nodes:{},workflowSnapshot:{id:workflow.id,name:workflow.name}})}];
     switchView('runs');showRunDetail('run-loading');`);
   const host = app.document.querySelector('#runDetail');
   assert.match(host.querySelector('[role="status"]').textContent,/正在读取运行详情/);
   assert.equal(host.querySelector('.run-detail-header'),null);
-  release(run);
+  request.resolve(run);
   await settle(8);
   assert.match(host.querySelector('.run-header-main .status').textContent,/节点失败，正在收尾/);
   assert.equal(host.querySelector('[data-pause-run],[data-cancel-run]'),null);
@@ -729,19 +733,23 @@ test('running node activity keeps its DOM and motion across streamed text update
   const text = activity.querySelector('b');
   const status = app.document.querySelector('#runDetail .node-inspector-status');
   assert.equal(activity.hidden, false);
-  app.evaluate(`startLiveRun(state.activeRun.id)`);
-  const stream = app.evaluate('state.runStream');
+  const initial=app.evaluate('structuredClone(state.activeRun)');
+  app.router.get('/api/runs/run-1', initial);
+  await app.evaluate(`startLiveRun(state.activeRun.id)`);
+  const stream = app.router.stream('run-1');
   const next = '正在读取 <component> & 接口规范';
-  stream.emit({ run: { id: 'run-1', status: 'running', nodes: { 'node-1': { activity: next } } } }, 'run');
+  stream.emit({ run: { ...initial, revision: 2, nodes: { ...initial.nodes, 'node-1': { ...initial.nodes['node-1'], activity: next } } } }, 'run');
+  await settle(4);
   assert.equal(app.document.querySelector('#runDetail .node-activity-inline'), activity);
   assert.equal(activity.querySelector('b'), text, 'streamed text should not replace the animated element');
   assert.equal(app.document.querySelector('#runDetail .node-inspector-status'), status);
   assert.equal(text.textContent, next);
   assert.equal(text.children.length, 0, 'activity stays escaped text');
   assertInspectorMotion(app, true, 'streamed activity');
-  stream.emit({ run: { id: 'run-1', status: 'running', nodes: {
-    'node-1': { status: 'succeeded' }, 'node-2': { status: 'running' },
+  stream.emit({ run: { ...initial, revision: 3, nodes: {
+    'node-1': { ...initial.nodes['node-1'], status: 'succeeded', activity: next }, 'node-2': { status: 'running' },
   } } }, 'run');
+  await settle(4);
   assertInspectorMotion(app, false, 'selected completed node while another node runs');
   assert.equal(app.document.querySelector('#runDetail [data-run-node="node-2"]').classList.contains('is-running'), true, 'non-selected running node keeps breathing across patchRunLive');
   assert.equal(activity.querySelector('b').textContent, next, 'completed activity remains readable');

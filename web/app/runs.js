@@ -48,7 +48,6 @@ async function startRun(){
     }
   }
 }
-function stopLiveRun(){if(state.runStream){state.runStream.close();state.runStream=null}clearInterval(state.poll);state.poll=null}
 function mergeSeqItems(prev, incoming, seqOf){
   const bySeq=new Map();
   for(const item of prev||[]){const seq=Number(seqOf(item)||0);if(seq)bySeq.set(seq,item)}
@@ -113,37 +112,6 @@ function applyRunPayload(run,{list=true}={}){
     });
   }
 }
-function startLiveRun(id){
-  stopLiveRun();
-  const previous=state.activeRun?.id===id?state.activeRun:null;
-  const after=previous?.telemetrySequence||state.runTelemetry?.maxSeq||0;
-  const logsAfter=state.runLogs?.runId===id?(state.runLogs.maxSeq||0):0;
-  const stream=new EventSource(`/api/runs/${encodeURIComponent(id)}/stream?after=${after}&logsAfter=${logsAfter}`);
-  state.runStream=stream;
-  stream.addEventListener('run',event=>{
-    if(state.runStream!==stream)return;
-    const payload=JSON.parse(event.data),run=mergeLiveRun(id,payload.run,payload);
-    patchCachedRun(id,run);
-    if(state.selectedRun===id){
-      applyRunPayload(run,{list:false});
-      const list=$('#runList')?.querySelector(`[data-id="${CSS.escape(id)}"]`);
-      if(list){
-        const st=list.querySelector('.hui-badge');
-        if(st){st.outerHTML=runStatusBadgeHTML(run);hydrateRunIcons(list)}
-        const p=runProgress(run),bar=list.querySelector('.run-progress i');
-        if(bar){bar.style.width=p.pct+'%';bar.parentElement.className=`run-progress tone-${runStatusTone(run)}`}
-        const text=list.querySelector('.run-progress-text');
-        if(text)text.textContent=`${p.done}/${p.total}`;
-      }
-    }
-    if(state.drawerOpen&&state.issueDetailData?.run?.id===id){
-      state.issueDetailData.run=run;
-      if(state.issueDetailTab!=='clarify'||!issueClarifying(state.issueDetailData.issue?.id))renderIssueDetailTab();
-    }
-    if(['succeeded','failed','cancelled'].includes(normalizeRunStatus(run.status))){stopLiveRun();refreshWorkflowMetrics();renderRuns()}
-  });
-  stream.onerror=()=>{stream.close();if(state.runStream!==stream)return;state.runStream=null;startPollingFallback(id)}
-}
 async function refreshRunPagesDelta(id){
   const pg=state.activeRun?.id===id?runPageTarget(state.activeRun,state.selectedRunNode):{runId:id,nodeId:state.selectedRunNode||''};
   id=pg.runId;
@@ -159,26 +127,6 @@ async function refreshRunPagesDelta(id){
   }
   if(jobs.length){await Promise.all(jobs);if(state.activeRun&&runPageTarget(state.activeRun,state.selectedRunNode).runId===id)patchRunLive(state.activeRun)}
 }
-function startPollingFallback(id){
-  clearInterval(state.poll);
-  let busy=false;
-  const relevant=()=>state.selectedRun===id||(state.drawerOpen&&state.issueDetailData?.run?.id===id);
-  const stop=()=>{clearInterval(timer);if(state.poll===timer)state.poll=null};
-  const tick=async()=>{
-    if(state.poll!==timer||busy)return;
-    if(!relevant()){stop();return}
-    busy=true;
-    try{
-      const run=await api(`/api/runs/${encodeURIComponent(id)}`,{silent:true});
-      if(state.poll!==timer||!relevant())return;
-      patchCachedRun(id,run);
-      if(state.selectedRun===id){applyRunPayload(run,{list:false});await refreshRunPagesDelta(id)}
-      if(state.drawerOpen&&state.issueDetailData?.run?.id===id)renderIssueDetailTab();
-      if(['succeeded','failed','cancelled'].includes(normalizeRunStatus(run.status))){stop();renderRuns()}
-    }catch{}finally{busy=false}
-  };
-  const timer=setInterval(tick,4000);state.poll=timer;tick();
-}
 function sortRunsDescending(runs){
   if(!Array.isArray(runs))return [];
   return [...runs].sort((a,b)=>{
@@ -188,16 +136,6 @@ function sortRunsDescending(runs){
     return String(b?.id||'').localeCompare(String(a?.id||''));
   });
 }
-let queuedRunRefreshTimer=null;
-function queuedRunListVisible(){return !document.hidden&&activeViewName()==='runs'&&$('#runsListSection')?.hidden===false}
-function queuedRunRefreshNeeded(){return queuedRunListVisible()&&scopedRuns(sopRuns(state.data.runs)).some(r=>r.status==='queued')}
-function stopQueuedRunRefresh(){clearInterval(queuedRunRefreshTimer);queuedRunRefreshTimer=null}
-function syncQueuedRunRefresh(){
-  if(!queuedRunRefreshNeeded()){stopQueuedRunRefresh();return}
-  if(queuedRunRefreshTimer!==null)return;
-  queuedRunRefreshTimer=setInterval(()=>{if(!queuedRunRefreshNeeded()){stopQueuedRunRefresh();return}refreshRuns(true,true)},4000);
-}
-document.addEventListener('visibilitychange',()=>{syncQueuedRunRefresh();if(queuedRunRefreshNeeded())refreshRuns(true,true)});
 let refreshRunsPending=null;
 async function refreshRuns(background=false,runsView=false){
   if(refreshRunsPending)return refreshRunsPending;
@@ -461,10 +399,10 @@ function renderRunLoadState(id,error=''){
   const host=$('#runDetail');if(!host)return;
   delete host.dataset.runId;
   host.innerHTML=`<div class="empty-properties run-detail-loading" role="${error?'alert':'status'}"><b data-i18n-data>${error?lfT('运行详情加载失败','Could not load run details'):lfT('正在读取运行详情…','Loading run details…')}</b>${error?`<p data-i18n-data>${escapeHTML(error)}</p><button type="button" class="button ghost small" data-retry-run-detail>${lfT('重新加载','Reload')}</button>`:''}<button type="button" class="button ghost small" data-run-list-back>${lfT('返回运行列表','Back to runs')}</button></div>`;
-  const retry=host.querySelector('[data-retry-run-detail]');if(retry)retry.onclick=()=>loadSelectedRunDetail(id);
+  const retry=host.querySelector('[data-retry-run-detail]');if(retry)retry.onclick=()=>loadSelectedRunDetail(id,{manual:true});
   const back=host.querySelector('[data-run-list-back]');if(back)back.onclick=showRunList;
 }
-async function loadSelectedRunDetail(id,{background=false}={}){
+async function loadSelectedRunDetail(id,{background=false,manual=false}={}){
   const request=(state.runDetailRequest||0)+1;
   state.runDetailRequest=request;
   const isCurrent=()=>state.selectedRun===id&&state.runDetailRequest===request;
@@ -472,9 +410,13 @@ async function loadSelectedRunDetail(id,{background=false}={}){
   if(!alreadyLoaded){
     state.activeRun=null;
     renderRunLoadState(id);
+    // Initial detail comes from the observer's read after subscribing.
+    // Historical detail is a single explicit lookup, with no live connection.
+    if(!background&&!manual&&!(state.data.runs||[]).some(r=>r.id===id&&runWatchFinished(r)))return startLiveRun(id,true);
   }
   try{
-    const run=await api(`/api/runs/${encodeURIComponent(id)}`,{silent:true});
+    const run=await api(`/api/runs/${encodeURIComponent(id)}`,{silent:true,cache:'no-store'});
+    if(run.id!==id)throw new Error(lfT('运行编号不符。','Run ID mismatch.'));
     if(!isCurrent())return;
     await loadRunMachineMetadata(run);
     if(!isCurrent())return;
@@ -482,8 +424,9 @@ async function loadSelectedRunDetail(id,{background=false}={}){
     const detail=current?.id===id&&Number(current.revision||0)>Number(run.revision||0)?current:run;
     if(typeof syncChildRunCache==='function')syncChildRunCache(detail);
     state.activeRun=detail;
+    state.runWaitNotice=null;
     if(!alreadyLoaded&&typeof refreshChildRuns==='function')refreshChildRuns(detail,{force:true});
-    if(shouldPatchRunLive(detail))patchRunLive(detail);else renderRunDetail(detail);
+    if(!windowsFocusRun(detail)&&shouldPatchRunLive(detail))patchRunLive(detail);else renderRunDetail(detail);
     if(['queued','running','waiting'].includes(detail.status))startLiveRun(detail.id);else stopLiveRun();
   }catch(error){
     if(!isCurrent())return;
@@ -1220,8 +1163,9 @@ async function loadRunLogs(runId,nodeId,more=false){
   if(!more){state.runLogs={runId,nodeId,items:prev||[],loaded:!!(prev&&prev.length),loading:true,hasMore:!!state.runLogs?.hasMore,nextBefore:state.runLogs?.nextBefore||0,maxSeq:state.runLogs?.maxSeq||0}}
   try{
     const data=await api(`/api/runs/${encodeURIComponent(runId)}/logs?${params}`,{silent:true});
-    const incoming=data.logs||[];
-    const items=more?mergeSeqItems(incoming, prev||[], l=>l.sequence):mergeSeqItems(prev||[], incoming, l=>l.sequence);
+    if(state.runLogs?.runId!==runId||state.runLogs.nodeId!==nodeId)return;
+    const incoming=data.logs||[],current=state.runLogs.items;
+    const items=more?mergeSeqItems(incoming,current,l=>l.sequence):mergeSeqItems(current,incoming,l=>l.sequence);
     const seqs=items.map(l=>Number(l.sequence||0));
     state.runLogs={runId,nodeId,items,loaded:true,loading:false,hasMore:!!data.hasMore||(!more&&incoming.length>=100),nextBefore:data.nextBefore||(seqs.length?Math.min(...seqs.filter(Boolean)):0),maxSeq:seqs.length?Math.max(...seqs):0};
     if(state.activeRun&&runPageTarget(state.activeRun,state.selectedRunNode).runId===runId){const host=$('#runDetail');if(host?.dataset.runId===state.activeRun.id)patchRunLive(state.activeRun);else renderRunDetail(state.activeRun)}
@@ -1238,8 +1182,9 @@ async function loadRunTelemetry(runId,nodeId,more=false){
   if(!more){state.runTelemetry={runId,nodeId,adapter,items:prev||[],loaded:!!(prev&&prev.length),loading:true,hasMore:!!state.runTelemetry?.hasMore,nextBefore:state.runTelemetry?.nextBefore||0,maxSeq:state.runTelemetry?.maxSeq||0}}
   try{
     const data=await api(`/api/runs/${encodeURIComponent(runId)}/telemetry?${params}`,{silent:true});
-    const incoming=data.events||[];
-    const items=more?mergeSeqItems(incoming, prev||[], e=>e.sequence):mergeSeqItems(prev||[], incoming, e=>e.sequence);
+    if(state.runTelemetry?.runId!==runId||state.runTelemetry.nodeId!==nodeId||state.runTelemetry.adapter!==adapter)return;
+    const incoming=data.events||[],current=state.runTelemetry.items;
+    const items=more?mergeSeqItems(incoming,current,e=>e.sequence):mergeSeqItems(current,incoming,e=>e.sequence);
     const seqs=items.map(e=>Number(e.sequence||0));
     state.runTelemetry={runId,nodeId,adapter,items,loaded:true,loading:false,hasMore:!!data.hasMore||(!more&&incoming.length>=100),nextBefore:data.nextBefore||(seqs.length?Math.min(...seqs.filter(Boolean)):0),maxSeq:seqs.length?Math.max(...seqs):0};
     if(state.activeRun&&runPageTarget(state.activeRun,state.selectedRunNode).runId===runId){const host=$('#runDetail');if(host?.dataset.runId===state.activeRun.id)patchRunLive(state.activeRun);else renderRunDetail(state.activeRun)}
@@ -1514,6 +1459,8 @@ function patchRunLive(r){
     const text=windowsRoleResult(r,el.dataset.windowsRoleResult);
     if(el.textContent!==text)el.textContent=text;
   });
+  paintWindowsFocus(host,r);
+  paintRunWatch(host,r);
   const displayedWorkflow=runDetailWorkflow(r);
   host.querySelectorAll('[data-run-edge-index]').forEach(path=>updateRunGraphEdge(path,r,displayedWorkflow));
   syncRunGraphEdges(host.querySelector('.run-graph-dependencies'));
@@ -3441,6 +3388,8 @@ function renderRunDetail(r){
   if(graph)renderRunTopology(graph,r,wf,graphNodes);
   host.querySelector('[data-run-back]')?.addEventListener('click',()=>showRunList());
   if(selection?.roleSetSHA256)host.querySelectorAll('[data-windows-retry]').forEach(button=>button.onclick=()=>retryWindowsRole(r,button));
+  paintWindowsFocus(host,r);
+  paintRunWatch(host,r);
   bindRunDetailTabs(r,host);
   bindReviewArtifactActions(host,r);
   const artifactList=host.querySelector('[data-run-artifact-list]');
@@ -3455,7 +3404,7 @@ function renderRunDetail(r){
       patchRunLive(state.activeRun||r);
     };
   }
-  host.querySelectorAll('[data-run-node]').forEach(b=>b.onclick=()=>selectRunNode(b.dataset.runNode));host.querySelectorAll('[data-tel-adapter]').forEach(b=>b.onclick=()=>{if((state.runTelemetryAdapter||'live')===b.dataset.telAdapter)return;state.runTelemetryAdapter=b.dataset.telAdapter;state.runTelemetry=null;renderRunDetail(state.activeRun||r)});host.querySelector('[data-logs-load]')?.addEventListener('click',()=>loadRunLogs(pg.runId,pg.nodeId,false));host.querySelector('[data-logs-more]')?.addEventListener('click',()=>loadRunLogs(pg.runId,pg.nodeId,true));host.querySelector('[data-tel-load]')?.addEventListener('click',()=>loadRunTelemetry(pg.runId,pg.nodeId,false));host.querySelector('[data-tel-more]')?.addEventListener('click',()=>loadRunTelemetry(pg.runId,pg.nodeId,true));host.querySelector('[data-open-issue]')?.addEventListener('click',ev=>{ev.preventDefault();ev.stopPropagation();openIssueDetail(ev.currentTarget.dataset.openIssue||issueId,'sop')});host.querySelectorAll('[data-rerun-from-here]').forEach(b=>b.onclick=()=>openRerunFromNode(state.activeRun||r,b.dataset.rerunFromHere));host.querySelector('[data-copy-run]')?.addEventListener('click',()=>copyText(r.id,'Run ID 已复制'));host.querySelector('[data-export-logs]')?.addEventListener('click',()=>downloadRunLogs(r.id));host.querySelector('[data-copy-output]')?.addEventListener('click',()=>copyText(nodeKBSummary?formatRunTextForCopy(displayNodeOutput(nr.output),nodeKBSummary,true):displayNodeOutput(nr.output),'节点输出已复制'));host.querySelector('[data-open-flow]')?.addEventListener('click',()=>{state.workflow=clone(state.data.workflows.find(w=>w.id===r.workflowId)||wf);state.selectedNode=selected?.id||null;switchView('flow');renderAll()});host.querySelector('[data-cancel-run]')?.addEventListener('click',async ()=>{if(await afConfirm({title:'取消运行确认',message:r.status==='queued'?'确定取消排队？此运行将不会启动，之后可删除记录。':'确定取消这次运行？正在执行的节点会被终止。',confirmText:r.status==='queued'?'取消排队':'确认取消',isDanger:true}))runAction(r.id,'cancel',{})});host.querySelector('[data-delete-run]')?.addEventListener('click',()=>deleteRun(r.id));host.querySelectorAll('[data-resume-run]').forEach(b=>b.addEventListener('click',ev=>resumeRun(b.dataset.resumeRun||r.id,ev.currentTarget)));host.querySelectorAll('[data-pass-node]').forEach(b=>b.onclick=()=>passFailedNode(b.dataset.passNode,b.dataset.node,b));host.querySelectorAll('[data-run-recovery-new]').forEach(b=>b.onclick=()=>restartWithCurrentConfig(b.dataset.runRecoveryNew));host.querySelectorAll('[data-approve]').forEach(b=>b.onclick=()=>runAction(r.id,'approve',withHumanContext({nodeId:b.dataset.node,context:readHumanContext(b)})));host.querySelectorAll('[data-reject]').forEach(b=>b.onclick=async ()=>{const reason=await afPrompt({title:'打回返工',message:'请输入打回原因：',defaultValue:'验证未通过，请修复后重新提交'});if(reason!==null&&reason!==undefined)runAction(r.id,'reject',withHumanContext({nodeId:b.dataset.node,targetId:b.dataset.target,reason,context:readHumanContext(b)}))});host.querySelectorAll('[data-retry-node]').forEach(b=>b.onclick=()=>retryWaitingNode(r.id,b.dataset.node,b));host.querySelectorAll('[data-decline-retry]').forEach(b=>b.onclick=()=>declineRetry(r.id,b.dataset.node));host.querySelectorAll('[data-realign-run]').forEach(b=>b.onclick=()=>realignBaseline(b.dataset.realignRun));
+  host.querySelectorAll('[data-run-node]').forEach(b=>b.onclick=()=>selectRunNode(b.dataset.runNode));host.querySelectorAll('[data-tel-adapter]').forEach(b=>b.onclick=()=>{if((state.runTelemetryAdapter||'live')===b.dataset.telAdapter)return;state.runTelemetryAdapter=b.dataset.telAdapter;state.runTelemetry=null;renderRunDetail(state.activeRun||r)});host.querySelector('[data-logs-load]')?.addEventListener('click',()=>loadRunLogs(pg.runId,pg.nodeId,false));host.querySelector('[data-logs-more]')?.addEventListener('click',()=>loadRunLogs(pg.runId,pg.nodeId,true));host.querySelector('[data-tel-load]')?.addEventListener('click',()=>loadRunTelemetry(pg.runId,pg.nodeId,false));host.querySelector('[data-tel-more]')?.addEventListener('click',()=>loadRunTelemetry(pg.runId,pg.nodeId,true));host.querySelector('[data-open-issue]')?.addEventListener('click',ev=>{ev.preventDefault();ev.stopPropagation();openIssueDetail(ev.currentTarget.dataset.openIssue||issueId,'sop')});host.querySelectorAll('[data-rerun-from-here]').forEach(b=>b.onclick=()=>openRerunFromNode(state.activeRun||r,b.dataset.rerunFromHere));host.querySelector('[data-copy-run]')?.addEventListener('click',()=>copyText(r.id,'Run ID 已复制'));host.querySelector('[data-export-logs]')?.addEventListener('click',()=>downloadRunLogs(r.id));host.querySelector('[data-copy-output]')?.addEventListener('click',()=>copyText(nodeKBSummary?formatRunTextForCopy(displayNodeOutput(nr.output),nodeKBSummary,true):displayNodeOutput(nr.output),'节点输出已复制'));host.querySelector('[data-open-flow]')?.addEventListener('click',()=>{state.workflow=clone(state.data.workflows.find(w=>w.id===r.workflowId)||wf);state.selectedNode=selected?.id||null;switchView('flow');renderAll()});host.querySelector('[data-cancel-run]')?.addEventListener('click',async event=>{if(windowsFocusRun(r))return cancelWindowsFocus(state.activeRun,event.currentTarget);if(await afConfirm({title:'取消运行确认',message:r.status==='queued'?'确定取消排队？此运行将不会启动，之后可删除记录。':'确定取消这次运行？正在执行的节点会被终止。',confirmText:r.status==='queued'?'取消排队':'确认取消',isDanger:true}))runAction(r.id,'cancel',{})});host.querySelector('[data-delete-run]')?.addEventListener('click',()=>deleteRun(r.id));host.querySelectorAll('[data-resume-run]').forEach(b=>b.addEventListener('click',ev=>resumeRun(b.dataset.resumeRun||r.id,ev.currentTarget)));host.querySelectorAll('[data-pass-node]').forEach(b=>b.onclick=()=>passFailedNode(b.dataset.passNode,b.dataset.node,b));host.querySelectorAll('[data-run-recovery-new]').forEach(b=>b.onclick=()=>restartWithCurrentConfig(b.dataset.runRecoveryNew));host.querySelectorAll('[data-approve]').forEach(b=>b.onclick=()=>runAction(r.id,'approve',withHumanContext({nodeId:b.dataset.node,context:readHumanContext(b)})));host.querySelectorAll('[data-reject]').forEach(b=>b.onclick=async ()=>{const reason=await afPrompt({title:'打回返工',message:'请输入打回原因：',defaultValue:'验证未通过，请修复后重新提交'});if(reason!==null&&reason!==undefined)runAction(r.id,'reject',withHumanContext({nodeId:b.dataset.node,targetId:b.dataset.target,reason,context:readHumanContext(b)}))});host.querySelectorAll('[data-retry-node]').forEach(b=>b.onclick=()=>retryWaitingNode(r.id,b.dataset.node,b));host.querySelectorAll('[data-decline-retry]').forEach(b=>b.onclick=()=>declineRetry(r.id,b.dataset.node));host.querySelectorAll('[data-realign-run]').forEach(b=>b.onclick=()=>realignBaseline(b.dataset.realignRun));
   host.querySelector('[data-pause-run]')?.addEventListener('click',()=>pauseRun(r.id));bindPausedResumeActions(host);host.querySelectorAll('[data-refresh-run-sop]').forEach(b=>b.onclick=()=>refreshRunSOP(b.dataset.refreshRunSop));
   host.querySelectorAll('[data-select-node-proto]').forEach(b=>b.onclick=()=>{state.runNodeProtoIndex=Number(b.dataset.selectNodeProto)||0;renderRunDetail(state.activeRun||r)});
   if(typeof evoDecorateRunDetail==='function')evoDecorateRunDetail(host,r);

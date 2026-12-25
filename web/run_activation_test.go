@@ -135,7 +135,7 @@ const api=async(path,options={})=>{
  }
  return restoreStatus;
 };
-eval(fs.readFileSync('app/run-activation.js','utf8')+'\n'+fs.readFileSync('app/runs.js','utf8')+
+eval(fs.readFileSync('app/run-activation.js','utf8')+'\n'+fs.readFileSync('app/run-live.js','utf8')+'\n'+fs.readFileSync('app/runs.js','utf8')+
  '\nglobalThis.loadWorkspace=loadRunWorkspace;'+
  '\nglobalThis.restoreButtonHTML=workspaceRestoreButtonHTML;'+
  '\nglobalThis.bindTabs=bindRunDetailTabs;'+

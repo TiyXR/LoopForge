@@ -18,6 +18,7 @@ function closeIssueDrawer(){
     url.searchParams.delete('issueId');
     history.replaceState(history.state,'',url);
   }
+  if(state.drawerOpen&&state.runStream?.id===state.issueDetailData?.run?.id&&state.currentView!=='runs')stopLiveRun();
   state.drawerOpen=false;
   const d=$('#issueDetailDrawer');if(d){d.classList.remove('open');d.setAttribute('aria-hidden','true')}
   if(running)toast('澄清继续在后台进行');
@@ -60,7 +61,6 @@ async function openIssueDetail(id,tab,{scrollTop=0,saved=false}={}){
         const rIdx=state.data.runs.findIndex(r=>r.id===run.id);
         if(rIdx>=0)state.data.runs[rIdx]={...state.data.runs[rIdx],...run};
         else state.data.runs=sortRunsDescending([run,...state.data.runs]);
-        if(['queued','running','waiting'].includes(run.status))startLiveRun(run.id);
       }
     }
     let deletionTask=null;
@@ -70,6 +70,7 @@ async function openIssueDetail(id,tab,{scrollTop=0,saved=false}={}){
     }
     if(request!==issueDetailRequest)return;
     state.issueDetailData={issue,comments,run,task,requirement,deletionTask,images:detail.images||[],attachments:detail.attachments||[]};
+    if(['queued','running','waiting'].includes(run?.status))startLiveRun(run.id);
     const health=issueRunHealth(issue),stage=issueCurrentStage(issue),needsConfirm=clarificationNeedsConfirm(issue);
     if(!state.issueDetailTab)state.issueDetailTab=issueClarifying(issueId)||needsConfirm?'clarify':((health==='attention'||health==='active'||stage.key==='waiting')?'sop':'overview');
     $$('#issueDetailTabs .drawer-tab').forEach(b=>b.classList.toggle('active',b.dataset.dtab===state.issueDetailTab));
@@ -452,13 +453,9 @@ async function applyIssueClarifyDone(issueId,data){
   else toast('澄清已更新，可以回来继续补充','ok');
 }
 async function consumeIssueClarifyStream(resp,issueId){
-  const reader=resp.body.getReader(),decoder=new TextDecoder();let buffer='',done=null;
+  let done=null;
   const dispatch=(event,dataStr)=>{let payload={};try{payload=JSON.parse(dataStr)}catch{}if(event==='thought')issueClarifyThinking(payload,issueId);else if(event==='done')done=payload;else if(event==='error')done={error:payload.error||'分析失败'}};
-  for(;;){
-    const next=await reader.read();if(next.done)break;
-    buffer+=decoder.decode(next.value,{stream:true});let idx;
-    while((idx=buffer.indexOf('\n\n'))>=0){const chunk=buffer.slice(0,idx);buffer=buffer.slice(idx+2);let event='message',data='';chunk.split('\n').forEach(line=>{if(line.startsWith('event:'))event=line.slice(6).trim();else if(line.startsWith('data:'))data+=line.slice(5).trim()});if(data)dispatch(event,data)}
-  }
+  await readPlatformEvents(resp,dispatch);
   return done||{error:'分析未返回结果'};
 }
 async function sendIssueClarification(initialMessage=''){

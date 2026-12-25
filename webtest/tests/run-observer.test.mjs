@@ -1,0 +1,261 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import vm from 'node:vm';
+
+const source=await readFile(new URL('../../web/app/run-observer.js',import.meta.url),'utf8');
+const flush=()=>new Promise(resolve=>setImmediate(resolve));
+const run=(revision=20,status='running')=>({
+  id:'tracked',revision,status,workflowId:'wf',
+  executionContext:{projectId:'p',taskId:'t',windowsCodex:{workflowRevision:3,requirementId:'req',requirementRevision:2}},
+  nodes:{dev:{nodeId:'dev',status,attempt:2}},telemetrySequence:0,logSequence:0
+});
+const rows=(from,count)=>Array.from({length:count},(_,i)=>({sequence:from+i,runId:'tracked',nodeId:'dev'}));
+
+// Run the production SharedWorker, including its parser, stream cancellation,
+// port lifecycle and status reads. All inputs stay in this process.
+function fixture({host='127.0.0.1',initial=run()}={}){
+  const timers=new Map(),calls=[],streams=[];
+  let now=0,serial=0;
+  const state={run:initial};
+  const time=class extends Date {static now(){return now}};
+  const later=(fn,ms)=>{timers.set(++serial,{fn,at:now+ms});return serial};
+  const tick=async ms=>{
+    const end=now+ms;
+    for(;;){
+      const next=[...timers.entries()].sort((a,b)=>a[1].at-b[1].at)[0];
+      if(!next||next[1].at>end)break;
+      timers.delete(next[0]);
+      now=next[1].at;
+      next[1].fn();
+      await flush();
+    }
+    now=end;
+  };
+  const fetch=async(path,{signal,method='GET'})=>{
+    const url=new URL(path,'http://example.test/');
+    calls.push({method,path:url.pathname,params:url.searchParams,at:now});
+    if(url.pathname.endsWith('/stream')){
+      if(state.streamFailure)return state.streamFailure();
+      let stream;
+      const body=new ReadableStream({start(controller){stream=controller}});
+      const write=frame=>stream.enqueue(new TextEncoder().encode(frame));
+      const emit=(value,delta={},id=value.revision)=>write(`id: ${id}\nevent: run\ndata: ${JSON.stringify({run:value,...delta})}\n\n`);
+      signal.addEventListener('abort',()=>{try{stream.close()}catch{}},{once:true});
+      streams.push({signal,write,emit,end:()=>stream.close(),params:url.searchParams});
+      return new Response(body,{headers:{'content-type':'text/event-stream; charset=utf-8'}});
+    }
+    if(url.pathname==='/api/runs/tracked')return state.statusFailure?state.statusFailure(signal):Response.json(state.run);
+    if(state.pageFailure)return state.pageFailure();
+    const key=url.pathname.endsWith('/logs')?'logs':'events';
+    const count=Number(url.searchParams.get('limit')),after=Number(url.searchParams.get('after'));
+    return Response.json({runId:'tracked',[key]:rows(after+1,count)});
+  };
+  const context={self:{},location:{hostname:host},SharedWorkerGlobalScope:class {},AbortController,TextDecoder,Date:time,
+    fetch,setTimeout:later,clearTimeout:key=>timers.delete(key)};
+  vm.runInNewContext(source,context);
+  const attach=()=>{
+    const messages=[];
+    const port={postMessage:msg=>messages.push(structuredClone(msg)),addEventListener(){},close(){}};
+    context.self.onconnect({ports:[port]});
+    port.onmessage({data:{id:'tracked',lang:'zh'}});
+    return {messages,detach:()=>port.onmessage({data:{stop:true}})};
+  };
+  const checks=()=>calls.filter(c=>c.path==='/api/runs/tracked').map(c=>c.at);
+  return {attach,calls,checks,timers,streams,state,tick,context};
+}
+
+test('subscribe before checking, ignore duplicate or mismatched events and verify a terminal wake-up once',async()=>{
+  const f=fixture(),a=f.attach(),b=f.attach();
+  await flush();
+  const stream=f.streams[0];
+  assert.deepEqual(f.calls.map(c=>c.path),['/api/runs/tracked/stream','/api/runs/tracked']);
+  assert.equal(f.streams.length,1);
+  for(let i=0;i<6;i++){
+    if(!i)stream.emit(run());
+    stream.write(': heartbeat\n\n');
+    await flush();
+    await f.tick(15000);
+  }
+  assert.deepEqual(f.checks(),[0]);
+  const final=run(22,'succeeded'),ec=final.executionContext;
+  for(const invalid of [
+    {...final,id:'other'},run(19,'succeeded'),{...final,executionContext:{...ec,taskId:'else'}},
+    {...final,executionContext:{...ec,windowsCodex:{workflowRevision:2}}},
+    {...final,executionContext:{...ec,windowsCodex:{...ec.windowsCodex,requirementRevision:1}}},
+    {...final,nodes:{dev:{attempt:1}}},{...final,nodes:{dev:{attempt:3}}},{...final,nodes:{dev:{nodeId:'another',attempt:2}}}
+  ])stream.emit(invalid);
+  stream.emit(final,{},1);
+  stream.emit(run(21));
+  stream.emit(run(21));
+  await flush();
+  assert.deepEqual(a.messages.map(m=>m.run?.revision),[20,21]);
+  assert.deepEqual(f.checks(),[0]);
+  f.state.run=run(23,'failed');
+  stream.emit(final);
+  stream.emit(final);
+  await flush();
+  assert.deepEqual(f.checks(),[0,90000]);
+  for(const port of [a,b]){
+    assert.equal(port.messages.at(-2).run.status,'failed');
+    assert.equal(port.messages.at(-1).stop,'done');
+  }
+  assert.ok(stream.signal.aborted);
+  assert.equal(f.timers.size,0);
+  assert.ok(f.calls.every(c=>c.method==='GET'));
+});
+
+test('stream rejection shares the actual Retry-After header across a late tab and the original observer',async()=>{
+  const f=fixture();
+  f.state.streamFailure=()=>new Response('',{status:429,headers:{'Retry-After':'90'}});
+  const original=f.attach();
+  await flush();
+  await f.tick(30000);
+  const late=f.attach();
+  original.detach();
+  await f.tick(59999);
+  assert.deepEqual(f.checks(),[]);
+  assert.equal(f.calls.length,1);
+  f.state.run=run(24,'failed');
+  await f.tick(1);
+  assert.deepEqual(f.checks(),[90000]);
+  assert.equal(late.messages.at(-2).run.status,'failed');
+  assert.equal(late.messages.at(-1).stop,'done');
+  assert.equal(f.timers.size,0);
+});
+
+test('a wake-up ahead of storage waits for the original run and cannot report the hinted result',async()=>{
+  const f=fixture(),a=f.attach();
+  await flush();
+  f.streams[0].emit(run(23,'succeeded'));
+  await flush();
+  assert.equal(a.messages.filter(m=>m.run?.status==='succeeded').length,0);
+  assert.equal(a.messages.at(-1).retryAt,5000);
+  f.state.run=run(24,'cancelled');
+  await f.tick(5000);
+  assert.equal(a.messages.at(-2).run.status,'cancelled');
+  assert.equal(a.messages.at(-1).stop,'done');
+  assert.equal(f.timers.size,0);
+});
+
+test('a run finished before opening needs one authoritative read, even with missing secondary evidence',async()=>{
+  const f=fixture({initial:{...run(50,'cancelled'),telemetrySequence:81}});
+  f.state.pageFailure=()=>new Response('',{status:404});
+  const a=f.attach();
+  await flush();
+  assert.equal(a.messages[0].run.status,'cancelled');
+  assert.equal(a.messages[0].incomplete,true);
+  assert.deepEqual(f.checks(),[0]);
+  assert.equal(f.timers.size,0);
+  assert.ok(f.streams[0].signal.aborted);
+});
+
+test('recover both sequences beyond the 80 record window before reconnecting, with unfiltered pages',async()=>{
+  const initial={...run(),executionContext:{taskId:'t'}};
+  const f=fixture({initial}),a=f.attach();
+  await flush();
+  const next={...initial,revision:21,telemetrySequence:475,logSequence:311};
+  f.state.run=next;
+  const delta={telemetryDelta:rows(396,80),logDelta:rows(232,80)};
+  f.streams[0].emit(next,delta);
+  f.streams[0].emit(next,delta);
+  await flush();
+  const messages=a.messages.filter(m=>m.run?.revision===21);
+  assert.equal(messages.length,1);
+  for(const [key,total] of [['telemetryDelta',475],['logDelta',311]]){
+    assert.deepEqual(messages[0][key].map(e=>e.sequence),rows(1,total).map(e=>e.sequence));
+  }
+  const pages=f.calls.filter(c=>/\/(?:telemetry|logs)$/.test(c.path));
+  assert.ok(pages.every(c=>!c.params.has('nodeId')&&(c.path.endsWith('/logs')||c.params.get('adapter')==='all')));
+  assert.ok(pages.filter(c=>c.path.endsWith('/telemetry')).length>1);
+  f.streams[0].end();
+  await flush();
+  await f.tick(5000);
+  assert.equal(f.streams[1].params.get('after'),'475');
+  assert.equal(f.streams[1].params.get('logsAfter'),'311');
+  a.detach();
+  assert.equal(f.timers.size,0);
+});
+
+test('Windows consumes the hidden log cursor, never exposes log bodies and never advances across a missing page',async()=>{
+  const f=fixture(),a=f.attach();
+  await flush();
+  f.state.pageFailure=()=>Response.json({runId:'wrong',logs:rows(1,81)});
+  f.state.run={...run(21),logSequence:81};
+  f.streams[0].emit(f.state.run,{logDelta:rows(2,80)});
+  await flush();
+  assert.equal(f.streams.length,1);
+  assert.equal(a.messages.filter(m=>m.run?.revision===21).length,0);
+  f.state.pageFailure=null;
+  await f.tick(5000);
+  assert.equal(f.streams[1].params.get('logsAfter'),'81');
+  assert.deepEqual(a.messages.at(-1).logDelta,[]);
+  assert.deepEqual(f.calls.filter(c=>c.path.endsWith('/logs')).map(c=>c.params.get('after')),['0','0']);
+  a.detach();
+});
+
+for(const [host,build,min] of [['localhost',false,5000],['remote.example',false,30000],['localhost',true,60000],['remote.example',true,60000]]){
+  test(`two observers share backoff at ${host}, build=${build}`,async()=>{
+    const f=fixture({host,initial:{...run(),kind:build?'build':''}}),a=f.attach(),b=f.attach();
+    await flush();
+    f.state.streamFailure=()=>new Response('',{status:503});
+    f.streams[0].end();
+    await flush();
+    await f.tick(min-1);
+    assert.deepEqual(f.checks(),[0]);
+    a.detach();
+    await f.tick(1);
+    const c=f.attach();
+    let elapsed=min;
+    for(let wait=min*2;wait<=600000;wait*=2){
+      await f.tick(Math.min(wait,300000));
+      elapsed+=Math.min(wait,300000);
+      assert.equal(f.checks().at(-1),elapsed);
+    }
+    b.detach();c.detach();
+    const previous=f.calls.length;
+    await f.tick(600000);
+    assert.equal(f.calls.length,previous);
+    assert.equal(f.timers.size,0);
+  });
+}
+
+test('Retry-After with seconds and HTTP date can exceed the five minute cap',async()=>{
+  const f=fixture(),a=f.attach();
+  await flush();
+  const unavailable=value=>new Response('',{status:429,headers:{'Retry-After':value}});
+  f.state.statusFailure=()=>unavailable('420');
+  f.streams[0].end();
+  await flush();
+  await f.tick(424999);
+  assert.deepEqual(f.checks(),[0,5000]);
+  f.state.statusFailure=()=>unavailable(new Date(905000).toUTCString());
+  await f.tick(480000);
+  assert.deepEqual(f.checks(),[0,5000,425000]);
+  f.state.statusFailure=null;
+  f.state.run=run(21,'succeeded');
+  await f.tick(1);
+  assert.equal(f.checks().at(-1),905000);
+  assert.equal(a.messages.at(-1).stop,'done');
+  assert.equal(f.timers.size,0);
+});
+
+test('no frames trigger fallback, closing the final port aborts an in-flight read, timeout never posts a command',async()=>{
+  const f=fixture(),a=f.attach();
+  await flush();
+  let signal;
+  f.state.statusFailure=s=>{signal=s;return new Promise(()=>{})};
+  await f.tick(49999);
+  assert.deepEqual(f.checks(),[0]);
+  await f.tick(1);
+  assert.equal(f.checks().length,2);
+  a.detach();
+  assert.equal(signal.aborted,true);
+  assert.equal(f.timers.size,0);
+  const b=f.attach();
+  await flush();
+  await f.tick(6*60*60*1000);
+  assert.equal(b.messages.at(-1).stop,'timeout');
+  assert.equal(f.timers.size,0);
+  assert.ok(f.calls.every(c=>c.method==='GET'));
+});

@@ -1526,7 +1526,7 @@ function renderProperties(){
       const machine=runnerSelect.runnerOptions?.find(r=>r.id===runnerSelect.value);
       const windows=machine?.os==='windows';
       if(windows){
-        const roles=machine.runnerVersion==='0.13.11'&&state.workflow.nodes.length>1;
+        const roles=machine.runnerVersion==='0.13.12'&&state.workflow.nodes.length>1;
         host.querySelector('#flowExecutionRunnerHint').textContent=roles
           ?lfT('五个角色须绑定同一台 Windows 机器和项目原生沙箱。失败即停，不能人工通过。','Bind all five roles to this Windows machine and the project native sandbox. Stop on failure without a manual pass.')
           :lfT('仅支持相同机器的固定角色和项目原生沙箱。只读运行一次，失败即停，不能返工或人工通过。','Use a role on this machine and a project native sandbox. One read-only attempt. Failure stops the run without rework or manual override.');
@@ -1563,7 +1563,7 @@ function renderProperties(){
 const flowBeforeWindows=new WeakMap();
 function flowAllowsWindows(n,runner){
   const wf=state.workflow;
-  const roles=runner.runnerVersion==='0.13.11'&&wf?.nodes?.length>1;
+  const roles=runner.runnerVersion==='0.13.12'&&wf?.nodes?.length>1;
   if(n.type!=='agent'||(!roles&&(wf?.nodes?.length!==1||wf.edges?.length||n.nodePrompt))||wf.shared||wf.generic||wf.autoSelectSandbox||
     wf.browserVerification||wf.preview||wf.projectCredentialIds?.length||wf.requirements?.length||n.executionScope==='repositories'||
     n.taskPrompt||n.knowledgeRefs?.length||n.artifactOutputs?.length||n.credentialEnv?.length)return false;

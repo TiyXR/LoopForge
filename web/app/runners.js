@@ -41,6 +41,10 @@ function openRunModal(workflowId,{dependenciesOnly=false,projectId=state.project
   syncRunModalPreflight();
   setTimeout(()=>(dependenciesOnly?$('#runModal .modal-close'):$('#runInput'))?.focus(),0);
 }
+function windowsRoleName(key){
+  const names={requirements:lfT('需求分析','Requirements'),design:lfT('设计','Design'),development:lfT('开发','Development'),review:lfT('独立评审','Review'),test:lfT('测试','Test')};
+  return names[key]||key;
+}
 function windowsCodexSelectionHTML(s,run){
   const label=lfT('机主确认的选择','Owner selection');
   const fields=[
@@ -51,14 +55,15 @@ function windowsCodexSelectionHTML(s,run){
     [lfT('模型 · 推理档位','Model · reasoning effort'),`${s.model} · ${s.effort}`]
   ];
   if(s.roleSetSHA256){
-    const names={requirements:lfT('需求分析','Requirements'),design:lfT('设计','Design'),development:lfT('开发','Development'),review:lfT('独立评审','Review'),test:lfT('测试','Test')};
     fields.push(
       [lfT('简报仓库 · 任务分支','Repository · task branch'),`${s.repositoryId} · ${s.taskBranch}`],
       [lfT('服务 · 基线','Service · baseline'),`${s.service} · ${s.baselineSha}`],
       [lfT('原生沙箱','Native sandbox'),s.sandboxProfileId],
       [lfT('角色集 SHA-256','Role set SHA-256'),s.roleSetSHA256]
     );
-    for(const role of s.roles||[])fields.push([names[role.key]||role.key,`${role.agentId} v${role.agentVersion} · ${role.nodeId}`,role.nodeId]);
+    if(s.requirementId)fields.push([lfT('目标修订','Requirement revision'),s.requirementId+' · R'+s.requirementRevision]);
+    if(s.previousRunId)fields.push([lfT('前次运行','Previous run'),s.previousRunId]);
+    for(const role of s.roles||[])fields.push([windowsRoleName(role.key),`${role.agentId} v${role.agentVersion} · ${role.nodeId}`,role.nodeId]);
   }else{
     fields.push(
       [lfT('节点 · 只读沙箱 · 角色','Step · read-only sandbox · role'),`${s.nodeId} · ${s.sandboxProfileId} (native) · ${s.agentId} v${s.agentVersion}`],
@@ -84,7 +89,7 @@ function windowsMaterialEntryHTML(s){
 }
 function windowsCodexSelectionCurrent(s){
   if(!s.ownerUserId||s.ownerUserId!==state.currentUser?.id||s.workflowId!==$('#runWorkflowChoice').value||s.projectId!==state.runModalProjectId)return false;
-  if(s.roleSetSHA256)return s.runnerVersion==='0.13.11'&&s.roles?.length===5&&s.repositoryId&&s.taskBranch&&s.service&&s.baselineSha&&
+  if(s.roleSetSHA256)return s.runnerVersion==='0.13.12'&&s.roles?.length===5&&(!s.requirementId||s.roles.every(role=>role.agentVersion===2)&&s.requirementRevision>0)&&s.repositoryId&&s.taskBranch&&s.service&&s.baselineSha&&
     !s.materialPath&&!s.materialSHA256&&/^[a-f0-9]{64}$/.test(s.roleSetSHA256);
   return !$('#runRepositoryChoice').value&&!!s.materialPath&&!!s.materialSHA256&&s.materialSHA256===$('#windowsMaterialSHA256')?.value.trim().toLowerCase();
 }
@@ -330,7 +335,7 @@ function windowsCodexOwner(r){
 }
 function windowsCodexCapability(version){
   if(version==='0.13.10')return 'windows_codex_loop_v1';
-  if(version==='0.13.11')return 'windows_codex_loop_v2';
+  if(version==='0.13.12')return 'windows_codex_loop_v2';
   return '';
 }
 function canProbeWindowsCodex(r){
@@ -350,7 +355,7 @@ async function workflowUsesWindowsRoles(workflow,projectId){
   if(!projectId||!runnerId||nodes.length<2||!nodes.every(n=>n.executionRunnerId===runnerId))return false;
   const cached=state.runnerProjectId===projectId&&state.runners?.find(r=>r.id===runnerId);
   const machine=cached||(await api(`/api/runners?projectId=${encodeURIComponent(projectId)}`,{silent:true}))?.find(r=>r.id===runnerId);
-  return machine?.os==='windows'&&machine.runnerVersion==='0.13.11';
+  return machine?.os==='windows'&&machine.runnerVersion==='0.13.12';
 }
 async function probeWindowsCodex(runner){
   if(!canProbeWindowsCodex(runner))return;
@@ -375,7 +380,7 @@ function runnerRuntimeHTML(runner,runtime,shared){
     const busy=runnerRuntimeTests.has(runner.id+'|codex');
     const ready=owner&&!busy&&windowsCodexReady(runner);
     const status=!ready?lfT('已发现，尚不可执行','Detected, execution unavailable'):
-      runner.runnerVersion==='0.13.11'?lfT('本机登录 · 支持多角色','Local login · multi-role workflows'):
+      runner.runnerVersion==='0.13.12'?lfT('本机登录 · 支持多角色','Local login · multi-role workflows'):
       lfT('本机登录 · 仅限单次只读','Local login · one read-only run');
     const canProbe=canProbeWindowsCodex(runner);
     return `<div class="runner-runtime-row windows-codex-runtime ${ready?'':'off'}">

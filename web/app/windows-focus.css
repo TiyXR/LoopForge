@@ -1,0 +1,57 @@
+#runsView .run-watch,
+#runsView .focus-toolbar {
+  display:flex;
+  align-items:center;
+  gap:8px;
+  flex-wrap:wrap;
+  color:var(--hui-muted);
+  font-size:13px;
+}
+#runsView .run-watch { justify-content:flex-end; margin-top:6px }
+#runsView [data-windows-focus] {
+  container-type:inline-size;
+  margin:16px 24px;
+  border:1px solid var(--hui-border);
+  border-radius:14px;
+  background:var(--hui-surface);
+  color:var(--hui-text);
+  box-shadow:var(--hui-panel-shadow);
+  font-size:13px;
+  line-height:1.55;
+  overflow-wrap:anywhere;
+}
+#runsView .focus-toolbar { padding:12px 16px }
+#runsView .focus-toolbar b { margin-inline-end:auto; color:var(--hui-text) }
+#runsView .focus-toolbar select { max-width:100%; font-size:13px }
+#runsView .focus-panels { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)) }
+#runsView .focus-panels section { padding:13px 16px; border-top:1px solid var(--hui-border); min-width:0 }
+#runsView .focus-panels h3 { margin:0 0 6px; font-size:14px; font-weight:600 }
+#runsView .focus-panels p { margin:4px 0 }
+#runsView .focus-panels summary { cursor:pointer; color:var(--hui-accent) }
+#runsView .focus-panels details { margin-top:6px }
+#runsView .focus-panels dl { display:grid; grid-template-columns:auto minmax(0,1fr); gap:4px 10px; margin:8px 0 }
+#runsView .focus-panels dt { color:var(--hui-muted) }
+#runsView .focus-panels dd { margin:0 }
+#runsView .focus-panels ol,
+#runsView .focus-panels ul { padding-inline-start:18px; margin:0; max-height:12rem; overflow:auto }
+#runsView .focus-panels .focus-blocker { color:var(--hui-warn) }
+.windows-correction {
+  display:grid;
+  grid-template-columns:repeat(auto-fit,minmax(min(11rem,100%),1fr));
+  gap:10px;
+  overflow-y:auto;
+  max-height:48dvh;
+  padding:4px;
+  font-size:13px;
+}
+.windows-correction label { display:grid; gap:5px; min-width:0 }
+.windows-correction .input { width:100%; min-width:0 }
+.windows-correction p { margin:0; grid-column:1/-1; color:var(--hui-muted) }
+@container (max-width:660px){
+  #runsView .focus-panels { grid-template-columns:minmax(0,1fr) }
+}
+@media (max-width:760px){
+  #runsView [data-windows-focus] { margin:12px }
+  #runsView .focus-toolbar b { flex-basis:100% }
+  #runsView .run-detail-topbar:has(+ .run-header-main ~ .windows-codex-detail){ flex-wrap:wrap }
+}

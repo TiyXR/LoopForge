@@ -28,7 +28,7 @@ function response(body, status = 200, headers = {}) {
 
 export function createFetchRouter(initialRoutes = []) {
   const routes = [];
-  const calls = [];
+  const calls = [], streams = [];
   const route = (method, matcher, reply, status = 200) => {
     routes.push({ method: method.toUpperCase(), matcher, reply, status });
     return api;
@@ -45,6 +45,17 @@ export function createFetchRouter(initialRoutes = []) {
       (typeof item.matcher === 'string'
         ? item.matcher === url.pathname || item.matcher === `${url.pathname}${url.search}`
         : item.matcher.test(`${url.pathname}${url.search}`)));
+    if(!found&&/^\/api\/runs\/[^/]+\/stream$/.test(url.pathname)){
+      let controller;
+      const stream=new ReadableStream({start(value){controller=value}});
+      const emit=(payload,type='run')=>{
+        const frame=`id: ${payload.run?.revision}\nevent: ${type}\ndata: ${JSON.stringify(payload)}\n\n`;
+        controller.enqueue(new TextEncoder().encode(frame));
+      };
+      streams.push({url,emit});
+      options.signal?.addEventListener('abort',()=>controller.close(),{once:true});
+      return new Response(stream,{headers:{'Content-Type':'text/event-stream'}});
+    }
     if (!found) return response(defaultPayload(url.pathname, method));
     const value = typeof found.reply === 'function' ? await found.reply(call) : clone(found.reply);
     if (value && typeof value === 'object' && 'status' in value && 'body' in value) {
@@ -52,7 +63,7 @@ export function createFetchRouter(initialRoutes = []) {
     }
     return response(value, found.status);
   };
-  const api = { fetch, calls, routes, route, get: (m, r, s) => route('GET', m, r, s),
+  const api = { fetch, calls, routes, route, stream: id => streams.findLast(item=>item.url.pathname==='/api/runs/'+id+'/stream'), get: (m, r, s) => route('GET', m, r, s),
     post: (m, r, s) => route('POST', m, r, s),
     put: (m, r, s) => route('PUT', m, r, s),
     patch: (m, r, s) => route('PATCH', m, r, s),
@@ -210,6 +221,7 @@ export async function loadApp({ routes = [], hash = '', dispatchReady = true, or
   const router = createFetchRouter(routes);
 
   window.fetch = router.fetch;
+  window.TextDecoder ||= TextDecoder;
   window.structuredClone = globalThis.structuredClone;
   window.alert = () => {};
   window.confirm = () => true;
