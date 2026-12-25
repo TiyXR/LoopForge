@@ -1,3 +1,5 @@
+//go:build !windows
+
 package runtime
 
 import (
@@ -81,5 +83,15 @@ func TestWorkspaceTerminalExpiresEvenWhenPolled(t *testing.T) {
 	}
 	if _, err := pool.Handle(t.TempDir(), "expiring:1", domain.WorkspaceTerminalRequest{Operation: "read", ID: opened.ID}, nil); err == nil {
 		t.Fatal("expired terminal still accessible")
+	}
+}
+
+func TestTerminalPoolScopes(t *testing.T) {
+	pool := TerminalPool{sessions: map[string]*workspaceTerminal{
+		"one": {scope: "run:1"},
+		"two": {scope: "other:1"},
+	}}
+	if !pool.HasRunScope("run") || pool.HasRunScope("missing") || !pool.HasScope("run:1") {
+		t.Fatal("terminal scope lookup")
 	}
 }

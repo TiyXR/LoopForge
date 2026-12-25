@@ -4,10 +4,12 @@ import (
 	"agentflow/internal/domain"
 	"agentflow/internal/locale"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
+	goruntime "runtime"
 	"sort"
 	"strings"
 	"time"
@@ -60,6 +62,16 @@ func materializeInvocationForDriver(workspace, invocationID string, ex domain.Ex
 		return compiledConfig{}, err
 	}
 	agentRel := filepath.Join(".agentflow", agentID)
+	// Windows Codex reads the generated configuration directly. The built-in
+	// Gate needs no catalog aliases or permission to create symbolic links.
+	directCodex := goruntime.GOOS == "windows" && ex.Kind == "codex"
+	if directCodex {
+		if len(effectiveHookDefinitions)+len(a.Rules)+len(a.Skills)+len(a.MCPServers) > 0 || a.PlatformMCP || a.KnowledgeBase ||
+			len(assets.Rules)+len(assets.Skills)+len(assets.MCPServers)+len(assets.SkillFiles)+len(assets.MCPFiles) > 0 || options.BrowserMCP != nil {
+			return compiledConfig{}, fmt.Errorf("Windows Codex only supports the built-in Gate: %w", errors.ErrUnsupported)
+		}
+		agentRel = filepath.Join(".agentflow", "config", agentID)
+	}
 	runtimeRel := filepath.Join(".agentflow", "runtime", invocationID)
 	compiled := compiledConfig{AgentRoot: filepath.ToSlash(agentRel), RuntimeRoot: filepath.ToSlash(runtimeRel), HasSkills: len(assets.Skills) > 0, AgentID: agentID}
 	// run-context.json is a debugging artifact; keep binary skill payloads
@@ -101,16 +113,19 @@ func materializeInvocationForDriver(workspace, invocationID string, ex domain.Ex
 	if err != nil {
 		return compiled, err
 	}
-	agentRoot, err := resetControlDirectory(workspace, agentID)
-	if err != nil {
-		return compiled, err
-	}
-	for _, kind := range []string{"skills", "rules", "mcp"} {
-		if err := os.Mkdir(filepath.Join(bindingRoot, kind), 0o700); err != nil {
+	agentRoot := configRoot
+	if !directCodex {
+		agentRoot, err = resetControlDirectory(workspace, agentID)
+		if err != nil {
 			return compiled, err
 		}
-		if err := replaceRelativeSymlink(filepath.Join(agentRoot, kind), filepath.Join("..", "bindings", agentID, kind)); err != nil {
-			return compiled, err
+		for _, kind := range []string{"skills", "rules", "mcp"} {
+			if err := os.Mkdir(filepath.Join(bindingRoot, kind), 0o700); err != nil {
+				return compiled, err
+			}
+			if err := replaceRelativeSymlink(filepath.Join(agentRoot, kind), filepath.Join("..", "bindings", agentID, kind)); err != nil {
+				return compiled, err
+			}
 		}
 	}
 	lang := locale.Language(options.Language)
@@ -157,8 +172,10 @@ func materializeInvocationForDriver(workspace, invocationID string, ex domain.Ex
 	if err := os.WriteFile(agentSystemPath, content, 0o600); err != nil {
 		return compiled, err
 	}
-	if err := replaceRelativeSymlink(filepath.Join(agentRoot, "agent-system.md"), filepath.Join("..", "config", agentID, "agent-system.md")); err != nil {
-		return compiled, err
+	if !directCodex {
+		if err := replaceRelativeSymlink(filepath.Join(agentRoot, "agent-system.md"), filepath.Join("..", "config", agentID, "agent-system.md")); err != nil {
+			return compiled, err
+		}
 	}
 	var skillPaths []string
 	for _, item := range selectedSkills {
@@ -195,8 +212,10 @@ func materializeInvocationForDriver(workspace, invocationID string, ex domain.Ex
 			return compiled, err
 		}
 	}
-	if err := materializeMCPDefinitions(workspace, bindingRoot, mergedMCP); err != nil {
-		return compiled, err
+	if !directCodex {
+		if err := materializeMCPDefinitions(workspace, bindingRoot, mergedMCP); err != nil {
+			return compiled, err
+		}
 	}
 	runtimeMCP := prepareMCPServersForDriver(mergedMCP, driver)
 	entries, err := mcpConfigEntries(runtimeMCP)
@@ -207,8 +226,10 @@ func materializeInvocationForDriver(workspace, invocationID string, ex domain.Ex
 	if err := os.WriteFile(filepath.Join(configRoot, "mcp.json"), mcpRaw, 0o600); err != nil {
 		return compiled, err
 	}
-	if err := replaceRelativeSymlink(filepath.Join(agentRoot, "mcp.json"), filepath.Join("..", "config", agentID, "mcp.json")); err != nil {
-		return compiled, err
+	if !directCodex {
+		if err := replaceRelativeSymlink(filepath.Join(agentRoot, "mcp.json"), filepath.Join("..", "config", agentID, "mcp.json")); err != nil {
+			return compiled, err
+		}
 	}
 	provider := providerForKind(ex.Kind)
 	err = provider.Materialize(&providerMaterializeContext{

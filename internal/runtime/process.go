@@ -1,7 +1,6 @@
 package runtime
 
 import (
-	"agentflow/internal/domain"
 	"bytes"
 	"context"
 	"errors"
@@ -11,6 +10,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"agentflow/internal/domain"
 )
 
 const processWaitDelay = time.Second
@@ -53,6 +54,7 @@ func runCommand(cmd *exec.Cmd, sink EventSink, commands ...CommandSpec) (string,
 		}
 		defer bridge.close()
 	}
+	prepareCommandProcess(cmd)
 	var codex *codexSOPClient
 	if command.codexSOP != nil {
 		var err error
@@ -84,7 +86,7 @@ func runCommand(cmd *exec.Cmd, sink EventSink, commands ...CommandSpec) (string,
 	// until process.started is delivered so the sink stays serialized and the
 	// event always precedes the first output line.
 	mu.Lock()
-	err := cmd.Start()
+	cleanup, err := startCommandProcess(cmd)
 	if err == nil && sink != nil {
 		sink(domain.TelemetryEvent{Category: "process", Name: "process.started", Timestamp: time.Now().UTC(), Phase: "start", Message: compactCommand(cmd.Args, command.credentialEnvKeys...), Attributes: map[string]any{"pid": cmd.Process.Pid}})
 	}
@@ -94,10 +96,11 @@ func runCommand(cmd *exec.Cmd, sink EventSink, commands ...CommandSpec) (string,
 			bridge.start()
 		}
 		err = cmd.Wait()
-	} else if sink != nil {
-		sink(domain.TelemetryEvent{Category: "process", Name: "process.start_failed", Timestamp: time.Now().UTC(), Phase: "start", Level: "error", Message: err.Error()})
-	}
-	if err != nil && cmd.Process == nil {
+		cleanup()
+	} else {
+		if sink != nil {
+			sink(domain.TelemetryEvent{Category: "process", Name: "process.start_failed", Timestamp: time.Now().UTC(), Phase: "start", Level: "error", Message: err.Error()})
+		}
 		if errors.Is(err, syscall.E2BIG) {
 			// Retrying with the same input fails again; name the limit so the
 			// diagnostic points at the oversized argument, not the CLI.
@@ -105,11 +108,8 @@ func runCommand(cmd *exec.Cmd, sink EventSink, commands ...CommandSpec) (string,
 		}
 		err = fmt.Errorf("%w: %w", errProcessNotStarted, err)
 	}
-	if cmd.Process != nil && cmd.SysProcAttr != nil && cmd.SysProcAttr.Setpgid {
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-	}
 	outputIncomplete := errors.Is(err, exec.ErrWaitDelay)
-	if errors.Is(err, exec.ErrWaitDelay) {
+	if outputIncomplete {
 		err = nil
 	}
 	stdout.flush()

@@ -56,10 +56,14 @@ func TestGateMCPSubmitWritesStructuredResult(t *testing.T) {
 
 func TestMaterializeInvocationInjectsGateMCP(t *testing.T) {
 	workspace := t.TempDir()
+	kind := "codebuddy"
+	if goruntime.GOOS == "windows" {
+		kind = "codex"
+	}
 	compiled, err := materializeInvocation(
 		workspace,
 		"invoke-gate",
-		domain.ExecutorDefinition{Kind: "codebuddy"},
+		domain.ExecutorDefinition{Kind: kind},
 		domain.AgentDefinition{ID: "reviewer", Name: "Reviewer"},
 		domain.AgentAssetBundle{},
 		InvocationOptions{GateResultPath: ".agentflow/gate-results/review/attempt-1.json"},
@@ -86,7 +90,11 @@ func TestMaterializeInvocationInjectsGateMCP(t *testing.T) {
 	if args, ok := config.MCPServers[gateMCPServerID]["args"]; ok {
 		t.Fatalf("gate MCP has no command-line arguments, got args %s", args)
 	}
-	if info, err := os.Stat(filepath.Join(workspace, ".agentflow", "config", "reviewer", "gate-mcp")); err != nil || info.Mode().Perm()&0o111 == 0 {
+	helper := "gate-mcp"
+	if goruntime.GOOS == "windows" {
+		helper += ".exe"
+	}
+	if info, err := os.Stat(filepath.Join(workspace, ".agentflow", "config", "reviewer", helper)); err != nil || !info.Mode().IsRegular() || goruntime.GOOS != "windows" && info.Mode().Perm()&0o111 == 0 {
 		t.Fatal(err)
 	}
 }

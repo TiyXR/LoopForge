@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"testing"
 	"time"
@@ -15,6 +16,9 @@ import (
 )
 
 func TestWorkspaceTerminalInteractivePromptAndTabCompletion(t *testing.T) {
+	if goruntime.GOOS == "windows" {
+		t.Skip("interactive terminals are unavailable on Windows")
+	}
 	if _, err := exec.LookPath("bash"); err != nil {
 		t.Skip("Bash is required to validate readline completion")
 	}

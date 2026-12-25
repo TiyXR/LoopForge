@@ -4,11 +4,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
-	"syscall"
 
 	"agentflow/internal/domain"
 	"agentflow/internal/gitwork"
@@ -28,17 +26,9 @@ func SetRepositoryCacheRoot(workspaceRoot string) error {
 	if err != nil {
 		return err
 	}
-	parent := fmt.Sprintf("/tmp/.loopforge-repository-cache-%d", os.Geteuid())
-	if err := os.Mkdir(parent, 0o700); err != nil && !os.IsExist(err) {
-		return err
-	}
-	info, err := os.Lstat(parent)
+	parent, err := repositoryCacheParent()
 	if err != nil {
 		return err
-	}
-	stat, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || int(stat.Uid) != os.Geteuid() || !info.IsDir() || info.Mode().Perm()&0o077 != 0 {
-		return fmt.Errorf("repository cache directory must be private and owned by the running user")
 	}
 	scope := sha256.Sum256([]byte(workspace))
 	repositoryCacheRoot.Store(filepath.Join(parent, fmt.Sprintf("%x", scope[:16])))

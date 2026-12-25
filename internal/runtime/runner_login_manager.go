@@ -15,8 +15,9 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
+
+	"agentflow/internal/filelock"
 )
 
 // A source is owned by the Runner. Sandbox credential files are never sources.
@@ -257,10 +258,10 @@ func (m *runnerLoginManager) locked(ctx context.Context, source runnerLoginSourc
 	}
 	defer file.Close()
 	for {
-		if err = syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err == nil {
+		if err = filelock.TryExclusive(file); err == nil {
 			break
 		}
-		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) {
+		if !filelock.Contended(err) {
 			return runnerLoginSnapshot{}, err
 		}
 		select {
@@ -269,7 +270,7 @@ func (m *runnerLoginManager) locked(ctx context.Context, source runnerLoginSourc
 		case <-time.After(25 * time.Millisecond):
 		}
 	}
-	defer syscall.Flock(int(file.Fd()), syscall.LOCK_UN)
+	defer filelock.Release(file)
 	return fn(e, path+".pending")
 }
 
@@ -306,15 +307,7 @@ func writeRunnerLoginState(path string, value any) error {
 	if err := f.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(f.Name(), path); err != nil {
-		return err
-	}
-	dir, err := os.Open(filepath.Dir(path))
-	if err != nil {
-		return err
-	}
-	defer dir.Close()
-	return dir.Sync()
+	return publishRunnerLoginFile(f.Name(), path)
 }
 
 type runnerLoginReceipt struct {

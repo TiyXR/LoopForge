@@ -298,15 +298,7 @@ func replaceRunnerLoginFile(configDir, name string, original, refreshed []byte) 
 	if current, err := readRunnerLoginFile(configDir, name); err != nil || !bytes.Equal(current, original) {
 		return nil
 	}
-	if err := os.Rename(tmp.Name(), path); err != nil {
-		return err
-	}
-	dir, err := os.Open(configDir)
-	if err != nil {
-		return err
-	}
-	defer dir.Close()
-	return dir.Sync()
+	return publishRunnerLoginFile(tmp.Name(), path)
 }
 
 // readRootLoginFile reads the login file below the isolated home through

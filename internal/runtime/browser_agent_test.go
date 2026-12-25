@@ -9,25 +9,30 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
 	"agentflow/internal/domain"
+	"agentflow/internal/processgroup"
 )
 
 func TestReapOrphanHostBrowsersKillsBrowsersOfDeadOwners(t *testing.T) {
+	if goruntime.GOOS == "windows" {
+		t.Skip("host browsers need Unix process groups")
+	}
 	t.Setenv("TMPDIR", t.TempDir())
 	dead := exec.Command("true")
 	if err := dead.Run(); err != nil {
 		t.Fatal(err)
 	}
 	orphan := exec.Command("sleep", "60")
-	orphan.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if err := orphan.Start(); err != nil {
+	cleanup, err := processgroup.Start(orphan)
+	if err != nil {
 		t.Fatal(err)
 	}
+	defer cleanup()
 	exited := make(chan struct{})
 	go func() { _ = orphan.Wait(); close(exited) }()
 	defer func() { _ = orphan.Process.Kill() }()
