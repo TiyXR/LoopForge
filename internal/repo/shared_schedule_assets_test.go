@@ -361,6 +361,63 @@ func TestSharedScheduleOnlyOwnerCanRepairLegacySOPRoleSharing(t *testing.T) {
 	}
 }
 
+func TestSharedWindowsRoleStaysPrivate(t *testing.T) {
+	for _, os := range []string{"windows", "linux"} {
+		for _, path := range []string{"role", "workflow", "schedule"} {
+			t.Run(os+"/"+path, func(t *testing.T) {
+				st, err := OpenTest()
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(st.Close)
+				check := func(err error) {
+					t.Helper()
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				machine := domain.Runner{ID: "personal", Name: "Runner", OS: os, OwnerUserID: 1}
+				role := domain.AgentDefinition{ID: "reviewer", Name: "Role", ProjectID: "source", ExecutionRunnerID: machine.ID,
+					Rules: []string{"rule"}, Skills: []string{"skill"}}
+				check(st.PutRunner(machine))
+				check(st.PutRule(domain.RuleDefinition{ID: "rule", Name: "Rule", ProjectID: role.ProjectID}))
+				check(st.PutSkill(domain.SkillDefinition{ID: "skill", Name: "Skill", ProjectID: role.ProjectID}))
+				check(st.PutAgent(role))
+
+				switch path {
+				case "role":
+					err = st.ShareAgent(role.ID)
+				case "workflow":
+					wf := domain.WorkflowDefinition{ID: "review", Name: "Review", ProjectID: role.ProjectID, AutoSelectSandbox: true,
+						Nodes: []domain.WorkflowNode{{ID: "read", Type: "agent", AgentID: role.ID}}}
+					check(st.PutWorkflow(wf))
+					err = st.ShareWorkflow(wf.ID)
+					if saved, ok := st.Workflow(wf.ID); !ok || saved.Shared != (os == "linux") {
+						t.Fatalf("unexpected LOOP sharing state after %v", err)
+					}
+				case "schedule":
+					job := domain.ScheduleJob{ID: "job", Name: "Job", ProjectID: role.ProjectID, SkipDispatch: true, AssistantPrompt: "inspect",
+						References: []domain.AssistantReference{{Type: "agent", ID: role.ID}}}
+					check(st.PutScheduleJob(job))
+					_, err = st.PublishSharedSchedule(job.ID, job.ProjectID, domain.SharedScheduleVersion{Name: "Review", Prompt: "inspect"}, 0)
+				}
+				want := os == "linux"
+				if want {
+					check(err)
+				} else if err == nil || !strings.Contains(err.Error(), "Windows") {
+					t.Fatalf("expected a Windows binding error, got %v", err)
+				}
+				stored, found := st.Agent(role.ID)
+				rule, hasRule := st.Rule("rule")
+				skill, hasSkill := st.Skill("skill")
+				if !found || !hasRule || !hasSkill || stored.Shared != want || rule.Shared != want || skill.Shared != want {
+					t.Fatalf("unexpected sharing: role=%v rule=%v skill=%v", stored.Shared, rule.Shared, skill.Shared)
+				}
+			})
+		}
+	}
+}
+
 func TestSharedWorkflowRejectedSaveRollsBackRoleSharing(t *testing.T) {
 	st, err := OpenTest()
 	if err != nil {

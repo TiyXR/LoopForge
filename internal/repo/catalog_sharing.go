@@ -11,6 +11,15 @@ import (
 // its owned rules and skills before its definition is saved.
 func (r *CatalogRepo) PutAgentWithSharing(v domain.AgentDefinition) error {
 	if v.Shared {
+		// LOOP and schedule publication use this same transaction. Check the
+		// local binding before any dependent rule or skill becomes public.
+		runner, err := windowsRunner(r.DB, strings.TrimSpace(v.ExecutionRunnerID))
+		if err != nil {
+			return err
+		}
+		if runner.IsWindows() {
+			return fmt.Errorf("绑定 Windows 个人机器的角色只能在本项目内使用")
+		}
 		if err := r.ShareAgentAssets(v); err != nil {
 			return err
 		}
