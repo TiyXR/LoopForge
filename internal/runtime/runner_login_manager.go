@@ -117,24 +117,30 @@ func fileRunnerLoginSource(login conversationLoginSpec, configDir string) runner
 
 // JWTs are decoded here only from a trusted host source or a TLS-authenticated
 // issuer response. This function must never validate sandbox-supplied tokens.
-func jwtRunnerPrincipal(token string) string {
+type runnerLoginClaims struct {
+	Subject string `json:"sub"`
+	Auth    struct {
+		User    string `json:"chatgpt_user_id"`
+		UserID  string `json:"user_id"`
+		Account string `json:"chatgpt_account_id"`
+	} `json:"https://api.openai.com/auth"`
+}
+
+func jwtRunnerClaims(token string) runnerLoginClaims {
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 {
-		return ""
+		return runnerLoginClaims{}
 	}
 	raw, err := base64.RawURLEncoding.DecodeString(parts[1])
-	if err != nil {
-		return ""
+	var claims runnerLoginClaims
+	if err != nil || json.Unmarshal(raw, &claims) != nil {
+		return runnerLoginClaims{}
 	}
-	var claims struct {
-		Subject string `json:"sub"`
-		Auth    struct {
-			User string `json:"chatgpt_user_id"`
-		} `json:"https://api.openai.com/auth"`
-	}
-	if json.Unmarshal(raw, &claims) != nil {
-		return ""
-	}
+	return claims
+}
+
+func jwtRunnerPrincipal(token string) string {
+	claims := jwtRunnerClaims(token)
 	if claims.Subject == "" {
 		return claims.Auth.User
 	}

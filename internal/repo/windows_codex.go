@@ -90,8 +90,13 @@ func failQueuedTask(tx *gorm.DB, task domain.RunnerTask, reason error, now time.
 	return tx.Model(&runnerTaskRow{}).Where("id = ? AND status = ?", task.ID, domain.RunnerTaskQueued).Updates(runnerTaskRowValues(task)).Error
 }
 
-func (r *RunnersRepo) updateWindowsRunner(id string, ownerID int64, values map[string]any, now time.Time) error {
+func (r *RunnersRepo) updateWindowsRunner(id string, ownerID int64, runtimes []domain.RunnerRuntime, values map[string]any, now time.Time) error {
 	return r.DB.Transaction(func(tx *gorm.DB) error {
+		row, err := r.lockRunner(tx, id)
+		if err != nil {
+			return err
+		}
+		reconcileWindowsInventory(row, runtimes, values)
 		updated := tx.Model(&runnerRow{}).Where("id = ? AND os = ? AND owner_user_id = ?", id, "windows", ownerID).Updates(values)
 		if updated.Error != nil {
 			return updated.Error
@@ -104,7 +109,7 @@ func (r *RunnersRepo) updateWindowsRunner(id string, ownerID int64, values map[s
 }
 
 func (r *RunnersRepo) RejectWindowsReport(runner domain.Runner, now time.Time) error {
-	return r.updateWindowsRunner(runner.ID, runner.OwnerUserID, map[string]any{
+	return r.updateWindowsRunner(runner.ID, runner.OwnerUserID, nil, map[string]any{
 		"status": domain.RunnerStatusOffline, "runtimes": "[]", "updated_at": now,
 	}, now)
 }

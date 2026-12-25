@@ -196,7 +196,10 @@ func (r *RunnersRepo) RegisterRunner(v domain.Runner, renew bool) error {
 		return err
 	}
 	if !renew {
-		if v.OwnerUserID > 0 && !v.IsWindows() {
+		if v.IsWindows() {
+			// A new binding always starts without a verified account.
+			reconcileWindowsInventory(runnerRow{}, v.Runtimes, values)
+		} else if v.OwnerUserID > 0 {
 			values["run_limit"] = domain.DefaultRunnerRunLimit
 		}
 		return r.DB.Table("runners").Create(values).Error
@@ -211,7 +214,7 @@ func (r *RunnersRepo) RegisterRunner(v domain.Runner, renew bool) error {
 	delete(values, "owner_user_id")
 	delete(values, "created_at")
 	if v.IsWindows() {
-		return r.updateWindowsRunner(v.ID, v.OwnerUserID, values, time.Now().UTC())
+		return r.updateWindowsRunner(v.ID, v.OwnerUserID, v.Runtimes, values, time.Now().UTC())
 	}
 	result := q.Updates(values)
 	if result.Error != nil {
@@ -483,7 +486,7 @@ func (r *RunnersRepo) RunnerHeartbeat(id string, report domain.RunnerHeartbeat, 
 	}
 	if current.IsWindows() {
 		updates["max_concurrency"], updates["native_sandbox_available"] = 1, false
-		return r.updateWindowsRunner(id, current.OwnerUserID, updates, now)
+		return r.updateWindowsRunner(id, current.OwnerUserID, runtimes, updates, now)
 	}
 	res := r.DB.Model(&runnerRow{}).Where("id = ?", id).Updates(updates)
 	if res.Error != nil {
@@ -562,7 +565,7 @@ func (r *RunnersRepo) updateRunnerRuntimes(runnerID string, mutate func([]domain
 	}
 	updates := map[string]any{"runtimes": string(raw), "updated_at": now}
 	if current.IsWindows() {
-		return r.updateWindowsRunner(runnerID, current.OwnerUserID, updates, now)
+		return r.updateWindowsRunner(runnerID, current.OwnerUserID, current.Runtimes, updates, now)
 	}
 	return r.DB.Model(&runnerRow{}).Where("id = ?", runnerID).Updates(updates).Error
 }
@@ -574,9 +577,14 @@ func (r *RunnersRepo) MarkOfflineRunners(threshold time.Duration, now time.Time)
 		return
 	}
 	cutoff := now.Add(-threshold)
-	_ = r.DB.Model(&runnerRow{}).
-		Where("status <> ? AND last_seen_at IS NOT NULL AND last_seen_at < ?", domain.RunnerStatusOffline, cutoff).
-		Updates(map[string]any{"status": domain.RunnerStatusOffline, "updated_at": now})
+	stale := r.DB.Model(&runnerRow{}).Where("status <> ? AND last_seen_at IS NOT NULL AND last_seen_at < ?", domain.RunnerStatusOffline, cutoff).Session(&gorm.Session{})
+	_ = stale.Where("os <> ? OR os IS NULL", "windows").Updates(map[string]any{"status": domain.RunnerStatusOffline, "updated_at": now})
+	var windowsIDs []string
+	if stale.Where("os = ?", "windows").Pluck("id", &windowsIDs).Error == nil {
+		for _, id := range windowsIDs {
+			_ = r.markWindowsOffline(id, &cutoff, now)
+		}
+	}
 }
 
 // MarkRunnerOffline records an intentional daemon disconnect while retaining
@@ -585,6 +593,11 @@ func (r *RunnersRepo) MarkRunnerOffline(id string, now time.Time) error {
 	id = strings.TrimSpace(id)
 	if id == "" {
 		return ErrRunnerNotFound
+	}
+	if runner, err := windowsRunner(r.DB, id); err != nil {
+		return err
+	} else if runner.IsWindows() {
+		return r.markWindowsOffline(id, nil, now)
 	}
 	res := r.DB.Model(&runnerRow{}).Where("id = ?", id).Updates(map[string]any{
 		"status": domain.RunnerStatusOffline, "updated_at": now,

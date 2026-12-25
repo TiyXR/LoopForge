@@ -557,11 +557,12 @@ func (rt RunnerRuntime) SupportsCLIUpdate() bool {
 // for the CLI stay on that machine; the control plane only learns the binary
 // path, version, and capabilities.
 type RunnerRuntime struct {
-	Provider     string   `json:"provider"`
-	BinaryPath   string   `json:"binaryPath"`
-	Version      string   `json:"version,omitempty"`
-	Capabilities []string `json:"capabilities,omitempty"`
-	Status       string   `json:"status"`
+	WindowsIdentity WindowsCodexIdentity `json:"windowsIdentity,omitzero"`
+	Provider        string               `json:"provider"`
+	BinaryPath      string               `json:"binaryPath"`
+	Version         string               `json:"version,omitempty"`
+	Capabilities    []string             `json:"capabilities,omitempty"`
+	Status          string               `json:"status"`
 	// AuthMode is controlled by the platform. "local" uses the CLI login
 	// state on this machine; "personal" injects task-scoped user credentials.
 	AuthMode string `json:"authMode,omitempty"`

@@ -32,6 +32,16 @@ func (h *runnersHandlers) probeRunnerModels(c *gin.Context) {
 		return
 	}
 	provider := strings.TrimSpace(req.Provider)
+	if runner.IsWindows() {
+		if provider != "codex" || !runner.CanProbeWindowsCodex() {
+			c.JSON(http.StatusConflict, cliModelProbeResult{Error: "请连接本人的 Windows 执行机并启用 Codex 账号登录"})
+			return
+		}
+		// useSaved never authorizes a stale or hand-edited Windows catalog.
+		status, result := h.probeWindowsCatalog(c.Request.Context(), runner)
+		c.JSON(status, result)
+		return
+	}
 	if !runnerUsesLocalLogin(runner, provider) {
 		c.JSON(http.StatusConflict, cliModelProbeResult{Error: "请先为该 CLI 启用账号登录"})
 		return
@@ -46,6 +56,33 @@ func (h *runnersHandlers) probeRunnerModels(c *gin.Context) {
 	}
 	status, result := runnerLoginModelCatalog(c.Request.Context(), h.runnerControls, runner, provider, saved)
 	c.JSON(status, result)
+}
+
+func (h *runnersHandlers) probeWindowsCatalog(ctx context.Context, runner domain.Runner) (int, cliModelProbeResult) {
+	revision := randomID()
+	if err := h.repo.BeginWindowsCatalogProbe(runner.ID, runner.OwnerUserID, revision); err != nil {
+		return http.StatusConflict, cliModelProbeResult{Error: "Windows 执行机器状态发生变化，请重新检查"}
+	}
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	var catalog domain.WindowsCodexCatalog
+	var failure string
+	if h.runnerControls != nil {
+		response, err := h.runnerControls.requestWorkspace(ctx, runner.ID, domain.RunnerWorkspaceRequest{Operation: domain.RunnerWorkspaceOperationLoginModels, ModelProvider: "codex", ModelOwnerID: runner.OwnerUserID})
+		if err != nil || ctx.Err() != nil || response.Status != http.StatusOK || response.Error != "" || json.Unmarshal(response.Payload, &catalog) != nil {
+			catalog = domain.WindowsCodexCatalog{}
+			if response.Error != "" {
+				failure = runtime.WindowsCodexError(errors.New(response.Error))
+			}
+		}
+	}
+	if err := h.repo.FinishWindowsCatalogProbe(runner.ID, runner.OwnerUserID, revision, catalog); err != nil {
+		if failure != "" {
+			return http.StatusBadGateway, cliModelProbeResult{Error: failure}
+		}
+		return http.StatusBadGateway, cliModelProbeResult{Error: "Windows Codex 登录、工作区、模型或只读沙箱验证失败，或机器状态已变化，请重新探测"}
+	}
+	return http.StatusOK, cliModelProbeResult{Source: "runner", Models: catalog.Models, WindowsIdentity: catalog.Identity}
 }
 
 func (h *runnersHandlers) runnerModelOwner(c *gin.Context) (domain.Runner, bool) {
@@ -110,6 +147,9 @@ func (h *runnersHandlers) saveRunnerLoginModels(c *gin.Context) {
 }
 
 func runnerLoginModelCatalog(ctx context.Context, controls *runnerControlHub, runner domain.Runner, provider string, saved []domain.CLIModel) (int, cliModelProbeResult) {
+	if runner.IsWindows() {
+		return http.StatusConflict, cliModelProbeResult{Error: "请由机主在 Windows 执行机器上验证 Codex 账号模型"}
+	}
 	if models := runnerLoginModelsWithEfforts(provider, saved); len(models) > 0 {
 		return http.StatusOK, cliModelProbeResult{Models: models, Source: "saved"}
 	}

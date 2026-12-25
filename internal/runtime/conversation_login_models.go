@@ -148,36 +148,53 @@ func codexLoginModels(send *json.Encoder, scanner *bufio.Scanner) []domain.CLIMo
 	if json.Unmarshal(codexLoginResult(scanner, 2), &account) != nil || account.Account == nil {
 		return nil
 	}
-	if send.Encode(map[string]any{"id": 3, "method": "model/list", "params": map[string]any{"limit": 100, "includeHidden": false}}) != nil {
-		return nil
-	}
-	var result struct {
-		Data []struct {
-			Model       string `json:"model"`
-			DisplayName string `json:"displayName"`
-			Efforts     *[]struct {
-				Value string `json:"reasoningEffort"`
-			} `json:"supportedReasoningEfforts"`
-		} `json:"data"`
-	}
-	if json.Unmarshal(codexLoginResult(scanner, 3), &result) != nil || result.Data == nil {
-		return nil
-	}
-	models := make([]domain.CLIModel, 0, len(result.Data))
-	for _, item := range result.Data {
-		if id := strings.TrimSpace(item.Model); id != "" {
-			model := domain.CLIModel{ID: id, Name: item.DisplayName}
-			if item.Efforts != nil {
-				levels := make([]string, 0, len(*item.Efforts))
-				for _, level := range *item.Efforts {
-					levels = append(levels, level.Value)
-				}
-				model.DiscoveredReasoningEfforts = &levels
-			}
-			models = append(models, model)
+	return readCodexLoginModels(func(params, result any) bool {
+		return send.Encode(map[string]any{"id": 3, "method": "model/list", "params": params}) == nil &&
+			json.Unmarshal(codexLoginResult(scanner, 3), result) == nil
+	})
+}
+
+func readCodexLoginModels(call func(params, result any) bool) []domain.CLIModel {
+	params := map[string]any{"limit": 100, "includeHidden": false}
+	seen := map[string]bool{}
+	models := []domain.CLIModel{}
+	for {
+		var result struct {
+			NextCursor string `json:"nextCursor"`
+			Data       []struct {
+				Hidden      bool   `json:"hidden"`
+				Model       string `json:"model"`
+				DisplayName string `json:"displayName"`
+				Efforts     *[]struct {
+					Value string `json:"reasoningEffort"`
+				} `json:"supportedReasoningEfforts"`
+			} `json:"data"`
 		}
+		if !call(params, &result) || result.Data == nil {
+			return nil
+		}
+		for _, item := range result.Data {
+			if id := strings.TrimSpace(item.Model); id != "" && !item.Hidden {
+				model := domain.CLIModel{ID: id, Name: item.DisplayName}
+				if item.Efforts != nil {
+					levels := make([]string, 0, len(*item.Efforts))
+					for _, level := range *item.Efforts {
+						levels = append(levels, level.Value)
+					}
+					model.DiscoveredReasoningEfforts = &levels
+				}
+				models = append(models, model)
+			}
+		}
+		if result.NextCursor == "" {
+			return models
+		}
+		if seen[result.NextCursor] {
+			return nil
+		}
+		seen[result.NextCursor] = true
+		params["cursor"] = result.NextCursor
 	}
-	return models
 }
 
 func codexLoginResult(scanner *bufio.Scanner, id int) json.RawMessage {

@@ -1,0 +1,200 @@
+package runtime
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"agentflow/internal/domain"
+)
+
+// Only fixed errors may cross the runner connection, never native paths,
+// grant/issuer diagnostics or CLI output.
+func WindowsCodexError(err error) string {
+	for _, known := range []error{errWindowsLogin, errWindowsProvider, errWindowsIdentity, errWindowsModels, errWindowsEvents, errWindowsRerouted, errWindowsRead, errWindowsGate, errWindowsUsage, errWindowsModel, errWindowsMaterial} {
+		if errors.Is(err, known) || err != nil && err.Error() == known.Error() {
+			return known.Error()
+		}
+	}
+	return "Windows Codex CLI 或 MXC 只读沙箱检查失败"
+}
+
+func (s *WindowsCodex) material() (string, error) {
+	path := s.selection.MaterialPath
+	if !domain.SafeWorkspaceRelPath(path) || !filepath.IsLocal(path) || s.selection.MaterialSHA256 == "" {
+		return "", errWindowsMaterial
+	}
+	raw, err := readWorkspaceFile(s.workspace, filepath.Join(s.workspace, filepath.FromSlash(path)))
+	if err != nil || strings.TrimSpace(string(raw)) == "" || WorkspaceContentSHA(string(raw)) != s.selection.MaterialSHA256 {
+		return "", errWindowsMaterial
+	}
+	return string(raw), nil
+}
+
+// This is deliberately a managed-only path. Do not fall back to copying
+// the source login, promoting a private HOME file or using a personal key.
+func (s *WindowsCodex) stageLogin(ctx context.Context, manager *runnerLoginManager) (func() error, error) {
+	source, err := windowsLoginSource()
+	if err != nil {
+		return nil, err
+	}
+	lease, err := newRunnerLoginLease(ctx, manager, source, false)
+	if err != nil {
+		return nil, errWindowsLogin
+	}
+	identity, err := windowsLoginIdentity(lease.snapshot)
+	if err != nil || identity != s.selection.Identity {
+		lease.close()
+		return nil, errWindowsIdentity
+	}
+	credential, err := lease.credential()
+	if err != nil {
+		lease.close()
+		return nil, errWindowsLogin
+	}
+	home := s.home
+	home.Rel = filepath.Join(home.Rel, ".codex")
+	dir, err := openAgentCLIHome(home)
+	if err != nil {
+		lease.close()
+		return nil, errWindowsLogin
+	}
+	if err := dir.WriteFile("auth.json", credential, 0600); err != nil {
+		dir.Close()
+		lease.close()
+		return nil, errWindowsLogin
+	}
+	command := s.command
+	s.command = WithCommandEnvironment(command, lease.environment())
+	return func() error {
+		lease.close()
+		s.command = command
+		err := dir.Remove("auth.json")
+		if errors.Is(err, os.ErrNotExist) {
+			err = nil
+		}
+		return errors.Join(err, dir.Close())
+	}, nil
+}
+
+func (s *WindowsCodex) checkOwner(ctx context.Context) error {
+	probe, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	catalog, err := windowsOwnerCatalog(probe, s.binary, filepath.Join(s.home.Path(), "tmp"))
+	if err != nil {
+		return err
+	}
+	if catalog.Identity != s.selection.Identity {
+		return errWindowsIdentity
+	}
+	if !catalog.Matches(s.selection) {
+		return errWindowsModels
+	}
+	return nil
+}
+
+// Query only this thread. A delayed billing record may be read again,
+// never by resubmitting the turn or querying account-wide usage.
+func (s *WindowsCodex) actualModel(ctx context.Context, thread string) (string, error) {
+	if thread == "" {
+		return "", errWindowsUsage
+	}
+	check, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	var model string
+	err := withWindowsAppServer(s.cli(check, append(windowsCodexConfig(), "app-server", "--listen", "stdio://")...), func(a *windowsAppServer) error {
+		if err := a.checkProvider(); err != nil {
+			return err
+		}
+		if err := a.checkAccount(s.selection.Identity); err != nil {
+			return err
+		}
+		for attempt := 0; attempt < 3; attempt++ {
+			var err error
+			model, err = a.checkUsage(thread, s.selection)
+			if err == nil {
+				return a.checkAccount(s.selection.Identity)
+			}
+			if !errors.Is(err, errWindowsUsage) || attempt == 2 {
+				return err
+			}
+			select {
+			case <-check.Done():
+				return errWindowsUsage
+			case <-time.After(time.Second):
+			}
+		}
+		return errWindowsUsage
+	})
+	return model, err
+}
+
+func (s *WindowsCodex) runTurn(ctx context.Context, sink EventSink) (line string, err error) {
+	material, err := s.material()
+	if err != nil {
+		return "", err
+	}
+	if err = s.checkOwner(ctx); err != nil {
+		return "", err
+	}
+	cleanup, err := s.stageLogin(ctx, nativeRunnerLogins)
+	if err != nil {
+		return "", err
+	}
+	defer func() {
+		if cleanup() != nil {
+			line, err = "", errWindowsLogin
+		}
+		if !WindowsCodexLoginCurrent(s.selection.Identity) {
+			line, err = "", errWindowsIdentity
+		}
+	}()
+	if _, err = s.material(); err != nil {
+		return "", err
+	}
+	turn := newWindowsTurn(material, s.selection.MaterialPath, sink)
+	process, stop := context.WithCancel(ctx)
+	defer stop()
+	cmd := s.cli(process, s.command.Argv[1:]...)
+	cmd.Stdin = s.command.Stdin
+	_, processErr := runCommand(cmd, func(e domain.TelemetryEvent) {
+		turn.observe(e)
+		if turn.failure != nil {
+			stop()
+		}
+	})
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	if ownerErr := s.checkOwner(ctx); ownerErr != nil {
+		return "", ownerErr
+	}
+	if _, err = s.material(); err != nil {
+		return "", err
+	}
+	line, err = turn.result()
+	var model string
+	if processErr != nil && turn.failure == nil {
+		err = processErr
+	}
+	if err == nil {
+		model, err = s.actualModel(ctx, turn.thread)
+	}
+	if turn.finished {
+		event := domain.TelemetryEvent{Category: "usage", Name: "usage.final", Phase: "finish", Usage: &turn.usage, Metrics: usageMetrics(turn.usage)}
+		if err == nil {
+			event.Model = model
+			event.Attributes = map[string]any{"source": "account/usage/read", "effort": s.selection.Effort, "authMode": "local", "identity": s.selection.Identity}
+		}
+		turn.emit(event)
+	}
+	if err != nil {
+		turn.emit(domain.TelemetryEvent{Category: "error", Name: "model.error", Phase: "finish", Level: "error"})
+		return "", err
+	}
+	turn.emit(domain.TelemetryEvent{Category: "lifecycle", Name: "agent.completed", Phase: "finish"})
+	return line, nil
+}

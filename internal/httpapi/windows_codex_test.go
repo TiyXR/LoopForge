@@ -16,10 +16,6 @@ func windowsCodexFixture(t *testing.T, verified bool) (cvBHTTPFixture, domain.Wo
 	t.Helper()
 	f := cvBNewHTTPFixture(t)
 	rt := domain.RunnerRuntime{Provider: "codex", BinaryPath: "codex.exe", Status: domain.RuntimeStatusOffline, AuthMode: domain.RuntimeAuthLocal}
-	if verified {
-		rt.Status, rt.Version = domain.RuntimeStatusOnline, "0.179.0"
-		rt.Capabilities = []string{domain.RuntimeCapabilityWindowsCodex}
-	}
 	bind := cvBRequest(t, f, http.MethodPost, "/api/runners/bind-codes", map[string]any{}, true)
 	var issued struct{ Code string }
 	if bind.Code != http.StatusOK || json.Unmarshal(bind.Body.Bytes(), &issued) != nil || issued.Code == "" {
@@ -41,6 +37,15 @@ func windowsCodexFixture(t *testing.T, verified bool) (cvBHTTPFixture, domain.Wo
 		if err != nil {
 			t.Fatal(err)
 		}
+	}
+	if verified {
+		// Only the test database receives this synthetic LOOP capability.
+		// Registration and heartbeat must refuse it before material freeze.
+		runner, _ := f.s.Runner(bound.RunnerID)
+		rt := windowsTestCatalog().Runtime("codex.exe")
+		rt.Capabilities = []string{domain.RuntimeCapabilityWindowsCodex}
+		runner.Runtimes = []domain.RunnerRuntime{rt}
+		check(f.s.PutRunner(runner))
 	}
 	project := domain.Project{ID: "personal-windows", OwnerID: f.user.ID, Members: []domain.ProjectMember{{UserID: 602, Role: domain.ProjectRoleMember}}}
 	check(f.s.PutUser(domain.User{ID: 602, LoginName: "other-member"}))
@@ -170,10 +175,15 @@ func checkWindowsCodexQueue(t *testing.T, f cvBHTTPFixture, runner domain.Runner
 		t.Fatal("machine must remain connected without a verified runtime")
 	}
 	assertFailed()
-	heartbeat(runner.Runtimes)
+	heartbeat([]domain.RunnerRuntime{windowsTestCatalog().Runtime("codex.exe")})
 	assertFailed()
 	// Changing a task after preflight must not enable the generic CLI path.
 	for name, mutate := range map[string]func(*domain.RunnerInvocation){
+		"identity": func(i *domain.RunnerInvocation) {
+			selection := *i.WindowsCodex
+			selection.Identity.AccountAlias = "333333333333333333333333"
+			i.WindowsCodex = &selection
+		},
 		"model":     func(i *domain.RunnerInvocation) { i.Executor.Model = "default" },
 		"args":      func(i *domain.RunnerInvocation) { i.Executor.Args = []string{"--help"} },
 		"hook":      func(i *domain.RunnerInvocation) { i.Agent.Hooks = []domain.AgentHook{{ID: "a"}} },

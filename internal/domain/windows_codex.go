@@ -31,23 +31,25 @@ func (r Runner) WindowsCodexReady() bool {
 }
 
 func (rt RunnerRuntime) WindowsCodexReady() bool {
-	return rt.Provider == "codex" && rt.Status == RuntimeStatusOnline && rt.AuthMode == RuntimeAuthLocal &&
-		strings.TrimSpace(rt.Version) != "" && len(rt.Capabilities) == 1 && rt.Capabilities[0] == RuntimeCapabilityWindowsCodex
+	return rt.WindowsCatalogReady() && rt.Capabilities[0] == RuntimeCapabilityWindowsCodex
 }
 
 // WindowsCodexSelection is frozen in the Run and carried by its invocation.
 // The account catalog stays on the machine record. No credentials travel.
 type WindowsCodexSelection struct {
-	GateResultPath string `json:"gateResultPath"`
-	RunnerID       string `json:"runnerId"`
-	OwnerUserID    int64  `json:"ownerUserId"`
-	ProjectID      string `json:"projectId"`
-	NodeID         string `json:"nodeId"`
-	AgentID        string `json:"agentId"`
-	AgentVersion   int    `json:"agentVersion"`
-	CLIVersion     string `json:"cliVersion"`
-	Model          string `json:"model"`
-	Effort         string `json:"effort"`
+	MaterialPath   string               `json:"materialPath,omitempty"`
+	MaterialSHA256 string               `json:"materialSHA256,omitempty"`
+	Identity       WindowsCodexIdentity `json:"identity"`
+	GateResultPath string               `json:"gateResultPath"`
+	RunnerID       string               `json:"runnerId"`
+	OwnerUserID    int64                `json:"ownerUserId"`
+	ProjectID      string               `json:"projectId"`
+	NodeID         string               `json:"nodeId"`
+	AgentID        string               `json:"agentId"`
+	AgentVersion   int                  `json:"agentVersion"`
+	CLIVersion     string               `json:"cliVersion"`
+	Model          string               `json:"model"`
+	Effort         string               `json:"effort"`
 }
 
 func (s WindowsCodexSelection) validModel() bool {
@@ -63,14 +65,12 @@ func (r Runner) CheckWindowsCodexSelection(s *WindowsCodexSelection) error {
 		s.CLIVersion != r.Runtimes[0].Version {
 		return errors.New("Windows 执行机器、机主、项目授权或 Codex 版本已变化，请重新检查")
 	}
-	if s.validModel() {
-		for _, model := range r.LoginModels["codex"] {
-			if model.ID == s.Model && model.DiscoveredReasoningEfforts != nil &&
-				slices.Contains(*model.DiscoveredReasoningEfforts, s.Effort) &&
-				(model.ReasoningEfforts == nil || slices.Contains(*model.ReasoningEfforts, s.Effort)) {
-				return nil
-			}
-		}
+	if s.Identity != r.Runtimes[0].WindowsIdentity {
+		return errors.New("Windows Codex 登录账号或工作区已变化，请重新选择")
+	}
+	catalog := WindowsCodexCatalog{Identity: r.Runtimes[0].WindowsIdentity, Version: r.Runtimes[0].Version, Models: r.LoginModels["codex"]}
+	if catalog.Matches(*s) {
+		return nil
 	}
 	return errors.New("请选择该机器本机登录已发现的 Codex 模型和推理等级")
 }
@@ -117,7 +117,7 @@ func (t RunnerTask) CheckWindowsCodexTask(runnerID string, runtimes []RunnerRunt
 	}
 	s, ex := inv.WindowsCodex, inv.Executor
 	if s.RunnerID != runnerID || s.OwnerUserID <= 0 || s.ProjectID == "" || s.NodeID != t.NodeID ||
-		s.CLIVersion != runtimes[0].Version || !s.validModel() || ex.Kind != "codex" || ex.ID != "codex" ||
+		s.Identity != runtimes[0].WindowsIdentity || s.CLIVersion != runtimes[0].Version || !s.validModel() || ex.Kind != "codex" || ex.ID != "codex" ||
 		ex.Binary != "" || len(ex.Args) != 0 || ex.Protocol != "jsonl" || ex.Model != s.Model || ex.Effort != s.Effort {
 		return errors.New("Windows Codex 调用与冻结的机器、版本、模型或推理等级不一致")
 	}

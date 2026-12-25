@@ -157,8 +157,13 @@ func (h *runnerControlHub) request(ctx context.Context, runnerID string, request
 		if err != nil {
 			return domain.RunnerWorkspaceResponse{}, err
 		}
-		if conn.windows {
-			return domain.RunnerWorkspaceResponse{Status: http.StatusConflict, Error: domain.WindowsWorkspaceUnavailable}, nil
+		if conn.windows || request.ModelOwnerID != 0 {
+			owner := request.ModelOwnerID
+			request.ModelOwnerID = 0
+			if !conn.windows || owner <= 0 || owner != conn.ownerUserID || !request.WindowsCodexProbe() {
+				return domain.RunnerWorkspaceResponse{Status: http.StatusConflict, Error: domain.WindowsWorkspaceUnavailable}, nil
+			}
+			request.ModelOwnerID = owner
 		}
 		send := h.send
 		if request.IsBrowserPreview() {
@@ -281,6 +286,7 @@ func runnerWorkspaceSSHKnownHosts(ctx context.Context, request domain.RunnerWork
 // send delivers one request; sent reports whether it reached the socket's
 // queue, after which it must not be retried elsewhere.
 func (h *runnerControlHub) send(ctx context.Context, conn *runnerControlConn, request domain.RunnerWorkspaceRequest) (domain.RunnerWorkspaceResponse, bool, error) {
+	request.ModelOwnerID = 0
 	if request.Sandbox != nil && request.Sandbox.Profile.Privileged && !conn.supportsPrivilegedSandbox {
 		return domain.RunnerWorkspaceResponse{
 			Status: http.StatusConflict, Code: domain.WorkspaceErrorConversationSetup, Error: domain.RunnerPrivilegedSandboxUpgradeMessage,
@@ -701,8 +707,8 @@ var runnerWSUpgrader = websocket.Upgrader{
 
 type legacyRunnerToolRequestKey struct{}
 
-// runnerControlConnect 升级 /runners/ws 连接并进入控制消息循环。
-// 路由: g.GET("/runners/ws", h.runnerControlConnect)
+// runnerControlConnect 升级 /runners/connect 连接并进入控制消息循环。
+// 路由: g.GET("/runners/connect", h.runnerControlConnect)
 func (h *runnersHandlers) runnerControlConnect(c *gin.Context) {
 	runner, ok := h.runnerSessionAuth(c)
 	if !ok {

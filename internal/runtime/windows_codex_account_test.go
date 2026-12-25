@@ -1,0 +1,183 @@
+package runtime
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"agentflow/internal/domain"
+)
+
+func syntheticAppServer(results ...string) (*windowsAppServer, *bytes.Buffer) {
+	var in, out bytes.Buffer
+	for i, result := range results {
+		fmt.Fprintf(&out, "{\"id\":%d,\"result\":%s}\n", i+1, result)
+	}
+	return &windowsAppServer{send: json.NewEncoder(&in), scanner: bufio.NewScanner(&out)}, &in
+}
+
+func TestWindowsCodexCatalogSession(t *testing.T) {
+	const config = `{"config":{"cli_auth_credentials_store":"file","model_provider":"openai","chatgpt_base_url":"https://chatgpt.com/backend-api/"}}`
+	const identity = `{"account":{"type":"chatgpt","email":"hidden@example.test"},"userId":"user-a","requiresOpenaiAuth":true,"workspaceRouting":{"chatgptAccountId":"account-a","backendOrigin":"https://chatgpt.com"}}`
+	const page = `{"data":[{"model":"one","displayName":"hidden","supportedReasoningEfforts":[{"reasoningEffort":"high"},{"reasoningEffort":"unknown"}]},{"model":"legacy"},{"model":"internal","hidden":true}],"nextCursor":"seek"}`
+	const last = `{"data":[{"model":"two","supportedReasoningEfforts":[{"reasoningEffort":"low"}]}]}`
+	id := windowsAliases("user-a", "account-a")
+	a, requests := syntheticAppServer(config, identity, page, last, identity)
+	c, err := a.catalog(id)
+	if err != nil || !c.Valid() || len(c.Models) != 2 || c.Models[0].ID != "one" || c.Models[1].ID != "two" || !slices.Equal(*c.Models[0].DiscoveredReasoningEfforts, []string{"high"}) ||
+		!strings.Contains(requests.String(), `"cursor":"seek"`) || strings.Count(requests.String(), `"refreshToken":false`) != 2 || strings.Contains(requests.String(), "turn/") {
+		t.Fatal("missing live paged account discovery")
+	}
+	payload, _ := json.Marshal(c)
+	for _, private := range []string{"user-a", "account-a", "hidden", "unknown", "legacy", "@", "internal"} {
+		if strings.Contains(string(payload), private) {
+			t.Fatal("unexpected metadata reached the platform")
+		}
+	}
+	s := domain.WindowsCodexSelection{Identity: c.Identity, CLIVersion: c.Version, Model: "one", Effort: "high"}
+	if !c.Matches(s) {
+		t.Fatal("valid model rejected")
+	}
+	s.Effort = "low"
+	if c.Matches(s) {
+		t.Fatal("undiscovered effort accepted")
+	}
+	for name, results := range map[string][]string{
+		"keyring":         {strings.ReplaceAll(config, "file", "keyring")},
+		"external":        {strings.ReplaceAll(config, "\"openai\"", "\"other\"")},
+		"no-provider":     {strings.ReplaceAll(config, "\"openai\"", "\"\""), identity, page, last, identity},
+		"external-url":    {strings.ReplaceAll(config, "chatgpt.com", "example.test")},
+		"api-key":         {config, strings.ReplaceAll(identity, "\"chatgpt\"", "\"apiKey\"")},
+		"workspace":       {config, strings.ReplaceAll(identity, "account-a", "account-b")},
+		"missing-account": {config, `{"account":null}`},
+		"switch":          {config, identity, page, last, strings.ReplaceAll(identity, "user-a", "user-b")},
+		"cycle":           {config, identity, page, page},
+		"empty":           {config, identity, `{"data":[]}`, identity},
+		"no-efforts":      {config, identity, `{"data":[{"model":"one"}]}`, identity},
+		"default":         {config, identity, strings.ReplaceAll(last, "two", "default"), identity},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a, _ := syntheticAppServer(results...)
+			if c, err := a.catalog(id); err == nil || c.Valid() {
+				t.Fatal("accepted invalid login or catalog")
+			}
+		})
+	}
+}
+
+func TestWindowsCodexPrivateLease(t *testing.T) {
+	source, original, renewed := managedLoginFixture(t, "codex")
+	t.Setenv("CODEX_HOME", filepath.Dir(source.path))
+	t.Setenv("OPENAI_API_KEY", "")
+	s := WindowsCodex{home: HostAgentCLIHome(t.TempDir()), command: CommandSpec{Provider: "codex"}, selection: domain.WindowsCodexSelection{Identity: windowsAliases("user-a", "account-a")}}
+	manager := &runnerLoginManager{stateDir: t.TempDir(), refresh: func(context.Context, string, []byte) ([]byte, error) { return renewed, nil }}
+	cleanup, err := s.stageLogin(t.Context(), manager)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease := s.command.runnerLogin
+	if lease == nil || lease.closed.Load() {
+		t.Fatal("missing active local login lease")
+	}
+	private := filepath.Join(s.home.Path(), ".codex", "auth.json")
+	raw, err := os.ReadFile(private)
+	if err != nil || bytes.Equal(raw, original) || bytes.Contains(raw, []byte("host-refresh")) || !bytes.Contains(raw, []byte(lease.id)) ||
+		s.command.environment[runnerLoginLeaseEnv] != "" || !strings.HasPrefix(s.command.environment["CODEX_REFRESH_TOKEN_URL_OVERRIDE"], "http://127.0.0.1:") {
+		t.Fatal("unexpected credential staging")
+	}
+	if err := os.WriteFile(private, []byte(`{"OPENAI_API_KEY":"synthetic"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if cleanup() != nil || !lease.closed.Load() || s.command.runnerLogin != nil {
+		t.Fatal("lease cleanup failed")
+	}
+	if _, alive := runnerLoginLeases.Load(lease.id); alive {
+		t.Fatal("stale renewal endpoint")
+	}
+	if _, err := os.Stat(private); !os.IsNotExist(err) {
+		t.Fatal("private login not removed")
+	}
+	if current, err := source.read(); err != nil || !bytes.Equal(current.raw, original) {
+		t.Fatal("private change reached host")
+	}
+	if !WindowsCodexLoginCurrent(s.selection.Identity) {
+		t.Fatal("same login no longer recognized")
+	}
+	if err := os.WriteFile(source.path, bytes.ReplaceAll(original, []byte("account-a"), []byte("account-b")), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if WindowsCodexLoginCurrent(s.selection.Identity) {
+		t.Fatal("account switch ignored")
+	}
+	if cleanup, err := s.stageLogin(t.Context(), manager); err == nil || cleanup != nil {
+		t.Fatal("changed account staged")
+	}
+	for _, broken := range [][]byte{[]byte(`{"OPENAI_API_KEY":"synthetic"}`), bytes.ReplaceAll(original, []byte("chatgpt"), []byte("api_key")), bytes.ReplaceAll(original, []byte("host-refresh-0"), nil)} {
+		if err := os.WriteFile(source.path, broken, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if WindowsCodexLoginCurrent(s.selection.Identity) {
+			t.Fatal("incomplete, unmanaged or key login accepted")
+		}
+	}
+}
+
+func TestWindowsCodexLoginFileChanges(t *testing.T) {
+	for _, scenario := range []string{"logout", "switch", "logout-during-exchange", "switch-during-exchange"} {
+		t.Run(scenario, func(t *testing.T) {
+			source, original, renewed := managedLoginFixture(t, "codex")
+			other, replacement, _ := managedLoginForUser(t, "codex", "user-b")
+			detached := filepath.Join(filepath.Dir(source.path), "detached")
+			change := func() {
+				if err := os.Rename(source.path, detached); err != nil {
+					t.Fatal(err)
+				}
+				if strings.HasPrefix(scenario, "switch") {
+					if err := os.Rename(other.path, source.path); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			during := strings.HasSuffix(scenario, "during-exchange")
+			calls := 0
+			manager := &runnerLoginManager{stateDir: t.TempDir(), refresh: func(context.Context, string, []byte) ([]byte, error) {
+				calls++
+				if !during {
+					t.Fatal("attempted to refresh a different or deleted login")
+				}
+				change()
+				return renewed, nil
+			}}
+			stale, err := manager.current(t.Context(), source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !during {
+				change()
+			}
+			if _, err := manager.renew(t.Context(), source, stale); err == nil || during != (calls == 1) {
+				t.Fatal("continued a detached login")
+			}
+			// Include recovery of a rotation that was in progress.
+			restarted := &runnerLoginManager{stateDir: manager.stateDir}
+			_, _ = restarted.current(t.Context(), source)
+			if raw, err := os.ReadFile(detached); err != nil || !bytes.Equal(raw, original) {
+				t.Fatal("detached login overwritten")
+			}
+			if raw, err := os.ReadFile(source.path); strings.HasPrefix(scenario, "switch") {
+				if err != nil || !bytes.Equal(raw, replacement) {
+					t.Fatal("replacement login overwritten")
+				}
+			} else if !os.IsNotExist(err) {
+				t.Fatal("deleted login restored")
+			}
+		})
+	}
+}

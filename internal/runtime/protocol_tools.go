@@ -32,7 +32,7 @@ func tokenUsage(value any) domain.TokenUsage {
 		}
 		return 0
 	}
-	usage := domain.TokenUsage{InputTokens: first("input_tokens", "prompt_tokens", "inputTokens"), OutputTokens: first("output_tokens", "completion_tokens", "outputTokens"), CacheReadTokens: first("cache_read_input_tokens", "cached_input_tokens", "cache_read_tokens"), CacheWriteTokens: first("cache_creation_input_tokens", "cache_write_tokens"), ReasoningTokens: first("reasoning_tokens"), ContextWindow: first("context_window", "contextWindow")}
+	usage := domain.TokenUsage{InputTokens: first("input_tokens", "prompt_tokens", "inputTokens"), OutputTokens: first("output_tokens", "completion_tokens", "outputTokens"), CacheReadTokens: first("cache_read_input_tokens", "cached_input_tokens", "cache_read_tokens"), CacheWriteTokens: first("cache_creation_input_tokens", "cache_write_tokens", "cache_write_input_tokens"), ReasoningTokens: first("reasoning_tokens", "reasoning_output_tokens"), ContextWindow: first("context_window", "contextWindow")}
 	// 适配器显式上报成本（即使为 0）标记 reported，用于区分"真实零成本"与"成本未识别"。
 	if _, ok := v["total_cost_usd"]; ok {
 		usage.CostUSD = float64Value(v["total_cost_usd"])

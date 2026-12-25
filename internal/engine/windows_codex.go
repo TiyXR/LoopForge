@@ -50,6 +50,7 @@ func (e *Engine) selectWindowsCodex(wf domain.WorkflowDefinition, ec *domain.Tel
 		return apperr.New(apperr.Conflict, "所选 Codex 角色不可用")
 	}
 	selection := &domain.WindowsCodexSelection{
+		Identity: r.Runtimes[0].WindowsIdentity,
 		RunnerID: r.ID, ProjectID: wf.ProjectID, OwnerUserID: r.OwnerUserID, CLIVersion: r.Runtimes[0].Version,
 		NodeID: n.ID, AgentID: n.AgentID, AgentVersion: role.Version, Model: role.Model, Effort: role.Effort,
 		GateResultPath: gateResultPath(n.ID, 1),

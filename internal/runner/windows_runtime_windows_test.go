@@ -39,6 +39,7 @@ func TestWindowsCodexRuntimeLifecycle(t *testing.T) {
 	}
 	// Fixture only; never send this capability to a real platform.
 	d.runtimes[0].Version = "0.179.0"
+	d.runtimes[0].WindowsIdentity = domain.WindowsCodexIdentity{AccountAlias: "111111111111111111111111", WorkspaceAlias: "222222222222222222222222"}
 	d.runtimes[0].Status = domain.RuntimeStatusOnline
 	d.runtimes[0].Capabilities = []string{domain.RuntimeCapabilityWindowsCodex}
 	controlDone := make(chan struct{})
@@ -173,6 +174,7 @@ func TestWindowsCodexRuntimeLifecycle(t *testing.T) {
 func boundWindowsTask(runnerID, runID string) domain.RunnerTask {
 	const gate = ".agentflow/gate-results/read/attempt-1.json"
 	selected := &domain.WindowsCodexSelection{RunnerID: runnerID, OwnerUserID: 1, ProjectID: "fixture", NodeID: "read", AgentID: "reader", AgentVersion: 1, CLIVersion: "0.179.0", Model: "synthetic", Effort: "high", GateResultPath: gate}
+	selected.Identity = domain.WindowsCodexIdentity{AccountAlias: "111111111111111111111111", WorkspaceAlias: "222222222222222222222222"}
 	until := time.Now().Add(time.Minute)
 	return domain.RunnerTask{
 		ID: "rt-" + runID, RunnerID: runnerID, RunID: runID, NodeID: "read", Provider: "codex", Prompt: "synthetic fixture",

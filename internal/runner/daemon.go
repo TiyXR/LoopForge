@@ -42,6 +42,7 @@ type Daemon struct {
 	mu                   sync.Mutex
 	state                daemonState
 	runtimes             []domain.RunnerRuntime
+	windowsCodexMu       sync.Mutex
 	running              int32
 	runLimit             atomic.Pointer[int] // nil for platform runners and older servers
 	awaitingRunLimit     atomic.Bool         // a restored session has no registration response
@@ -425,6 +426,10 @@ func (d *Daemon) refreshRuntimes(ctx context.Context) {
 		}
 	}
 	d.mu.Lock()
+	if windowsRunner && len(runtimes) == 1 && len(d.runtimes) == 1 && d.runtimes[0].WindowsCatalogReady() &&
+		strings.EqualFold(runtimes[0].BinaryPath, d.runtimes[0].BinaryPath) && runtime.WindowsCodexLoginCurrent(d.runtimes[0].WindowsIdentity) {
+		runtimes[0] = d.runtimes[0]
+	}
 	d.runtimes = runtimes
 	d.mu.Unlock()
 }

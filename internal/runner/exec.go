@@ -66,13 +66,20 @@ func (d *Daemon) executeSandboxProcess(ctx context.Context, task domain.RunnerTa
 	}
 	done := make(chan outcome, 1)
 	windowsCodex := windowsRunner && task.Invocation != nil && task.Invocation.WindowsCodex != nil
+	var windowsExit *int
 	sink := func(event domain.TelemetryEvent) {
 		if windowsCodex {
 			// Keep command arguments, raw CLI output and private paths local.
-			// Only report lifecycle fields from the native process wrapper.
+			// Only native lifecycle events and the typed, locally verified
+			// Codex events are eligible for the runner connection.
 			batcher.touchActivity()
 			switch event.Name {
-			case "process.started", "process.finished":
+			case "process.started", "process.finished", "agent.initialized", "codex.material.read", "usage.final", "model.error", "agent.completed":
+				if event.Name == "process.finished" {
+					if code, ok := event.Attributes["exitCode"].(int); ok {
+						windowsExit = &code
+					}
+				}
 				event.Message = event.Name
 				batcher.addObservation(event)
 			}
@@ -115,7 +122,7 @@ func (d *Daemon) executeSandboxProcess(ctx context.Context, task domain.RunnerTa
 			stoppedAfterDrain = true
 			cancel()
 		case completed := <-done:
-			if windowsCodex {
+			if _, native := sandbox.(*flowruntime.WindowsCodex); windowsCodex && (!native || completed.err != nil) {
 				completed.output = ""
 			}
 			err := batcher.protocolProcessError(completed.err, stoppedAfterDrain)
@@ -149,7 +156,10 @@ func (d *Daemon) executeSandboxProcess(ctx context.Context, task domain.RunnerTa
 				result.errMsg = err.Error()
 				result.recoveryState = runnerErrorRecoveryState(err)
 				if windowsCodex {
-					result.errMsg = "Windows Codex CLI 或 MXC 只读沙箱检查失败"
+					result.errMsg = flowruntime.WindowsCodexError(err)
+					if windowsExit != nil {
+						result.exitCode = *windowsExit
+					}
 				}
 			} else {
 				result.status = domain.RunnerTaskSuccess

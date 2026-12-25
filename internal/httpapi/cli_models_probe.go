@@ -23,7 +23,8 @@ import (
 )
 
 type cliModelProbeResult struct {
-	Models []domain.CLIModel `json:"models"`
+	WindowsIdentity domain.WindowsCodexIdentity `json:"windowsIdentity,omitzero"`
+	Models          []domain.CLIModel           `json:"models"`
 	// Source identifies the service or CLI that published the catalog.
 	Source string `json:"source,omitempty"`
 	// Connected means the provider answered a live model request.

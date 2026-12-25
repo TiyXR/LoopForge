@@ -21,9 +21,10 @@ type WindowsCodex struct {
 	home                  AgentCLIHome
 	lock                  *os.File
 	command               CommandSpec
+	selection             domain.WindowsCodexSelection
 }
 
-const windowsCodexVersion = "0.179.0"
+const windowsCodexVersion = domain.WindowsCodexVersion
 const windowsCodexProfile = "loopforge-read"
 
 // Use the same CLI overrides for the probe, Gate and subsequent exec.
@@ -154,6 +155,7 @@ func (s *WindowsCodex) Prepare(r *ExecutorRunner, task domain.RunnerTask) (Comma
 	cmd.environment = nil
 	cmd = cmd.WithPrivateHomeDir(s.home.Path())
 	s.command = cmd
+	s.selection = *inv.WindowsCodex
 	s.command.Argv = slices.Clone(cmd.Argv)
 	return cmd, nil
 }
@@ -177,8 +179,8 @@ func (s *WindowsCodex) cli(ctx context.Context, args ...string) *exec.Cmd {
 	return cmd
 }
 
-// Exec currently runs only the bounded readiness check. Dispatch remains
-// disabled until the local account and model binding have been verified.
+// An empty material binding is the no-model MXC probe only. Catalog-only
+// machines cannot open an invocation or claim a LOOP.
 func (s *WindowsCodex) Exec(ctx context.Context, command CommandSpec, sink EventSink) (string, error) {
 	if s.lock == nil || len(s.command.Argv) == 0 || command.Provider != "codex" || !slices.Equal(s.command.Argv, command.Argv) || command.WorkingDir != "" {
 		return "", errors.ErrUnsupported
@@ -189,5 +191,11 @@ func (s *WindowsCodex) Exec(ctx context.Context, command CommandSpec, sink Event
 	if err != nil || strings.TrimSpace(version) != "codex-cli "+windowsCodexVersion {
 		return "", errors.New("Windows Codex CLI 版本检查失败")
 	}
-	return "", s.checkIsolation(probe, sink)
+	if err := s.checkIsolation(probe, sink); err != nil {
+		return "", err
+	}
+	if s.selection.MaterialPath == "" && s.selection.MaterialSHA256 == "" {
+		return "", nil
+	}
+	return s.runTurn(ctx, sink)
 }

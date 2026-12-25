@@ -70,6 +70,7 @@ type RunnerWorkspaceRequest struct {
 	WorkspaceRootOwnerID int64                     `json:"workspaceRootOwnerId,omitempty"`
 	Maintenance          *RunnerMaintenanceRequest `json:"maintenance,omitempty"`
 	ModelProvider        string                    `json:"modelProvider,omitempty"`
+	ModelOwnerID         int64                     `json:"modelOwnerId,omitempty"`
 	SSHHostKeyAddress    string                    `json:"sshHostKeyAddress,omitempty"`
 	// SSHHostKeyOwnerID accompanies probes across platform handover. The
 	// control hub checks it against the socket and clears it before sending.
@@ -192,7 +193,7 @@ func (r RunnerWorkspaceRequest) IsFileOperation() bool {
 // CancelWithCaller marks synchronous requests that stop when their caller
 // leaves. Conversation processes have their own stop protocol.
 func (r RunnerWorkspaceRequest) CancelWithCaller() bool {
-	return r.IsFileOperation() || r.IsBrowserPreview() || IsCancelableRunnerWorkspaceOperation(r.Operation)
+	return r.IsFileOperation() || r.IsBrowserPreview() || IsCancelableRunnerWorkspaceOperation(r.Operation) || r.WindowsCodexProbe()
 }
 
 // IsCancelableRunnerWorkspaceOperation identifies operations that always

@@ -115,6 +115,12 @@ func (d *Daemon) handleRunnerWorkspaceBrowser(ctx context.Context, request domai
 }
 
 func (d *Daemon) readRunnerWorkspace(ctx context.Context, request domain.RunnerWorkspaceRequest) domain.RunnerWorkspaceResponse {
+	if windowsRunner {
+		if !request.WindowsCodexProbe() {
+			return domain.RunnerWorkspaceResponse{Status: http.StatusConflict, Error: domain.WindowsWorkspaceUnavailable}
+		}
+		return d.windowsCodexModels(ctx)
+	}
 	d.updateMu.RLock()
 	defer d.updateMu.RUnlock()
 	if d.updateReady.Load() {

@@ -11,14 +11,21 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
 
 func managedLoginFixture(t *testing.T, provider string) (runnerLoginSource, []byte, []byte) {
+	t.Helper()
+	return managedLoginForUser(t, provider, "user-a")
+}
+
+func managedLoginForUser(t *testing.T, provider, user string) (runnerLoginSource, []byte, []byte) {
 	t.Helper()
 	root := t.TempDir()
 	jwt := func(user string, generation int) string {
@@ -30,7 +37,7 @@ func managedLoginFixture(t *testing.T, provider string) (runnerLoginSource, []by
 		var doc any
 		if provider == "codex" {
 			doc = map[string]any{"auth_mode": "chatgpt", "tokens": map[string]string{
-				"id_token": jwt("user-a", generation), "account_id": "account-a", "access_token": jwt("user-a", generation), "refresh_token": fmt.Sprintf("host-refresh-%d", generation)}}
+				"id_token": jwt(user, generation), "account_id": "account-a", "access_token": jwt(user, generation), "refresh_token": fmt.Sprintf("host-refresh-%d", generation)}}
 		} else {
 			doc = map[string]any{"claudeAiOauth": map[string]any{"accessToken": fmt.Sprintf("claude-access-%d", generation),
 				"refreshToken": fmt.Sprintf("host-refresh-%d", generation), "expiresAt": time.Now().Add(time.Hour).UnixMilli(), "subscriptionType": "test"}}
@@ -447,6 +454,9 @@ func TestRunnerLoginSourceAliasChanges(t *testing.T) {
 			login, _ := runnerLoginSpec("codex")
 			alias := filepath.Join(config, login.file)
 			if err := os.Symlink(target.path, alias); err != nil {
+				if goruntime.GOOS == "windows" && errors.Is(err, syscall.Errno(1314)) {
+					t.Skip("file symlink privilege unavailable (Win32 1314)")
+				}
 				t.Fatal(err)
 			}
 			source := fileRunnerLoginSource(login, config)

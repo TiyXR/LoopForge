@@ -229,6 +229,15 @@ func (h *runnersHandlers) runners(c *gin.Context) {
 	user, signedIn := h.requestUser(c.Request, true)
 	if !mine && projectID == "" && (!signedIn || h.isPlatformAdmin(c.Request)) {
 		list := domain.PublicRunners(h.repo.Runners())
+		for i := range list {
+			if list[i].IsWindows() {
+				var viewer int64
+				if signedIn {
+					viewer = user.ID
+				}
+				list[i] = runnerViewForUser(list[i], viewer)
+			}
+		}
 		if !signedIn {
 			for i := range list {
 				list[i].SharedProjectIDs = nil
@@ -271,6 +280,12 @@ func (h *runnersHandlers) runners(c *gin.Context) {
 func runnerViewForUser(runner domain.Runner, userID int64) domain.Runner {
 	runner = domain.PublicRunner(runner)
 	if userID > 0 && runner.OwnerUserID == userID {
+		if runner.IsWindows() {
+			if !runner.CanProbeWindowsCodex() || !runner.Runtimes[0].WindowsCatalogReady() {
+				runner.LoginModels = nil
+			}
+			return runner
+		}
 		for provider, models := range runner.LoginModels {
 			runner.LoginModels[provider] = runnerLoginModelsWithEfforts(provider, models)
 		}
@@ -280,6 +295,7 @@ func runnerViewForUser(runner domain.Runner, userID int64) domain.Runner {
 	runner.LoginModels = nil
 	runner.Labels = nil
 	for i := range runner.Runtimes {
+		runner.Runtimes[i].WindowsIdentity = domain.WindowsCodexIdentity{}
 		runner.Runtimes[i].BinaryPath = ""
 		runner.Runtimes[i].AuthMode = domain.RuntimeAuthPersonal
 	}
@@ -661,7 +677,7 @@ func (h *runnersHandlers) runnerRuntimeStatus(c *gin.Context) {
 	}
 	now := time.Now().UTC()
 	if runner.IsWindows() && (input.Provider != "codex" || input.AuthMode != "" && input.AuthMode != domain.RuntimeAuthLocal ||
-		input.Status == domain.RuntimeStatusOnline && (len(runner.Runtimes) != 1 || len(runner.Runtimes[0].Capabilities) == 0)) {
+		input.Status == domain.RuntimeStatusOnline && (len(runner.Runtimes) != 1 || runner.Runtimes[0].Status == domain.RuntimeStatusOffline)) {
 		c.JSON(http.StatusConflict, gin.H{"error": "Windows 仅支持已验证的 Codex 本机账号登录"})
 		return
 	}
@@ -950,7 +966,8 @@ func (h *runnersHandlers) runnerRegister(c *gin.Context) {
 }
 
 // Discovery can report an offline Codex installation without promising
-// execution. The verified capability is the only supported online report.
+// execution. There is no frozen material source yet, so even a daemon
+// claiming the LOOP capability may only register after dropping it.
 func validWindowsReport(version string, runtimes []domain.RunnerRuntime, native bool) bool {
 	if version != domain.RunnerVersionWindowsCodex || native || len(runtimes) > 1 {
 		return false
@@ -959,8 +976,8 @@ func validWindowsReport(version string, runtimes []domain.RunnerRuntime, native 
 		return true
 	}
 	rt := runtimes[0]
-	return rt.WindowsCodexReady() || rt.Provider == "codex" && rt.Status == domain.RuntimeStatusOffline &&
-		rt.AuthMode == domain.RuntimeAuthLocal && len(rt.Capabilities) == 0
+	return strings.EqualFold(rt.BinaryPath, "codex.exe") && (rt.WindowsCatalogReady() && rt.Capabilities[0] == domain.RuntimeCapabilityWindowsCatalog || rt.Provider == "codex" && rt.Status == domain.RuntimeStatusOffline &&
+		rt.AuthMode == domain.RuntimeAuthLocal && len(rt.Capabilities) == 0 && rt.WindowsIdentity == (domain.WindowsCodexIdentity{}) && rt.Version == "")
 }
 
 func normalizeRunnerRuntimes(reported, existing []domain.RunnerRuntime) []domain.RunnerRuntime {

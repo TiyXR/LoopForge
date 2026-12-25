@@ -176,7 +176,7 @@ func (d *Daemon) readControls(daemonCtx context.Context, conn *websocket.Conn) e
 			continue
 		}
 		if message.Type == "workspace.request" && message.WorkspaceRequest != nil {
-			if windowsRunner {
+			if windowsRunner && !message.WorkspaceRequest.WindowsCodexProbe() {
 				response := domain.RunnerWorkspaceResponse{Status: http.StatusConflict, Error: domain.WindowsWorkspaceUnavailable}
 				if err := writeMessage(controlMessage{Type: "workspace.response", RequestID: message.RequestID, WorkspaceResponse: &response}); err != nil {
 					_ = conn.Close()
