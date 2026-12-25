@@ -41,20 +41,52 @@ function openRunModal(workflowId,{dependenciesOnly=false,projectId=state.project
   syncRunModalPreflight();
   setTimeout(()=>(dependenciesOnly?$('#runModal .modal-close'):$('#runInput'))?.focus(),0);
 }
-function windowsCodexSelectionHTML(s){
+function windowsCodexSelectionHTML(s,run){
   const label=lfT('机主确认的选择','Owner selection');
   const fields=[
-    [lfT('项目 · LOOP · 节点','Project · LOOP · step'),`${s.projectId} · ${s.workflowId} #${s.workflowRevision} · ${s.nodeId}`],
+    [lfT('项目 · LOOP','Project · LOOP'),`${s.projectId} · ${s.workflowId} #${s.workflowRevision}`],
     [lfT('执行机器 · 机主','Machine · owner'),`${s.runnerId} · #${s.ownerUserId}`],
     [lfT('本机账号 · 工作区别名','Local account · workspace alias'),`${s.identity.accountAlias} · ${s.identity.workspaceAlias}`],
     ['Runner · Codex CLI',`${s.runnerVersion} · ${s.cliVersion} · ${s.authMode}`],
-    [lfT('模型 · 推理档位','Model · reasoning effort'),`${s.model} · ${s.effort}`],
-    [lfT('只读沙箱 · 角色','Read-only sandbox · role'),`${s.sandboxProfileId} (native) · ${s.agentId} v${s.agentVersion}`],
-    [lfT('角色说明摘要','Role prompt digest'),s.agentPromptHash],
-    [lfT('内置 Gate','Built-in Gate'),s.gateResultPath],
-    [lfT('材料 · SHA-256','Material · SHA-256'),`${s.materialPath} · ${s.materialSHA256||'—'}`]
+    [lfT('模型 · 推理档位','Model · reasoning effort'),`${s.model} · ${s.effort}`]
   ];
-  return `<dl class="windows-codex-selection" aria-label="${label}">${fields.map(([key,value])=>`<dt>${key}</dt><dd data-i18n-skip>${escapeHTML(value)}</dd>`).join('')}</dl>`;
+  if(s.roleSetSHA256){
+    const names={requirements:lfT('需求分析','Requirements'),design:lfT('设计','Design'),development:lfT('开发','Development'),review:lfT('独立评审','Review'),test:lfT('测试','Test')};
+    fields.push(
+      [lfT('简报仓库 · 任务分支','Repository · task branch'),`${s.repositoryId} · ${s.taskBranch}`],
+      [lfT('服务 · 基线','Service · baseline'),`${s.service} · ${s.baselineSha}`],
+      [lfT('原生沙箱','Native sandbox'),s.sandboxProfileId],
+      [lfT('角色集 SHA-256','Role set SHA-256'),s.roleSetSHA256]
+    );
+    for(const role of s.roles||[])fields.push([names[role.key]||role.key,`${role.agentId} v${role.agentVersion} · ${role.nodeId}`,role.nodeId]);
+  }else{
+    fields.push(
+      [lfT('节点 · 只读沙箱 · 角色','Step · read-only sandbox · role'),`${s.nodeId} · ${s.sandboxProfileId} (native) · ${s.agentId} v${s.agentVersion}`],
+      [lfT('角色说明摘要','Role prompt digest'),s.agentPromptHash],
+      [lfT('内置 Gate','Built-in Gate'),s.gateResultPath],
+      [lfT('材料 · SHA-256','Material · SHA-256'),`${s.materialPath} · ${s.materialSHA256||'—'}`]
+    );
+  }
+  return `<dl class="windows-codex-selection" aria-label="${label}">${fields.map(([key,value,id])=>
+    `<dt>${escapeHTML(key)}</dt><dd data-i18n-skip>${escapeHTML(value)}${run&&id?`<span data-windows-role-result="${escapeHTML(id)}">${escapeHTML(windowsRoleResult(run,id))}</span>`:''}</dd>`).join('')}</dl>`;
+}
+function windowsRoleResult(run,nodeId){
+  const node=runNodeForDisplay(run,run.nodes?.[nodeId]);
+  const attempt=node.attempt?lfT(`第 ${node.attempt} 次`,`Attempt ${node.attempt}`):'';
+  return ' · '+[attempt,runStepStatusText(node),node.gateResult?.decision&&`Gate ${node.gateResult.decision}`].filter(Boolean).join(' · ');
+}
+function windowsMaterialEntryHTML(s){
+  return `<h3>${lfT('Windows 单次只读运行','Single read-only Windows run')}</h3>
+    <p class="modal-hint">${lfT('按角色指定的相对路径将文件放入机主的 base/materials 目录，输入原文件的 SHA-256。领取后会核对文件内容。','Place the file under the owner’s base/materials directory at the path set on the role. Enter its SHA-256. The runner checks the file after claiming the task.')}</p>
+    <label class="modal-label" for="windowsMaterialSHA256" data-i18n-skip>${escapeHTML(s.materialPath)}</label>
+    <div class="windows-material-entry"><input class="input" id="windowsMaterialSHA256" autocomplete="off" spellcheck="false" placeholder="SHA-256" value="${escapeHTML(s.materialSHA256||'')}">
+      <button type="button" class="button ghost" id="windowsCheckMaterial">${lfT('重新预检','Check again')}</button></div>`;
+}
+function windowsCodexSelectionCurrent(s){
+  if(!s.ownerUserId||s.ownerUserId!==state.currentUser?.id||s.workflowId!==$('#runWorkflowChoice').value||s.projectId!==state.runModalProjectId)return false;
+  if(s.roleSetSHA256)return s.runnerVersion==='0.13.11'&&s.roles?.length===5&&s.repositoryId&&s.taskBranch&&s.service&&s.baselineSha&&
+    !s.materialPath&&!s.materialSHA256&&/^[a-f0-9]{64}$/.test(s.roleSetSHA256);
+  return !$('#runRepositoryChoice').value&&!!s.materialPath&&!!s.materialSHA256&&s.materialSHA256===$('#windowsMaterialSHA256')?.value.trim().toLowerCase();
 }
 function reviewWindowsCodex(s,ready){
   const host=$('#windowsCodexReview'),start=$('#confirmRun');
@@ -62,15 +94,27 @@ function reviewWindowsCodex(s,ready){
   $('#runModalTaskFields').hidden=true;
   state.runModalKnowledgeRefs=null;
   host.hidden=false;
-  host.innerHTML=`<h3>${lfT('Windows 单次只读运行','Single read-only Windows run')}</h3>
-    <p class="modal-hint">${lfT('将文件放在本机任务工作区根目录，输入原文件的 SHA-256。执行机器领取后会核对文件内容。','Place the file under the local task workspace root. Enter its SHA-256. The machine checks the file after claiming the task.')}</p>
-    <label class="modal-label" for="windowsMaterialSHA256" data-i18n-skip>${escapeHTML(s.materialPath)}</label>
-    <div class="windows-material-entry"><input class="input" id="windowsMaterialSHA256" autocomplete="off" spellcheck="false" placeholder="SHA-256" value="${escapeHTML(s.materialSHA256||'')}">
-      <button type="button" class="button ghost" id="windowsCheckMaterial">${lfT('重新预检','Check again')}</button></div>
-    ${windowsCodexSelectionHTML(s)}
-    <label class="toggle-row"><input type="checkbox" id="windowsConfirmSelection" ${ready?'':'disabled'}>
-      <span>${lfT('我已核对以上选择。只运行一次，失败即停，不会补跑。','I reviewed these settings. Run once and stop on failure without retrying.')}</span></label>`;
-  const digest=$('#windowsMaterialSHA256'),check=$('#windowsCheckMaterial'),confirm=$('#windowsConfirmSelection');
+  if(!s.ownerUserId||s.ownerUserId!==state.currentUser?.id){
+    host.textContent=lfT('请由机主重新预检。','Ask the owner to check again.');
+    return;
+  }
+  const roles=!!s.roleSetSHA256;
+  if(roles)$('#runModalRepositoryFields').hidden=true;
+  const title=roles?`<h3>${lfT('Windows 五角色运行','Windows five-role run')}</h3>
+    <p class="modal-hint">${lfT('只使用已发布简报中的仓库和任务分支。开发节点可修改获准文件。','Use the repository and task branch in the published brief. The development step can edit approved files.')}</p>`:windowsMaterialEntryHTML(s);
+  const consent=roles?lfT('我已核对五个角色及版本、仓库、分支和基线，确认启动本次运行。','I reviewed the five roles and versions, repository, branch and baseline and confirm this run.'):
+    lfT('我已核对以上选择。只运行一次，失败即停，不会补跑。','I reviewed these settings. Run once and stop on failure without retrying.');
+  host.innerHTML=`${title}${windowsCodexSelectionHTML(s)}
+    <label class="toggle-row"><input type="checkbox" id="windowsConfirmSelection" disabled><span>${consent}</span></label>`;
+  const confirm=$('#windowsConfirmSelection');
+  confirm.disabled=!ready||!windowsCodexSelectionCurrent(s);
+  confirm.onchange=()=>{
+    const valid=ready&&confirm.checked&&!confirm.disabled&&windowsCodexSelectionCurrent(s);
+    state.windowsCodexSelection=valid?s:null;
+    start.disabled=!valid||start.getAttribute('aria-busy')==='true';
+  };
+  if(roles)return;
+  const digest=$('#windowsMaterialSHA256'),check=$('#windowsCheckMaterial');
   const value=()=>digest.value.trim().toLowerCase();
   const canCheck=()=>/^[0-9a-f]{64}$/.test(value());
   check.disabled=!canCheck();
@@ -81,11 +125,6 @@ function reviewWindowsCodex(s,ready){
     check.disabled=!canCheck();
   };
   check.onclick=()=>{if(canCheck())syncRunModalPreflight(value())};
-  confirm.onchange=()=>{
-    const valid=ready&&confirm.checked&&!confirm.disabled&&s.materialSHA256===value()&&s.ownerUserId===state.currentUser?.id;
-    state.windowsCodexSelection=valid?s:null;
-    start.disabled=!valid||start.getAttribute('aria-busy')==='true';
-  };
 }
 function syncRunModalPreflight(materialSHA256){
   const workflowId=$('#runWorkflowChoice').value,repositoryId=$('#runRepositoryChoice').value;
@@ -95,6 +134,7 @@ function syncRunModalPreflight(materialSHA256){
   state.windowsCodexSelection=null;
   const review=$('#windowsCodexReview');
   if(review){review.hidden=true;review.replaceChildren()}
+  $('#runModalRepositoryFields').hidden=false;
   $('#runModalTaskFields').hidden=state.runModalDependenciesOnly||typeof materialSHA256==='string';
   button.disabled=true;
   if(!workflow){
@@ -288,16 +328,29 @@ function runnerAuthHTML(runtime,key,busy,shared){
 function windowsCodexOwner(r){
   return r?.os==='windows'&&r.ownerUserId>0&&r.ownerUserId===state.currentUser?.id;
 }
+function windowsCodexCapability(version){
+  if(version==='0.13.10')return 'windows_codex_loop_v1';
+  if(version==='0.13.11')return 'windows_codex_loop_v2';
+  return '';
+}
 function canProbeWindowsCodex(r){
-  const runtime=r?.runtimes?.[0];
-  return windowsCodexOwner(r)&&r.arch==='amd64'&&r.runnerVersion==='0.13.10'&&r.status==='online'&&
-    r.runtimes?.length===1&&runtime.provider==='codex'&&runtime.authMode==='local'&&runtime.status!=='disabled';
+  const rt=r?.runtimes?.[0],capability=windowsCodexCapability(r?.runnerVersion);
+  if(!windowsCodexOwner(r)||r.arch!=='amd64'||!capability||r.status!=='online'||r.runtimes?.length!==1||
+     rt.provider!=='codex'||rt.authMode!=='local')return false;
+  if(rt.status==='offline')return !rt.version&&!rt.capabilities?.length&&!rt.windowsIdentity?.accountAlias&&!rt.windowsIdentity?.workspaceAlias;
+  const alias=/^[0-9a-f]{24}$/i;
+  return rt.status==='online'&&rt.version==='0.179.0'&&rt.capabilities?.length===1&&rt.capabilities[0]===capability&&
+    alias.test(rt.windowsIdentity?.accountAlias)&&alias.test(rt.windowsIdentity?.workspaceAlias);
 }
 function windowsCodexReady(r){
-  if(!canProbeWindowsCodex(r))return false;
-  const rt=r.runtimes[0],alias=/^[0-9a-f]{24}$/i;
-  return rt.status==='online'&&rt.version==='0.179.0'&&rt.capabilities?.length===1&&rt.capabilities[0]==='windows_codex_loop_v1'&&
-    alias.test(rt.windowsIdentity?.accountAlias)&&alias.test(rt.windowsIdentity?.workspaceAlias);
+  return canProbeWindowsCodex(r)&&r.runtimes[0].status==='online';
+}
+async function workflowUsesWindowsRoles(workflow,projectId){
+  const nodes=workflow?.nodes,runnerId=nodes?.[0]?.executionRunnerId;
+  if(!projectId||!runnerId||nodes.length<2||!nodes.every(n=>n.executionRunnerId===runnerId))return false;
+  const cached=state.runnerProjectId===projectId&&state.runners?.find(r=>r.id===runnerId);
+  const machine=cached||(await api(`/api/runners?projectId=${encodeURIComponent(projectId)}`,{silent:true}))?.find(r=>r.id===runnerId);
+  return machine?.os==='windows'&&machine.runnerVersion==='0.13.11';
 }
 async function probeWindowsCodex(runner){
   if(!canProbeWindowsCodex(runner))return;
@@ -321,7 +374,9 @@ function runnerRuntimeHTML(runner,runtime,shared){
     const owner=!shared&&windowsCodexOwner(runner);
     const busy=runnerRuntimeTests.has(runner.id+'|codex');
     const ready=owner&&!busy&&windowsCodexReady(runner);
-    const status=ready?lfT('本机登录 · 仅限单次只读','Local login · one read-only run'):lfT('已发现，尚不可执行','Detected, execution unavailable');
+    const status=!ready?lfT('已发现，尚不可执行','Detected, execution unavailable'):
+      runner.runnerVersion==='0.13.11'?lfT('本机登录 · 支持多角色','Local login · multi-role workflows'):
+      lfT('本机登录 · 仅限单次只读','Local login · one read-only run');
     const canProbe=canProbeWindowsCodex(runner);
     return `<div class="runner-runtime-row windows-codex-runtime ${ready?'':'off'}">
       <span class="runner-runtime-label"><span class="runner-runtime-name"><b>${label}</b><small>${escapeHTML(runtime.version||runtime.binaryPath||'')}</small></span></span>
@@ -818,7 +873,7 @@ function runnerVersionAtLeast(have,want){
 }
 function runnerDefaultBlocker(r){
   if(r.status!=='online')return lfT('机器离线','Runner offline');
-  if(r.os==='windows')return lfT('Windows 个人机器仅支持在单节点 LOOP 中手动指定','Select this Windows machine manually in a single-node LOOP');
+  if(r.os==='windows')return lfT('Windows 个人机器须在 LOOP 中手动指定','Select this Windows machine manually in the LOOP');
   const min=state.minRunnerVersion||'';
   if(min&&!runnerVersionAtLeast(r.runnerVersion,min))return lfT(`执行机器版本 ${r.runnerVersion||'未知'} 过低，需升级至 ${min} 及以上`,`Runner version ${r.runnerVersion||'unknown'} is too old; upgrade to ${min} or later`);
   return '';

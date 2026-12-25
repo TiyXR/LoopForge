@@ -13,10 +13,10 @@ const selection = { projectId: 'one', workflowId: 'flow-1', workflowRevision: 2,
   gateResultPath: '.agentflow/gate-results/reader/attempt-1.json', cliVersion: '0.179.0',
   authMode: 'local', identity, model: 'live', effort: 'high' };
 
-async function setup(t) {
+async function setup(t, machine = runner) {
   const app = await loadApp();
   t.after(app.close);
-  app.router.get('/api/runners?projectId=one', [runner, {id:'linux',name:'Linux',os:'linux',canUseInProject:true,status:'online'}]);
+  app.router.get('/api/runners?projectId=one', [machine, {id:'linux',name:'Linux',os:'linux',canUseInProject:true,status:'online'}]);
   app.router.get(/^\/api\/executor-models/, ({ url }) => url.searchParams.get('runnerId') === 'windows'
     ? { codex: { configured: true, source: 'windows_login', models: [
       { id: 'live', efforts: [{ value: 'high', label: 'High' }] },
@@ -88,12 +88,25 @@ test('changing to Windows clears inherited settings and offers only exact model-
   await app.evaluate('persistAgent(document.querySelector("#agentForm"))');
   assert.equal(app.router.calls.filter(c => c.method === 'PUT' && c.path === '/api/agents').length, 0);
   get('#agentForm [name="shared"]').checked=false;
+  const path = '外部资料/批次 清单.csv';
+  const material = get('[name="windowsMaterialPath"]');
+  assert.equal(material.disabled, false);
+  assert.equal(material.value, '');
+  await app.evaluate('persistAgent(document.querySelector("#agentForm"))');
+  assert.equal(app.router.calls.filter(c => c.method === 'PUT' && c.path === '/api/agents').length, 0);
+  material.value = path;
+  app.evaluate(`state.agentDraft.prompt=${JSON.stringify(path+' submit_gate_result')}`);
   app.router.put('/api/agents', call => ({ status: 200, body: call.body }));
   await app.evaluate('persistAgent(document.querySelector("#agentForm"))');
   const saved = app.router.calls.find(c => c.method === 'PUT' && c.path === '/api/agents').body;
   assert.equal(saved.executionRunnerId, 'windows');
   assert.equal(saved.model, 'other');
   assert.equal(saved.effort, 'medium');
+  assert.equal(saved.windowsMaterialPath, path);
+  assert.equal(saved.windowsOutputSchema, undefined);
+  app.evaluate('openAgentWizard(state.data.agents[0],1,{loaded:true})');
+  await settle(4);
+  assert.equal(get('[name="windowsMaterialPath"]').value, path);
 });
 
 test('explicit Windows step selection pins one attempt, zero rework and stop on failure', async t => {
@@ -132,7 +145,7 @@ test('a saved Windows step unlocks the editor when the binding is cleared', asyn
   assert.equal(get('[data-fail="reject"]').disabled,false);
 });
 
-test('script, child LOOP and multi-step graphs exclude Windows', async t => {
+test('script, child LOOP and multi-step graphs exclude the v1 Windows runner', async t => {
   const { app, get }=await setup(t);
   app.evaluate("state.data.agents[0].executionRunnerId='windows'");
   for(const type of ['script','sop','agent']){
@@ -191,7 +204,7 @@ test('Windows run detail shows evidence and the blocker without recovery actions
   const detail=get('#runDetail');
   assert.match(detail.textContent,/synthetic blocker/);
   assert.match(detail.querySelector('.windows-codex-detail').textContent,/live · high/);
-  assert.equal(detail.querySelector('.node-rerun-row,[data-retry-node],[data-pause-run],[data-resume-run],[data-pass-node],[data-run-pane="eval"]'),null);
+  assert.equal(detail.querySelector('.node-rerun-row,[data-windows-retry],[data-retry-node],[data-pause-run],[data-resume-run],[data-pass-node],[data-run-pane="eval"]'),null);
   const evidence=app.evaluate(`telemetryItemHTML({name:'usage.final',category:'usage',model:'observed',attributes:{source:'account/usage/read',effort:'confirmed'}})`);
   assert.match(evidence,/observed · confirmed/);
   assert.match(evidence,/服务端已核实|Verified by the service/);
@@ -203,4 +216,235 @@ test('Windows run detail shows evidence and the blocker without recovery actions
   assert.doesNotMatch(evidence,/live · high/);
   const read=app.evaluate(`telemetryItemHTML({name:'codex.material.read',category:'tool',attributes:{pathMatched:true,exitCode:0,sha256:'fixture-digest'}})`);
   assert.match(read,/SHA-256 · fixture-digest/);
+});
+
+const rolesMachine = { ...runner, runnerVersion: '0.13.11',
+  runtimes: [{ ...runner.runtimes[0], capabilities: ['windows_codex_loop_v2'] }] };
+const roles = ['requirements', 'design', 'development', 'review', 'test'].map((key, i) => ({
+  key, nodeId: `step-${i}`, agentId: `private-${key}`, agentVersion: i + 4,
+}));
+const published = { ...selection, runnerVersion: rolesMachine.runnerVersion, nodeId: roles[0].nodeId,
+  agentId: roles[0].agentId, agentVersion: roles[0].agentVersion, roles, roleSetSHA256: 'd'.repeat(64),
+  repositoryId: 'brief-repository', taskBranch: 'feature/example', service: 'example-svc',
+  baselineSha: 'e'.repeat(40), model: 'gpt-6.3-astra', effort: 'high' };
+delete published.materialPath;
+
+async function setupRoles(t) {
+  const fixture = await setup(t, rolesMachine);
+  fixture.app.evaluate(`
+    state.data.projects[0].defaultRepositoryId='other';
+    state.data.repositories=[{id:'other',projectId:'one',name:'Project default'}];
+    const roleFixtures=${JSON.stringify(roles)};
+    state.data.agents=roleFixtures.map(r=>({id:r.agentId,name:r.key,projectId:'one',executionRunnerId:'windows',
+      executorId:'codex',model:'live',effort:'high',prompt:'Role instructions',version:88}));
+    state.workflow.nodes=roleFixtures.map(r=>({id:r.nodeId,name:r.key,type:'agent',agentId:r.agentId,
+      executionRunnerId:'windows',onFailure:'fail',maxAttempts:1,maxReworks:0}));
+    state.workflow.nodes[0].nodePrompt='{"goal":"Example"}';
+    state.workflow.edges=[{id:'req-design',source:'step-0',target:'step-1'}];
+    state.selectedNode='step-0';
+  `);
+  return fixture;
+}
+
+test('a Windows role keeps its imported schema verbatim and supports a multi-step brief', async t => {
+  const { app, get } = await setupRoles(t);
+  const schema = '{\n  "type": "object", "properties": {}\n}';
+  app.router.put('/api/agents', call => ({ status: 200, body: call.body }));
+  app.evaluate(`state.data.agents[0].windowsOutputSchema=${JSON.stringify(schema)};
+    openAgentWizard(state.data.agents[0],1,{loaded:true})`);
+  await settle(4);
+  assert.ok(get('[name="windowsMaterialPath"]').disabled);
+  await app.evaluate('persistAgent(document.querySelector("#agentForm"))');
+  const saved = app.router.calls.find(c => c.method === 'PUT' && c.path === '/api/agents').body;
+  assert.equal(saved.windowsOutputSchema, schema);
+  assert.equal(saved.windowsMaterialPath, undefined);
+  app.evaluate('state.workflow.nodes[0].executionRunnerId="";renderProperties()');
+  await settle(4);
+  assert.ok(get('#flowExecutionRunner option[value="windows"]'));
+});
+
+test('Windows roles omit the default repository and submit one reviewed choice without free input', async t => {
+  const { app, get } = await setupRoles(t);
+  app.router.post('/api/runs/preflight', { workflowId: 'flow-1', target: 'runner', windowsCodex: published, repositories: [] });
+  app.router.post('/api/runs', { status: 409, body: { error: 'binding changed' } });
+  app.evaluate("openRunModal('flow-1',{projectId:'one'})");
+  await settle(5);
+  const request = app.router.calls.find(c => c.path === '/api/runs/preflight');
+  assert.deepEqual(request.body, { projectId: 'one', workflowId: 'flow-1' });
+  assert.equal(get('#runModalRepositoryFields').hidden, true);
+  assert.equal(get('#runModalTaskFields').hidden, true);
+  assert.equal(get('#windowsMaterialSHA256'), null);
+  assert.doesNotMatch(get('#runWorkflowReadiness').textContent, /无绑定仓库|No repository bound/);
+  const review = get('#windowsCodexReview').textContent;
+  for (const field of ['repositoryId','service','taskBranch','baselineSha','roleSetSHA256']) assert.ok(review.includes(published[field]));
+  for (const role of roles) assert.ok(review.includes(`${role.agentId} v${role.agentVersion}`));
+  const start = get('#confirmRun');
+  assert.equal(start.disabled, true);
+  get('#windowsConfirmSelection').click();
+  assert.equal(start.disabled, false);
+  get('#runInput').value='stale input';
+  app.evaluate("state.runModalKnowledgeRefs=['stale']");
+  start.click();
+  start.click();
+  await settle(5);
+  const posts = app.router.calls.filter(c => c.path === '/api/runs' && c.method === 'POST');
+  assert.equal(posts.length, 1);
+  assert.deepEqual(posts[0].body, { projectId: 'one', workflowId: 'flow-1', windowsCodex: published });
+  assert.equal(start.disabled, true);
+  assert.equal(get('#windowsConfirmSelection').disabled, true);
+});
+
+test('switching away from a Windows preflight ignores late results and preserves the normal project repository', async t => {
+  const { app, get, set } = await setupRoles(t);
+  const pending = Promise.withResolvers();
+  app.router.post('/api/runs/preflight', ({ body }) => body.workflowId === 'flow-1'
+    ? pending.promise : { workflowId: 'normal', target: 'cloud', repositories: ['other'] });
+  app.evaluate(`state.data.workflows.push({id:'normal',projectId:'one',name:'Normal',revision:1,enabled:true,status:'published',nodes:[],edges:[]});
+    openRunModal('flow-1',{projectId:'one'})`);
+  await settle(5);
+  set('#runWorkflowChoice','normal','change');
+  await settle(4);
+  pending.resolve({ status: 200, body: { workflowId: 'flow-1', windowsCodex: published } });
+  await settle(4);
+  assert.equal(get('#windowsConfirmSelection'), null);
+  assert.equal(get('#runModalRepositoryFields').hidden, false);
+  assert.equal(get('#runRepositoryChoice').value, 'other');
+  assert.equal(get('#runModalTaskFields').hidden, false);
+  assert.equal(get('#confirmRun').disabled, false);
+});
+
+test('Windows role results show frozen versions, attempt and failed Gate without a manual pass', async t => {
+  const { app, get } = await setupRoles(t);
+  const {nodes}=renderRoleFailure(app,1);
+  nodes['step-1'].gateResult={decision:'fail',reason:'design rejected'};
+  renderRoleFailure(app,1,{nodes});
+  const detail = get('.windows-codex-detail');
+  assert.match(detail.textContent,/private-design v5/);
+  assert.doesNotMatch(detail.textContent,/private-design v88/);
+  assert.match(detail.querySelector('[data-windows-role-result="step-1"]').textContent,/2.*Gate fail/);
+  assert.match(get('#runDetail').textContent,/design rejected/);
+  assert.equal(get('#runDetail [data-pass-node]'),null);
+  app.evaluate('state.currentUser={id:2};renderRunDetail(state.activeRun)');
+  assert.equal(get('.windows-codex-detail'),null);
+});
+
+function renderRoleFailure(app, failed, extra={}) {
+  const nodes=Object.fromEntries(roles.map(({nodeId},i)=>[nodeId,{
+    nodeId,status:i===failed?'failed':i<failed?'succeeded':'pending',attempt:i<=failed?i+1:0,
+    reworkCount:i===2?1:0,error:i===failed?'synthetic blocker':'',
+  }]));
+  const run={id:'role-run',workflowId:'flow-1',status:'failed',revision:12,
+    executionContext:{projectId:'one',windowsCodex:published},nodes,...extra};
+  app.evaluate(`state.activeRun={...${JSON.stringify(run)},workflowSnapshot:state.workflow};
+    state.selectedRun='role-run';state.selectedRunNode='step-${failed}';renderRunDetail(state.activeRun)`);
+  return run;
+}
+
+test('only the owner sees retries for the failed role and the eligible upstream step', async t => {
+  const { app, get } = await setupRoles(t);
+  const buttons=()=>[...app.document.querySelectorAll('[data-windows-retry]')].map(b=>b.dataset.windowsRetry);
+  for(const [failed,want] of [[0,[0]],[1,[1]],[2,[2,1]],[3,[3,2]],[4,[4,2]]]){
+    renderRoleFailure(app,failed);
+    assert.deepEqual(buttons(),want.map(i=>`step-${i}`));
+    assert.equal(get('#runDetail [data-pass-node],#runDetail [data-retry-node]'),null);
+  }
+  const { nodes }=renderRoleFailure(app,3);
+  nodes['step-2'].status='skipped';
+  renderRoleFailure(app,3,{nodes});
+  assert.deepEqual(buttons(),['step-3']);
+  nodes['step-3'].gateResult={decision:'rework'};
+  renderRoleFailure(app,3,{nodes});
+  assert.deepEqual(buttons(),['step-1']);
+  nodes['step-2'].status='succeeded';
+  renderRoleFailure(app,3,{nodes});
+  assert.deepEqual(buttons(),['step-2']);
+  const dev=renderRoleFailure(app,2);
+  dev.nodes['step-2'].gateResult={decision:'rework'};
+  renderRoleFailure(app,2,{nodes:dev.nodes});
+  assert.deepEqual(buttons(),['step-1']);
+  renderRoleFailure(app,3,{workspaceCleanedAt:'2026-12-20T12:00:00Z'});
+  assert.deepEqual(buttons(),[]);
+  app.evaluate('state.currentUser={id:2}');
+  renderRoleFailure(app,3);
+  assert.deepEqual(buttons(),[]);
+});
+
+test('owner confirms an exact target and attempt, never resubmits or overwrites another run', async t => {
+  const { app, get } = await setupRoles(t);
+  const path='/api/runs/role-run/retry', pending=Promise.withResolvers();
+  app.router.post(path,()=>pending.promise);
+  renderRoleFailure(app,4);
+  const target=()=>get('[data-windows-retry="step-2"]');
+  const submit=reason=>{
+    get('#confirmPromptMultiline').value=reason;
+    get('#confirmOkBtn').click();
+  };
+  const posts=()=>app.router.calls.filter(c=>c.method==='POST'&&c.path===path);
+  for(const reason of ['  ','a\0b','错'.repeat(1334)]){
+    target().click();
+    submit(reason);
+    await settle(2);
+    assert.equal(posts().length,0);
+  }
+  target().click();
+  app.evaluate('state.activeRun.revision++');
+  submit('stale result');
+  await settle(2);
+  assert.equal(posts().length,0);
+  renderRoleFailure(app,4);
+  target().click();
+  assert.match(get('#confirmMessage').textContent,/step-4.*step-2.*3/);
+  assert.ok(get('[data-windows-retry="step-4"]').disabled);
+  const reason='错'.repeat(1333)+'x';
+  submit(reason);
+  target().click();
+  await settle(2);
+  assert.equal(posts().length,1);
+  assert.deepEqual(posts()[0].body,{nodeId:'step-2',reason,windowsCodex:published,
+    expected:{revision:12,status:'succeeded',attempt:3,reworkCount:1}});
+  app.evaluate(`state.selectedRun='other';state.activeRun={id:'other'}`);
+  pending.resolve({workspaceRestore:{status:'restoring'}});
+  await settle(4);
+  assert.equal(posts().length,1);
+  assert.equal(app.router.calls.some(c=>c.path.endsWith('/workspace/restore')),false);
+  assert.equal(app.evaluate('state.activeRun.id'),'other');
+});
+
+test('a new read-only Windows role can include the material path in the first saved instructions', async t => {
+  const {app,get,set}=await setup(t);
+  app.router.put('/api/agents', call => ({status:200,body:call.body}));
+  app.evaluate('openAgentWizard();setAgentCreateStep(2)');
+  await settle(4);
+  set('#agentForm [name="name"]','Reader');
+  set('#agentForm [name="executionRunnerId"]','windows','change');
+  await settle(4);
+  set('#agentForm [name="executorId"]','codex','change');
+  get('#agentModelPicker [data-id="live"]').click();
+  get('#agentEffortPicker [data-id="high"]').click();
+  const path='报告/原始数据.tsv',instructions=`Read ${path} and call submit_gate_result.`;
+  set('[name="windowsMaterialPath"]',path);
+  app.evaluate('setAgentCreateStep(3)');
+  assert.equal(get('[name="windowsMaterialPrompt"]').disabled,false);
+  set('[name="windowsMaterialPrompt"]',instructions);
+  await app.evaluate('persistAgent(document.querySelector("#agentForm"))');
+  const saved=app.router.calls.find(c=>c.method==='PUT'&&c.path==='/api/agents').body;
+  assert.equal(saved.windowsMaterialPath,path);
+  assert.equal(saved.prompt,instructions);
+});
+
+test('the owner can retry the failed step once, and a rejected request refreshes the original run', async t => {
+  const {app,get}=await setupRoles(t);
+  const run=renderRoleFailure(app,2);
+  const path='/api/runs/role-run';
+  app.router.post(path+'/retry',{status:409,body:{error:'role changed'}});
+  app.router.get(path,{...run,revision:13,workflowSnapshot:app.evaluate('state.workflow')});
+  get('[data-windows-retry="step-2"]').click();
+  get('#confirmPromptMultiline').value='counterexample';
+  get('#confirmOkBtn').click();
+  await settle(6);
+  const posts=app.router.calls.filter(c=>c.method==='POST'&&c.path===path+'/retry');
+  assert.equal(posts.length,1);
+  assert.deepEqual(posts[0].body,{nodeId:'step-2',reason:'counterexample',windowsCodex:published,
+    expected:{revision:12,status:'failed',attempt:3,reworkCount:1}});
+  assert.equal(app.evaluate('state.activeRun.revision'),13);
 });

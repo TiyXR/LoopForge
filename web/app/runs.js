@@ -6,9 +6,9 @@ async function startRun(){
   const selection=state.windowsCodexSelection;
   if(selection||$('#windowsCodexReview')?.hidden===false){
     const confirmed=$('#windowsConfirmSelection');
-    if(!selection||!confirmed?.checked||confirmed.disabled||selection.workflowId!==workflowId||selection.projectId!==projectId||repositoryId||
-       selection.ownerUserId!==state.currentUser?.id||selection.materialSHA256!==$('#windowsMaterialSHA256').value.trim().toLowerCase())return;
-    confirmed.disabled=$('#windowsMaterialSHA256').disabled=$('#windowsCheckMaterial').disabled=true;
+    if(!selection||!confirmed?.checked||confirmed.disabled||!windowsCodexSelectionCurrent(selection))return;
+    confirmed.disabled=true;
+    if(!selection.roleSetSHA256)$('#windowsMaterialSHA256').disabled=$('#windowsCheckMaterial').disabled=true;
     state.windowsCodexSelection=null;
   }
   button.disabled=true;
@@ -16,7 +16,8 @@ async function startRun(){
   button.textContent='正在启动…';
   try{
     button.textContent=sopSandboxPendingText(workflowId)||'正在启动…';
-    const payload={workflowId,projectId,repositoryId};
+    const payload={workflowId,projectId};
+    if(!selection?.roleSetSHA256)payload.repositoryId=repositoryId;
     if(selection)payload.windowsCodex=selection;
     else {
       payload.input=$('#runInput').value.trim();
@@ -1509,6 +1510,10 @@ function patchRunLive(r){
   if(usageHost){const html=liveUsageHTML(r);if(usageHost.innerHTML!==html)usageHost.innerHTML=html}
   if(inspectorNeedsRefresh(host,r)){renderRunDetail(r);return}
   refreshChildRuns(r);
+  if(r.executionContext?.windowsCodex?.roleSetSHA256)host.querySelectorAll('[data-windows-role-result]').forEach(el=>{
+    const text=windowsRoleResult(r,el.dataset.windowsRoleResult);
+    if(el.textContent!==text)el.textContent=text;
+  });
   const displayedWorkflow=runDetailWorkflow(r);
   host.querySelectorAll('[data-run-edge-index]').forEach(path=>updateRunGraphEdge(path,r,displayedWorkflow));
   syncRunGraphEdges(host.querySelector('.run-graph-dependencies'));
@@ -1647,6 +1652,7 @@ function runPreviewDeclared(run){
 function shouldPatchRunLive(run){
   const host=$('#runDetail');
   if(!host||host.dataset.runId!==run?.id)return false;
+  if(run.status==='failed'&&run.executionContext?.windowsCodex?.roleSetSHA256)return false;
   if(host.dataset.controlSignature!==runControlSignature(run))return false;
   // 列表摘要没有节点。先画了空拓扑之后，完整运行到达时必须整页重画，不能只补状态。
   const want=(run?.workflowSnapshot?.nodes||[]).length;
@@ -3396,7 +3402,7 @@ function renderRunDetail(r){
   if(selection){
     host.querySelectorAll('.node-rerun-row,[data-export-logs],[data-pause-run],[data-resume-run],[data-refresh-run-sop],[data-rerun-from-here],[data-pass-node],[data-retry-node]').forEach(el=>el.remove());
     if(selection.ownerUserId===state.currentUser?.id)host.querySelector('.run-detail-header')?.insertAdjacentHTML('beforeend',
-      `<details class="windows-codex-detail"><summary>${lfT('查看机主已确认的选择','View settings confirmed by the owner')}</summary>${windowsCodexSelectionHTML(selection)}</details>`);
+      `<details class="windows-codex-detail"><summary>${lfT('查看机主已确认的选择','View settings confirmed by the owner')}</summary>${windowsCodexSelectionHTML(selection,r)}</details>`);
   }
   const nonSOP=r.kind==='workspace'||runIsGroupMode(r);
   if(nonSOP){
@@ -3434,6 +3440,7 @@ function renderRunDetail(r){
   const graph=host.querySelector('.run-graph');
   if(graph)renderRunTopology(graph,r,wf,graphNodes);
   host.querySelector('[data-run-back]')?.addEventListener('click',()=>showRunList());
+  if(selection?.roleSetSHA256)host.querySelectorAll('[data-windows-retry]').forEach(button=>button.onclick=()=>retryWindowsRole(r,button));
   bindRunDetailTabs(r,host);
   bindReviewArtifactActions(host,r);
   const artifactList=host.querySelector('[data-run-artifact-list]');

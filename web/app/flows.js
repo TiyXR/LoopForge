@@ -1527,11 +1527,14 @@ function renderProperties(){
       const machine=runnerSelect.runnerOptions?.find(r=>r.id===runnerSelect.value);
       const windows=machine?.os==='windows';
       if(windows){
-        host.querySelector('#flowExecutionRunnerHint').textContent=lfT('仅支持相同机器的固定角色和项目原生沙箱。只读运行一次，失败即停，不能返工或人工通过。','Use a role on this machine and a project native sandbox. One read-only attempt. Failure stops the run without rework or manual override.');
+        const roles=machine.runnerVersion==='0.13.11'&&state.workflow.nodes.length>1;
+        host.querySelector('#flowExecutionRunnerHint').textContent=roles
+          ?lfT('五个角色须绑定同一台 Windows 机器和项目原生沙箱。失败即停，不能人工通过。','Bind all five roles to this Windows machine and the project native sandbox. Stop on failure without a manual pass.')
+          :lfT('仅支持相同机器的固定角色和项目原生沙箱。只读运行一次，失败即停，不能返工或人工通过。','Use a role on this machine and a project native sandbox. One read-only attempt. Failure stops the run without rework or manual override.');
         const reworks=host.querySelector('[data-p="maxReworks"]');
         if(reworks){reworks.min='0';reworks.value=String(n.maxReworks??0)}
         const note=host.querySelector('[data-fail="fail"]')?.closest('.fd-sec-b')?.querySelector('.prop-hint');
-        if(note)note.textContent=lfT('失败后需重新核对并手动启动新运行。','Review the selection and start a new run after a failure.');
+        if(note)note.textContent=roles?lfT('失败后请机主核对节点和本次尝试的结果。','After a failure, ask the owner to review the step and attempt.'):lfT('失败后需重新核对并手动启动新运行。','Review the selection and start a new run after a failure.');
         host.querySelectorAll('[data-p="maxAttempts"],[data-p="maxReworks"],[data-p="retryStrategy"],[data-fail="reject"],#rejectTarget').forEach(el=>el.disabled=true);
       }
       warning.textContent=flowRunnerExecutorWarning(n,runnerSelect.runnerOptions,runnerSelect.value);
@@ -1561,9 +1564,10 @@ function renderProperties(){
 const flowBeforeWindows=new WeakMap();
 function flowAllowsWindows(n,runner){
   const wf=state.workflow;
-  if(n.type!=='agent'||wf?.nodes?.length!==1||wf.edges?.length||wf.shared||wf.generic||wf.autoSelectSandbox||
+  const roles=runner.runnerVersion==='0.13.11'&&wf?.nodes?.length>1;
+  if(n.type!=='agent'||(!roles&&(wf?.nodes?.length!==1||wf.edges?.length||n.nodePrompt))||wf.shared||wf.generic||wf.autoSelectSandbox||
     wf.browserVerification||wf.preview||wf.projectCredentialIds?.length||wf.requirements?.length||n.executionScope==='repositories'||
-    n.taskPrompt||n.nodePrompt||n.knowledgeRefs?.length||n.artifactOutputs?.length||n.credentialEnv?.length)return false;
+    n.taskPrompt||n.knowledgeRefs?.length||n.artifactOutputs?.length||n.credentialEnv?.length)return false;
   const role=workflowAgent(n.agentId);
   return windowsCodexReady(runner)&&role?.executionRunnerId===runner.id&&role.projectId===wf.projectId&&role.executorId==='codex'&&!role.shared;
 }

@@ -19,7 +19,7 @@ context.runnerCLILabels = {codex: 'Codex'};
 context.escapeHTML = s => s;
 context.state.currentUser = {id: 1};
 context.runnerRuntimeTests = new Set();
-vm.runInContext(extract('windowsCodexOwner') + extract('canProbeWindowsCodex') + extract('windowsCodexReady') + extract('runnerRuntimeHTML'), context);
+vm.runInContext(extract('windowsCodexOwner') + extract('windowsCodexCapability') + extract('canProbeWindowsCodex') + extract('windowsCodexReady') + extract('runnerRuntimeHTML'), context);
 const row = (status, runtimeStatus) => context.runnerRuntimeHTML({os: 'windows', status}, {provider: 'codex', status: runtimeStatus, binaryPath: 'codex.exe'}, false);
 assert.match(row('online', 'offline'), /已发现，尚不可执行/);
 assert.match(row('offline', 'online'), /尚不可执行/);
@@ -28,6 +28,16 @@ const rt = {provider: 'codex', status: 'online', authMode: 'local', version: '0.
   windowsIdentity: {accountAlias: 'a'.repeat(24), workspaceAlias: 'b'.repeat(24)}, capabilities: ['windows_codex_loop_v1']};
 const machine = {id: 'm', os: 'windows', arch: 'amd64', status: 'online', ownerUserId: 1, runnerVersion: '0.13.10', runtimes: [rt]};
 assert.match(context.runnerRuntimeHTML(machine, rt, false), /仅限单次只读/);
+const multi = { ...machine, runnerVersion: '0.13.11', runtimes: [{ ...rt, capabilities: ['windows_codex_loop_v2'] }] };
+assert.equal(context.windowsCodexReady(multi), true);
+assert.match(context.runnerRuntimeHTML(multi, multi.runtimes[0], false), /支持多角色/);
+const unprobed = { provider: 'codex', status: 'offline', authMode: 'local' };
+assert.equal(context.canProbeWindowsCodex({ ...multi, runtimes: [unprobed] }), true);
+assert.equal(context.windowsCodexReady({ ...multi, runtimes: [unprobed] }), false);
+assert.equal(context.windowsCodexReady({ ...multi, runtimes: [rt] }), false);
+assert.equal(context.windowsCodexReady({ ...machine, runtimes: multi.runtimes }), false);
+assert.equal(context.canProbeWindowsCodex({ ...multi, runtimes: [{ ...unprobed, windowsIdentity: rt.windowsIdentity }] }), false);
+assert.equal(context.windowsCodexReady({ ...multi, runtimes: [{ ...multi.runtimes[0], capabilities: ['windows_codex_loop_v2','windows_codex_loop_v1'] }] }), false);
 assert.doesNotMatch(context.runnerRuntimeHTML(machine, rt, true), /aaaaaaaaaaaaaaaaaaaaaaaa|data-windows-codex-probe/);
 for (const drift of [{runnerVersion:'0.13.9'},{runnerVersion:'0.13.11'},{arch:'arm64'}]) {
   const row = context.runnerRuntimeHTML({...machine,...drift}, rt, false);

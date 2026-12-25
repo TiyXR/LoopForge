@@ -529,6 +529,84 @@ function failedResumePanelHTML(run){
   const field=isScriptWorkflowNode(node)?'':humanContextFieldHTML();
   return `<div class="human-decision" data-human-context-root>${field}<div class="ap-buttons"><button type="button" class="button primary small" data-resume-run="${escapeHTML(runId)}">${retry}</button></div></div>`;
 }
+const windowsRetryPending=new Set();
+function windowsRetryTargets(run){
+  const selection=run?.executionContext?.windowsCodex;
+  if(!selection?.roleSetSHA256||!selection.ownerUserId||selection.ownerUserId!==state.currentUser?.id||
+     run.status!=='failed'||run.cancelRequested||run.pauseRequested||runWorkspaceReclaimed(run)||
+     !Number.isSafeInteger(run.revision)||run.revision<1)return [];
+  const roles=selection.roles||[],failed=roles.filter(role=>run.nodes?.[role.nodeId]?.status==='failed');
+  if(failed.length!==1||!(run.nodes[failed[0].nodeId].attempt>0))return [];
+  const source=failed[0],rework=run.nodes[source.nodeId].gateResult?.decision==='rework';
+  const development=roles.find(r=>r.key==='development');
+  const status=run.nodes[development?.nodeId]?.status;
+  let key='';
+  if(source.key==='development')key='design';
+  if(source.key==='review'||source.key==='test'){
+    if(status==='succeeded')key='development';
+    if(status==='skipped'&&rework)key='design';
+  }
+  const upstream=roles.find(r=>r.key===key&&run.nodes[r.nodeId]?.status==='succeeded'&&run.nodes[r.nodeId].attempt>0);
+  const targets=rework&&['development','review','test'].includes(source.key)?[]:failed;
+  if(upstream)targets.push(upstream);
+  return targets;
+}
+function windowsRetryActionsHTML(run,failedId){
+  const targets=windowsRetryTargets(run);
+  if(!targets.length||failedNodeId(run)!==failedId)return '';
+  const buttons=targets.map(({key,nodeId},index)=>{
+    const label=nodeId===failedId?lfT('重做失败节点','Retry failed step'):key==='development'?lfT('退回开发','Return to development'):lfT('退回设计','Return to design');
+    return `<button type="button" class="button small ${index?'ghost':'primary'}" data-windows-retry="${escapeHTML(nodeId)}" ${windowsRetryPending.has(run.id)?'disabled':''}>${label}</button>`;
+  });
+  return `<div class="ap-buttons">${buttons.join('')}</div>`;
+}
+async function retryWindowsRole(run,button){
+  const id=run.id,nodeId=button.dataset.windowsRetry;
+  const targets=windowsRetryTargets(run),target=targets.find(t=>t.nodeId===nodeId);
+  if(!target||button.disabled||windowsRetryPending.has(id))return;
+  const node=run.nodes[nodeId],failedId=failedNodeId(run);
+  const expected={revision:run.revision,status:node.status,attempt:node.attempt,reworkCount:node.reworkCount||0};
+  const reviewed=JSON.stringify(run.executionContext.windowsCodex);
+  const current=()=>{
+    const active=state.activeRun,n=active?.nodes?.[nodeId];
+    return button.isConnected&&state.selectedRun===id&&active?.id===id&&active.revision===expected.revision&&
+      n?.status===expected.status&&n.attempt===expected.attempt&&(n.reworkCount||0)===expected.reworkCount&&
+      windowsRetryTargets(active).some(t=>t.nodeId===nodeId)&&JSON.stringify(active.executionContext.windowsCodex)===reviewed;
+  };
+  if(!current())return toast(lfT('运行已变更，请重新核对。','The run changed. Review it again.'),'err');
+  const toggle=disabled=>{
+    const host=$('#runDetail');
+    if(host?.dataset.runId===id)host.querySelectorAll('[data-windows-retry]').forEach(b=>b.disabled=disabled);
+  };
+  windowsRetryPending.add(id);
+  toggle(true);
+  try{
+    const source=`${failedId} (#${run.nodes[failedId].attempt})`;
+    const label=`${target.agentId} v${target.agentVersion} · ${nodeId}`;
+    const warning=target.key==='design'?lfT('已有候选提交时不能退回设计。',' A committed candidate prevents a return to design.'):'';
+    const answer=await afPrompt({
+      title:button.textContent,multiline:true,messageData:true,
+      message:lfT(`失败节点 ${source}。将重做 ${label}，当前为第 ${node.attempt} 次尝试。目标和下游的旧结果将失效，须重新核验。请先核对原分支，已写文件不会自动丢弃。${warning}`,
+        `Failed step ${source}. Retry ${label} after attempt ${node.attempt}. Earlier results for this step and downstream steps will be invalidated and need rechecking. Check the original branch first. Existing edits will be kept.${warning}`),
+      label:lfT('反例（必填，最多 4000 个 UTF-8 字节）','Counterexample (required, up to 4000 UTF-8 bytes)'),
+      confirmText:lfT('确认重做','Confirm retry')
+    });
+    if(answer==null)return;
+    const reason=answer.trim();
+    if(!reason||reason.includes('\0')||new Blob([reason]).size>4000)return toast(lfT('反例不能为空、包含空字符或超过 4000 个 UTF-8 字节。','Enter a nonempty counterexample without NUL, within 4000 UTF-8 bytes.'),'err');
+    if(!current())return toast(lfT('运行已变更，请重新核对。','The run changed. Review it again.'),'err');
+    try{
+      // Windows only accepts the confirmed attempt. Never replay after workspace restoration.
+      await api(`/api/runs/${encodeURIComponent(id)}/retry`,{method:'POST',body:JSON.stringify({nodeId,reason,windowsCodex:JSON.parse(reviewed),expected})});
+    }catch(error){
+      if(current())toast(error.message,'err');
+    }
+    if(current())await loadSelectedRunDetail(id);
+  }finally{
+    windowsRetryPending.delete(id);
+    toggle(false);
+  }
+}
 function failedNodeRecoveryCalloutHTML(runId,node,nr,{run=cachedRun(runId),advanced=false}={}){
   const nodeTitle=escapeHTML(workflowStepDisplayName(run?.workflowSnapshot,node)||lfT('当前节点','Current step'));
   const gate=nr?.gateResult;
@@ -555,8 +633,11 @@ function failedNodeRecoveryCalloutHTML(runId,node,nr,{run=cachedRun(runId),advan
     sections.push(`<div class="callout-section"><strong class="callout-label">失败原因</strong><p class="callout-text" data-i18n-data>${escapeHTML(String(nr.error).split(/\r?\n/)[0])}</p>${credentialActionHTML(nr.error)}</div>`);
   }
   if(run?.executionContext?.windowsCodex){
-    const note=lfT('本次运行已停止。请核对失败原因，由机主重新确认后发起新运行。','This run has stopped. Check the cause, then have the owner review and start a new run.');
-    return `<div class="approval-callout">${sections.join('')}<p class="callout-hint">${note}</p></div>`;
+    const roles=!!run.executionContext.windowsCodex.roleSetSHA256;
+    const note=roles?lfT('流程已停止。请机主核对失败节点、本次尝试和产物。','The workflow has stopped. Ask the owner to check the failed step, attempt and artifacts.'):
+      lfT('本次运行已停止。请核对失败原因，由机主重新确认后发起新运行。','This run has stopped. Check the cause, then have the owner review and start a new run.');
+    const actions=roles&&advanced?windowsRetryActionsHTML(run,node?.id):'';
+    return `<div class="approval-callout">${sections.join('')}<p class="callout-hint">${note}</p>${actions}</div>`;
   }
   const isScript=isScriptWorkflowNode(node),waiting=nr?.status==='waiting_approval';
   if(!recovery){

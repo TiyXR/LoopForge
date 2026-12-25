@@ -970,6 +970,7 @@
               <label class="as-field"><span>职责 <small>一句话，列表和流程卡片里展示</small></span><div class="as-count-wrap"><input name="description" maxlength="160" placeholder="读 Issue 和源码，写出根因与修复计划，不改业务代码"><small class="as-count" id="agentDescCount" aria-hidden="true"></small></div></label>
               <div class="as-section-label">运行方式</div>
               <label class="as-field" hidden><span>执行机器</span><select class="select" name="executionRunnerId" aria-describedby="agentExecutionRunnerHint"></select><small id="agentExecutionRunnerHint"></small></label>
+              <label class="as-field" hidden><span id="agentMaterialLabel"></span><input name="windowsMaterialPath" autocomplete="off" spellcheck="false" disabled><small id="agentMaterialHint"></small></label>
               <div class="as-grid agent-runtime-grid">
                 <label class="as-field"><span>CLI</span>
                   <select name="executorId" class="select" id="agentExecutorSelect" aria-label="CLI" aria-describedby="agentExecutorStatus"></select>
@@ -1000,6 +1001,7 @@
           </section>
           <section class="as-pane wizard-pane" data-agent-pane="create-review">
             <dl class="agent-review" id="agentCreateReview"></dl>
+            <label class="as-field" hidden><span id="agentMaterialPromptLabel"></span><textarea name="windowsMaterialPrompt" rows="5" disabled></textarea><small id="agentMaterialPromptHint"></small></label>
             <p class="agent-review-tip">角色 prompt、产物与门禁、技能与工具可以创建后再补。</p>
           </section>
           <section class="as-pane wizard-pane" data-step="2" data-agent-pane="task">
@@ -1108,7 +1110,9 @@
   <div id="runModal" class="modal"><div class="modal-card"><button class="modal-close">×</button>
     <h2 id="runModalTitle" data-i18n-data>发起流程运行</h2>
     <label class="modal-label" for="runWorkflowChoice">LOOP 流程</label><select id="runWorkflowChoice" class="select"></select>
-    <label class="modal-label" for="runRepositoryChoice">代码仓库</label><select id="runRepositoryChoice" class="select"></select>
+    <div id="runModalRepositoryFields">
+      <label class="modal-label" for="runRepositoryChoice">代码仓库</label><select id="runRepositoryChoice" class="select"></select>
+    </div>
     <div id="runModalTaskFields">
       <label class="modal-label" for="runInput">任务输入</label><textarea id="runInput" placeholder="例如：实现用户登录接口，并补充单元测试"></textarea>
       <div class="modal-knowledge-row"><button id="runKnowledgeRefsBtn" type="button" class="button ghost small">关联我的知识库</button><button id="runKnowledgeRefsResetBtn" type="button" class="button ghost small" hidden>恢复默认</button><span id="runKnowledgeRefsSummary" class="modal-hint">默认按节点或角色配置</span></div>

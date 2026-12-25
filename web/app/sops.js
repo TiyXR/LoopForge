@@ -237,9 +237,9 @@ function workflowReadinessDetails(workflow,check){
   const target={automatic:lfT('项目自动分配','Project automatic assignment'),runner:check.machine,cloud:lfT('平台端','Platform server'),cloud_pool:lfT('平台执行机器池','Platform execution machine pool')}[check.target];
   const location=check.machine&&['automatic','cloud_pool'].includes(check.target)
     ?lfT(`${target} · 本次核验 ${check.machine}`,`${target} · Checked on ${check.machine}`):target;
-  const repositories=Array.isArray(check.repositories)
+  const repositories=check.windowsCodex?.repositoryId||(Array.isArray(check.repositories)
     ?check.repositories.join(lfT('、',', '))||lfT('无绑定仓库，使用任务工作区','No repository bound. Uses the task workspace.')
-    :'';
+    :'');
   const sandbox=check.autoSandbox?lfT(`运行时自动选择，当前可用沙箱为「${check.sandbox}」`,`The run selects a sandbox automatically. ${check.sandbox} is currently available.`):check.sandbox;
   const rows=[
     [lfT('凭据核验身份','Credentials checked for'),check.responsibleUser||lfT('身份待核验','Identity to verify')],
@@ -314,7 +314,10 @@ async function renderWorkflowStartPreflight(host,workflow,options={}){
     if(options.loadCheck){
       check=await options.loadCheck();
     }else{
-      const payload={workflowId:workflow.id,projectId,repositoryId};
+      const payload={workflowId:workflow.id,projectId};
+      const roles=await workflowUsesWindowsRoles(workflow,projectId);
+      if(!current())return;
+      if(!roles)payload.repositoryId=repositoryId;
       if(options.materialSHA256)payload.materialSHA256=options.materialSHA256;
       if(options.draft)payload.draft=workflow;
       check=await api('/api/runs/preflight',{method:'POST',silent:true,body:JSON.stringify(payload)});
