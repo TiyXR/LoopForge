@@ -114,6 +114,14 @@ func (h *catalogHandlers) validateRoleRunnerBinding(c *gin.Context, role domain.
 	if !h.requireRunnerBinding(c, role.ProjectID, role.ExecutionRunnerID, stored) {
 		return false
 	}
+	// Sharing alone changes the scope of a local login, even if the
+	// selected machine, CLI, model and effort remain unchanged.
+	if id := strings.TrimSpace(role.ExecutionRunnerID); role.Shared && id != "" {
+		if runner, ok := h.repo.Runner(id); ok && runner.IsWindows() {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "绑定 Windows 个人机器的角色只能在本项目内使用"})
+			return false
+		}
+	}
 	if h.engine == nil || (found && !roleRunnerRequirementChanged(previous, role)) {
 		return true
 	}

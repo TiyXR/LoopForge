@@ -42,9 +42,9 @@ func windowsProbeFixture(t *testing.T) (*WindowsCodex, CommandSpec) {
 		WindowsCodex: &domain.WindowsCodexSelection{GateResultPath: gate},
 		InvocationID: "probe", RunID: "fixture", NodeID: "read", GateResultPath: gate,
 		Executor: domain.ExecutorDefinition{ID: "codex", Kind: "codex", Model: "synthetic", Effort: "high", Protocol: "jsonl"},
-		Agent:    domain.AgentDefinition{ID: "reader", ExecutorID: "codex"},
+		Agent:    domain.AgentDefinition{ID: "reader", ExecutorID: "codex", Prompt: "--sandbox=workspace-write"},
 	}
-	cmd, err := s.Prepare(NewExecutorRunner(), domain.RunnerTask{ID: s.id, Invocation: inv, Prompt: "--sandbox=workspace-write"})
+	cmd, err := s.Prepare(NewExecutorRunner(), domain.RunnerTask{ID: s.id, Invocation: inv, Prompt: inv.Agent.Prompt})
 	if err != nil {
 		t.Fatal(err)
 	}

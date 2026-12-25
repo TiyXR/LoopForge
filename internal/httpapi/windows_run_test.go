@@ -41,6 +41,14 @@ func TestWindowsCodexReview(t *testing.T) {
 			t.Fatalf("unavailable model or effort was saved: %s", model)
 		}
 	}
+	shared := role
+	shared.Shared = true
+	if rec := cvBRequest(t, f, "PUT", "/api/agents", shared, true); rec.Code != http.StatusBadRequest {
+		t.Fatalf("sharing existing Windows role: %d", rec.Code)
+	}
+	if stored, _ := f.s.Agent(role.ID); stored.Shared {
+		t.Fatal("Windows role became shared")
+	}
 	role.Version++
 	if rec := cvBRequest(t, f, "PUT", "/api/agents", role, true); rec.Code != 200 {
 		t.Fatalf("save role: %d %s", rec.Code, rec.Body.String())
@@ -239,6 +247,31 @@ func TestWindowsCodexCannotOverride(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := f.s.SetRunnerSharedProjects(linux.ID, f.user.ID, []string{wf.ProjectID}); err != nil {
+		t.Fatal(err)
+	}
+	// A legacy shared Windows role must not become an unbound Linux role
+	// in a second project. Linux role sharing keeps its existing semantics.
+	foreign := wf
+	foreign.ProjectID = "other"
+	foreign.Nodes = append([]domain.WorkflowNode(nil), wf.Nodes...)
+	foreign.Nodes[0].ExecutionRunnerID = ""
+	role, _ := f.s.Agent(wf.Nodes[0].AgentID)
+	role.Shared = true
+	if err := f.s.PutAgent(role); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.e.ValidateWorkflowRunnerBinding(foreign); err == nil {
+		t.Fatal("legacy role escaped the Windows project")
+	}
+	role.ExecutionRunnerID = linux.ID
+	if err := f.s.PutAgent(role); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.e.ValidateWorkflowRunnerBinding(foreign); err != nil {
+		t.Fatalf("Linux role sharing changed: %v", err)
+	}
+	role.Shared, role.ExecutionRunnerID = false, wf.Nodes[0].ExecutionRunnerID
+	if err := f.s.PutAgent(role); err != nil {
 		t.Fatal(err)
 	}
 	ec := domain.TelemetryContext{ProjectID: wf.ProjectID, ResponsibleUserID: f.user.ID, IssueRunnerID: linux.ID}

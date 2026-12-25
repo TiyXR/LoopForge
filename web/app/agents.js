@@ -164,7 +164,8 @@ function bindPickerFilters(root){(root||document).querySelectorAll('[data-picker
 function executorOptions(selected){
   const executors=state.data.executors||[];
   const items=executors.filter(executor=>executorConfigured(executor.id));
-  const inheritedLabel=selected||items.length?'跟随责任人默认执行器':
+  const windows=executorModelCatalogs().codex?.source==='windows_login';
+  const inheritedLabel=windows?lfT('请选择本机 Codex','Choose local Codex'):selected||items.length?'跟随责任人默认执行器':
     executorModelCatalogRequest?'检查配置中…':'无可用执行器';
   const inherited=`<option value="" ${selected?'':'selected'}>${inheritedLabel}</option>`;
   const saved=executors.find(executor=>executor.id===selected);
@@ -182,7 +183,7 @@ function paintExecutorSelect(select,selected,readOnly=false){
   const status=document.getElementById(select.getAttribute('aria-describedby'));
   if(status){
     status.hidden=loading||hasConfigured;
-    status.textContent=selected?'无可用执行器':'运行时跟随责任人默认执行器';
+    status.textContent=executorModelCatalogs().codex?.source==='windows_login'?lfT('请在个人执行机器页探测账号和模型','Check login and models on your runner page'):selected?'无可用执行器':'运行时跟随责任人默认执行器';
   }
 }
 function storedAgentExecutorId(agent){
@@ -230,6 +231,7 @@ function agentModelAPI(){return window.AgentFlowAssistantModels}
 function currentAgentExecutorId(){return $('#agentForm')?.elements?.executorId?.value||''}
 function agentModelItems(executorId,current){
   const cat=executorModelCatalogs()[executorId]||{},items=(cat.models||[]).filter(item=>item.id!=='default');
+  if(executorModelCatalogs().codex?.source==='windows_login')return items;
   if(current&&current!=='default'&&current!==AGENT_CUSTOM_MODEL&&!items.some(m=>m.id===current))items.push({id:current,name:`${current}（历史模型）`,family:'other'});
   if(cat.customModel)items.push({id:AGENT_CUSTOM_MODEL,name:'手动输入模型 ID…',icon:false});
   return items;
@@ -238,7 +240,9 @@ function agentEffortItems(executorId){
   const cat=executorModelCatalogs()[executorId]||{};
   const choice=$('#agentModelPicker [name="modelChoice"]')?.value,model=choice===AGENT_CUSTOM_MODEL?$('#agentModelCustomField input[name="model"]')?.value:choice;
   const selected=(cat.models||[]).find(item=>item.id===model),efforts=Array.isArray(selected?.efforts)?selected.efforts:(cat.efforts||[]);
-  return [{id:'',name:globalThis.lfT?.('默认','Default')||'默认',icon:false}].concat(efforts.map(e=>({id:e.value,name:e.label,icon:false})));
+  const choices=efforts.map(e=>({id:e.value,name:e.label||e.value,icon:false}));
+  if(executorModelCatalogs().codex?.source==='windows_login')return selected?choices:[];
+  return [{id:'',name:globalThis.lfT?.('默认','Default')||'默认',icon:false}].concat(choices);
 }
 function paintAgentPicker(pickerId,item){
   const picker=$(pickerId);if(!picker)return;
@@ -273,7 +277,11 @@ function renderAgentEffortPicker(modelChanged=false){
   const picker=$('#agentEffortPicker');if(!picker)return;
   const items=agentEffortItems(currentAgentExecutorId());
   const field=picker.querySelector('[name="effort"]');
-  if(modelChanged&&executorModelCatalogs()[currentAgentExecutorId()]&&!items.some(item=>item.id===field.value))field.value='';
+  const windows=executorModelCatalogs().codex?.source==='windows_login';
+  if(windows){
+    if(modelChanged||!items.some(item=>item.id===field.value))field.value='';
+    picker.querySelector('[data-model-toggle]').disabled=!items.length||!executorConfigured('codex');
+  }else if(modelChanged&&executorModelCatalogs()[currentAgentExecutorId()]&&!items.some(item=>item.id===field.value))field.value='';
   const current=field.value;
   const menu=picker.querySelector('.ai-model-menu');
   agentModelAPI()?.renderOptions?.(menu,items,current,id=>{
@@ -281,7 +289,7 @@ function renderAgentEffortPicker(modelChanged=false){
     paintAgentPicker('#agentEffortPicker',items.find(x=>x.id===id));
     menu.hidden=true;picker.querySelector('[data-model-toggle]').setAttribute('aria-expanded','false');
   });
-  paintAgentPicker('#agentEffortPicker',items.find(x=>x.id===current)||{id:current,name:current,icon:false});
+  paintAgentPicker('#agentEffortPicker',items.find(x=>x.id===current)||{id:current,name:windows?lfT('选择推理档位','Choose reasoning effort'):current,icon:false});
 }
 function applyAgentModelUI(executorId,model,effort,pickFirst=false){
   const picker=$('#agentModelPicker'),effortPicker=$('#agentEffortPicker');if(!picker||!effortPicker)return;
@@ -296,6 +304,16 @@ function applyAgentModelUI(executorId,model,effort,pickFirst=false){
     }
   }
   const cat=executorModelCatalogs()[executorId]||{};
+  const windows=executorModelCatalogs().codex?.source==='windows_login';
+  const hint=$('#agentExecutionRunnerHint');
+  if(hint){
+    if(windows)hint.textContent=lfT('本机登录。请手选 Codex、模型和推理档位，在本项目的非共享角色说明中写明 材料 A/库存.txt 和 submit_gate_result，关闭额外资产与循环。','Use local login. Choose Codex, a model and reasoning effort. Include 材料 A/库存.txt and submit_gate_result in the private project role prompt. Leave extra assets and loops off.');
+    else if(hint.dataset.defaultText)hint.textContent=hint.dataset.defaultText;
+  }
+  if(windows){
+    if(pickFirst||!cat.models?.some(m=>m.id===model)){model='';effort=''}
+    pickFirst=false;
+  }
   let choice=executorId?(model||(pickFirst&&editable?(cat.models||[]).find(item=>item.id!=='default')?.id:'')||''):'';
   if(editable&&choice&&choice!=='default'&&!(cat.models||[]).some(m=>m.id===choice)&&cat.customModel)choice=AGENT_CUSTOM_MODEL;
   picker.querySelector('[name="modelChoice"]').value=choice;
@@ -345,9 +363,11 @@ function selectAgent(a,rerender=true){
     runnerSelect.closest('label').hidden=!projectId;
     runnerSelect.disabled=agentWizardForeign(a);
     if(projectId)state.agentExecutionRunnerId=a.executionRunnerId||'';
-    void loadProjectRunnerOptions(runnerSelect,projectId,a.executionRunnerId||'',lfT('不指定（使用项目或个人默认机器）','Not set (project or personal default machine)'));
+    void loadProjectRunnerOptions(runnerSelect,projectId,a.executionRunnerId||'',lfT('不指定（使用项目或个人默认机器）','Not set (project or personal default machine)'),windowsCodexReady);
     $('#agentExecutionRunnerHint').textContent=lfT('可选用本项目共享的机器，CLI 只能选这台机器已启用的。LOOP 步骤和需求上指定的机器优先于这里。','Choose a machine shared with this project; only CLIs enabled on it are available. A machine set on the LOOP step or the requirement takes precedence.');
+    $('#agentExecutionRunnerHint').dataset.defaultText=$('#agentExecutionRunnerHint').textContent;
     runnerSelect.onchange=()=>{
+      const wasWindows=executorModelCatalogs().codex?.source==='windows_login';
       state.agentExecutionRunnerId=runnerSelect.value;
       const executor=f.elements.executorId;
       const revision=++agentModelRevision;
@@ -356,9 +376,10 @@ function selectAgent(a,rerender=true){
       if(executor)paintExecutorSelect(executor,executor.value||'');
       pending.then(()=>{
         if(revision!==agentModelRevision)return;
-        const current=executor?.value||'';
+        const clear=wasWindows||executorModelCatalogs().codex?.source==='windows_login';
+        const current=clear?'':executor?.value||'';
         if(executor)paintExecutorSelect(executor,current);
-        applyAgentModelUI(current,agentEffectiveModel(f),f.elements.effort?.value||'');
+        applyAgentModelUI(current,clear?'':agentEffectiveModel(f),clear?'':f.elements.effort?.value||'');
       });
     };
   }
@@ -626,6 +647,23 @@ function saveAgent(e){
 async function persistAgent(f){
   const creating=state.agentModalMode==='create';
   const executorId=currentAgentExecutorId();
+  const windows=executorModelCatalogs().codex;
+  const machine=f.elements.executionRunnerId;
+  if(windows?.source==='windows_login'||machine?.runnerOptions?.some(r=>r.id===machine.value&&r.os==='windows')){
+    if(f.elements.shared?.checked){
+      toast(lfT('绑定 Windows 个人机器的角色只能在本项目内使用。请关闭共享。','A role bound to a personal Windows machine must stay in this project. Turn off sharing.'),'err');
+      if(creating)setAgentCreateStep(2);
+      else setAgentTab('identity');
+      return null;
+    }
+    if(windows?.source!=='windows_login'||!executorConfigured('codex')||executorId!=='codex'||!machine.value||
+       !windows.models?.some(m=>m.id===agentEffectiveModel(f)&&m.efforts?.some(e=>e.value===f.elements.effort?.value))){
+      toast(lfT('请从这台机器实测的目录选择 Codex、模型和推理档位。','Choose Codex, a model and reasoning effort from the verified list on this machine.'),'err');
+      if(creating)setAgentCreateStep(2);
+      else setAgentTab('identity');
+      return null;
+    }
+  }
   const changedExecutor=executorId!==storedAgentExecutorId(agentWizardSubject());
   const changedRunner=(f.elements.executionRunnerId?.value||'')!==(agentWizardSubject()?.executionRunnerId||'');
   // Runs use the responsible user's credentials, so moving an existing CLI to

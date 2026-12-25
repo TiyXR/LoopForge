@@ -77,16 +77,27 @@ func (e *Engine) workflowRunnerBinding(wf domain.WorkflowDefinition, projectID, 
 	view := e.storedGraph()
 	var binding workflowRunnerBinding
 	err := e.walkWorkflowGraph(wf, projectID, view, func(wf domain.WorkflowDefinition, node domain.WorkflowNode) error {
-		var stepID, roleID string
-		if wf.ProjectID == projectID {
-			stepID = strings.TrimSpace(node.ExecutionRunnerID)
-		}
+		stepID, roleID := strings.TrimSpace(node.ExecutionRunnerID), ""
 		if node.Type == "agent" {
-			if role, ok := view.roles(wf, node.AgentID); ok && role.ProjectID == projectID {
+			if role, ok := view.roles(wf, node.AgentID); ok {
 				roleID = strings.TrimSpace(role.ExecutionRunnerID)
+				if role.ProjectID != projectID || role.Shared {
+					if roleID != "" {
+						if original, ok := e.repo.Runner(roleID); ok && original.IsWindows() {
+							return apperr.New(apperr.Conflict, "绑定 Windows 个人机器的角色只能在本项目内使用")
+						}
+					}
+					if role.ProjectID != projectID {
+						roleID = ""
+					}
+				}
 			}
 		}
-		runnerID := cmp.Or(issueRunner, stepID, roleID)
+		var localStep string
+		if wf.ProjectID == projectID {
+			localStep = stepID
+		}
+		runnerID := cmp.Or(issueRunner, localStep, roleID)
 		for _, id := range []string{stepID, roleID} {
 			if id != "" && id != runnerID {
 				if original, ok := e.repo.Runner(id); ok && original.IsWindows() {

@@ -2408,6 +2408,18 @@ html[data-theme="dark"] #runnersView{--rv-term:#0a0a0b;--rv-codex:#3f3f46}
 #runnersView .runner-auth-help .harness-icon{width:13px;height:13px;color:var(--rv-muted-2)}
 #runnersView .runner-runtime-row{min-height:50px;border-bottom:1px solid var(--rv-line-soft);color:var(--rv-text)}
 #runnersView .runner-runtime-row:last-child{border-bottom:0}
+#runnersView .runner-runtime-list .windows-codex-runtime{grid-template-columns:minmax(0,1fr) auto;padding-block:8px}
+#runnersView .windows-codex-runtime>:is(button,small){grid-column:1 / -1;justify-self:start;overflow-wrap:anywhere}
+#runnersView .windows-codex-runtime>small{color:var(--rv-muted)}
+.windows-codex-selection{display:grid;grid-template-columns:minmax(6rem,30%) minmax(0,1fr);gap:6px 12px;font-size:13px;line-height:1.45}
+.windows-codex-selection dt{color:var(--muted)}
+.windows-codex-selection dd{margin:0;overflow-wrap:anywhere}
+.windows-material-entry{display:flex;gap:8px}
+.windows-material-entry input{min-width:0;flex:1}
+#windowsCodexReview[hidden],#runModalTaskFields[hidden]{display:none}
+#windowsCodexReview h3{font-size:15px;margin:14px 0 6px}
+.windows-codex-detail{margin-top:8px;font-size:13px}
+.windows-codex-detail summary{cursor:pointer}
 #runnersView .runner-runtime-label{display:flex;align-items:center;gap:8px;min-width:0;cursor:pointer}
 #runnersView .runner-runtime-label input{flex:none;margin:0;cursor:pointer}
 #runnersView .runner-runtime-icon{flex:none;display:grid;place-items:center;width:26px;height:26px;border-radius:7px;background:var(--rv-fill);transition:opacity .16s}

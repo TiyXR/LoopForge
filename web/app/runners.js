@@ -41,11 +41,61 @@ function openRunModal(workflowId,{dependenciesOnly=false,projectId=state.project
   syncRunModalPreflight();
   setTimeout(()=>(dependenciesOnly?$('#runModal .modal-close'):$('#runInput'))?.focus(),0);
 }
-function syncRunModalPreflight(){
+function windowsCodexSelectionHTML(s){
+  const label=lfT('机主确认的选择','Owner selection');
+  const fields=[
+    [lfT('项目 · LOOP · 节点','Project · LOOP · step'),`${s.projectId} · ${s.workflowId} #${s.workflowRevision} · ${s.nodeId}`],
+    [lfT('执行机器 · 机主','Machine · owner'),`${s.runnerId} · #${s.ownerUserId}`],
+    [lfT('本机账号 · 工作区别名','Local account · workspace alias'),`${s.identity.accountAlias} · ${s.identity.workspaceAlias}`],
+    ['Runner · Codex CLI',`${s.runnerVersion} · ${s.cliVersion} · ${s.authMode}`],
+    [lfT('模型 · 推理档位','Model · reasoning effort'),`${s.model} · ${s.effort}`],
+    [lfT('只读沙箱 · 角色','Read-only sandbox · role'),`${s.sandboxProfileId} (native) · ${s.agentId} v${s.agentVersion}`],
+    [lfT('角色说明摘要','Role prompt digest'),s.agentPromptHash],
+    [lfT('内置 Gate','Built-in Gate'),s.gateResultPath],
+    [lfT('材料 · SHA-256','Material · SHA-256'),`${s.materialPath} · ${s.materialSHA256||'—'}`]
+  ];
+  return `<dl class="windows-codex-selection" aria-label="${label}">${fields.map(([key,value])=>`<dt>${key}</dt><dd data-i18n-skip>${escapeHTML(value)}</dd>`).join('')}</dl>`;
+}
+function reviewWindowsCodex(s,ready){
+  const host=$('#windowsCodexReview'),start=$('#confirmRun');
+  if(!host||state.runModalDependenciesOnly)return;
+  $('#runModalTaskFields').hidden=true;
+  state.runModalKnowledgeRefs=null;
+  host.hidden=false;
+  host.innerHTML=`<h3>${lfT('Windows 单次只读运行','Single read-only Windows run')}</h3>
+    <p class="modal-hint">${lfT('将文件放在本机任务工作区根目录，输入原文件的 SHA-256。执行机器领取后会核对文件内容。','Place the file under the local task workspace root. Enter its SHA-256. The machine checks the file after claiming the task.')}</p>
+    <label class="modal-label" for="windowsMaterialSHA256" data-i18n-skip>${escapeHTML(s.materialPath)}</label>
+    <div class="windows-material-entry"><input class="input" id="windowsMaterialSHA256" autocomplete="off" spellcheck="false" placeholder="SHA-256" value="${escapeHTML(s.materialSHA256||'')}">
+      <button type="button" class="button ghost" id="windowsCheckMaterial">${lfT('重新预检','Check again')}</button></div>
+    ${windowsCodexSelectionHTML(s)}
+    <label class="toggle-row"><input type="checkbox" id="windowsConfirmSelection" ${ready?'':'disabled'}>
+      <span>${lfT('我已核对以上选择。只运行一次，失败即停，不会补跑。','I reviewed these settings. Run once and stop on failure without retrying.')}</span></label>`;
+  const digest=$('#windowsMaterialSHA256'),check=$('#windowsCheckMaterial'),confirm=$('#windowsConfirmSelection');
+  const value=()=>digest.value.trim().toLowerCase();
+  const canCheck=()=>/^[0-9a-f]{64}$/.test(value());
+  check.disabled=!canCheck();
+  digest.oninput=()=>{
+    state.windowsCodexSelection=null;
+    confirm.checked=false;
+    confirm.disabled=start.disabled=true;
+    check.disabled=!canCheck();
+  };
+  check.onclick=()=>{if(canCheck())syncRunModalPreflight(value())};
+  confirm.onchange=()=>{
+    const valid=ready&&confirm.checked&&!confirm.disabled&&s.materialSHA256===value()&&s.ownerUserId===state.currentUser?.id;
+    state.windowsCodexSelection=valid?s:null;
+    start.disabled=!valid||start.getAttribute('aria-busy')==='true';
+  };
+}
+function syncRunModalPreflight(materialSHA256){
   const workflowId=$('#runWorkflowChoice').value,repositoryId=$('#runRepositoryChoice').value;
   const current=state.workflow?.id===workflowId&&$('#flowView').classList.contains('active');
   const workflow=current?state.workflow:(state.data?.workflows||[]).find(w=>w.id===workflowId);
   const button=$('#confirmRun'),host=$('#runWorkflowReadiness');
+  state.windowsCodexSelection=null;
+  const review=$('#windowsCodexReview');
+  if(review){review.hidden=true;review.replaceChildren()}
+  $('#runModalTaskFields').hidden=state.runModalDependenciesOnly||typeof materialSHA256==='string';
   button.disabled=true;
   if(!workflow){
     host.workflowPreflightRequest=null;
@@ -56,10 +106,14 @@ function syncRunModalPreflight(){
     projectId:state.runModalProjectId,
     repositoryId,
     showSteps:true,
+    materialSHA256:typeof materialSHA256==='string'?materialSHA256:'',
     draft:current&&!flowReadOnly(workflow)&&(state.workflowDirty||!workflow.revision),
     onSaved:state.runModalDependenciesOnly?undefined:syncRunModalPreflight,
-    onResult:ready=>{
-      if(button.getAttribute('aria-busy')!=='true')button.disabled=!ready||state.runModalDependenciesOnly;
+    onResult:(ready,check)=>{
+      if(button.getAttribute('aria-busy')==='true')return;
+      button.disabled=true;
+      if(check?.windowsCodex)return reviewWindowsCodex(check.windowsCodex,ready);
+      if(typeof materialSHA256!=='string')button.disabled=!ready||state.runModalDependenciesOnly;
     }
   });
 }
@@ -231,14 +285,49 @@ function runnerAuthHTML(runtime,key,busy,shared){
   const keyHelp=supportsLogin?'':`<button class="runner-auth-tip" type="button" data-runner-key-help="${runtime.provider}" aria-label="${runnerCLILabels[runtime.provider]} ${lfT('API Key 说明','API Key help')}" aria-haspopup="dialog" title="${escapeHTML(runnerKeyDescription(runtime.provider))}"><span aria-hidden="true">?</span></button>`;
   return `<span class="runner-auth-fixed"${title}><span>${runnerAuthLabel[mode]}</span>${keyHelp}</span>`;
 }
+function windowsCodexOwner(r){
+  return r?.os==='windows'&&r.ownerUserId>0&&r.ownerUserId===state.currentUser?.id;
+}
+function canProbeWindowsCodex(r){
+  const runtime=r?.runtimes?.[0];
+  return windowsCodexOwner(r)&&r.arch==='amd64'&&r.runnerVersion==='0.13.10'&&r.status==='online'&&
+    r.runtimes?.length===1&&runtime.provider==='codex'&&runtime.authMode==='local'&&runtime.status!=='disabled';
+}
+function windowsCodexReady(r){
+  if(!canProbeWindowsCodex(r))return false;
+  const rt=r.runtimes[0],alias=/^[0-9a-f]{24}$/i;
+  return rt.status==='online'&&rt.version==='0.179.0'&&rt.capabilities?.length===1&&rt.capabilities[0]==='windows_codex_loop_v1'&&
+    alias.test(rt.windowsIdentity?.accountAlias)&&alias.test(rt.windowsIdentity?.workspaceAlias);
+}
+async function probeWindowsCodex(runner){
+  if(!canProbeWindowsCodex(runner))return;
+  const key=runner.id+'|codex';
+  if(runnerRuntimeTests.has(key))return;
+  runnerRuntimeTests.add(key);
+  renderRunnersView();
+  try{
+    await api(`/api/runners/${encodeURIComponent(runner.id)}/models/probe`,{method:'POST',body:JSON.stringify({provider:'codex'}),silent:true});
+    toast(lfT('已核对本机登录和模型目录','Local login and model list checked'),'ok');
+  }catch(error){toast(error.message,'err')}
+  finally{
+    runnerRuntimeTests.delete(key);
+    await refreshRunners(true);
+    renderRunnersView();
+  }
+}
 function runnerRuntimeHTML(runner,runtime,shared){
   const provider=runtime.provider,label=runnerCLILabels[provider];
   if(runner.os==='windows'){
-    const ready=runner.status==='online'&&runtime.status==='online';
-    const status=ready?lfT('仅支持手动指定的只读 LOOP','Manual read-only LOOPs only'):lfT('已发现，尚不可执行','Detected, execution unavailable');
-    return `<div class="runner-runtime-row ${ready?'':'off'}">
+    const owner=!shared&&windowsCodexOwner(runner);
+    const busy=runnerRuntimeTests.has(runner.id+'|codex');
+    const ready=owner&&!busy&&windowsCodexReady(runner);
+    const status=ready?lfT('本机登录 · 仅限单次只读','Local login · one read-only run'):lfT('已发现，尚不可执行','Detected, execution unavailable');
+    const canProbe=canProbeWindowsCodex(runner);
+    return `<div class="runner-runtime-row windows-codex-runtime ${ready?'':'off'}">
       <span class="runner-runtime-label"><span class="runner-runtime-name"><b>${label}</b><small>${escapeHTML(runtime.version||runtime.binaryPath||'')}</small></span></span>
       <span class="runner-auth-fixed">${status}</span>
+      ${owner?`<button type="button" class="button ghost small" data-windows-codex-probe="${escapeHTML(runner.id)}" ${busy||!canProbe?'disabled':''}>${busy?lfT('探测中…','Checking…'):lfT('探测账号和模型','Check login and models')}</button>`:''}
+      ${ready?`<small data-i18n-skip>${lfT('账号别名','Account alias')} ${escapeHTML(runtime.windowsIdentity.accountAlias)} · ${lfT('工作区别名','Workspace alias')} ${escapeHTML(runtime.windowsIdentity.workspaceAlias)}</small>`:''}
     </div>`;
   }
   const key=`${runner.id}|${provider}`,safeKey=escapeHTML(key);
@@ -336,14 +425,14 @@ function runnerProjectWritable(project){
 // Fills a role, LOOP step or requirement machine picker with the machines
 // shared with the project. A stored machine that is no longer usable stays
 // selected so saving the form does not silently drop it.
-async function loadProjectRunnerOptions(select,projectId,selected,inheritedLabel){
+async function loadProjectRunnerOptions(select,projectId,selected,inheritedLabel,allowWindows){
   if(!select)return;
   const request=Symbol();
   select.runnerOptionsRequest=request;
   const render=(runners,value,unavailable)=>{
     const options=[new Option(inheritedLabel,'')];
     for(const runner of runners){
-      if(!runner.canUseInProject)continue;
+      if(!runner.canUseInProject||runner.os==='windows'&&!allowWindows?.(runner))continue;
       const suffix=runner.status==='online'?'':lfT(' · 离线',' · Offline');
       options.push(new Option((runner.name||runner.id)+suffix,runner.id));
     }
@@ -519,7 +608,7 @@ function renderRunnersView(){
       r.os==='windows'?'':runnerPrivilegedSandboxHTML(r,!shared)
     ].filter(Boolean).join('');
     const toolButtons=[
-      shared?'':`<button class="button ghost small" type="button" data-runner-workspace-root="${escapeHTML(r.id)}" aria-haspopup="dialog" ${r.status==='online'?'':'disabled'}>${huiIcon('folder')}<span>${lfT('工作区目录','Workspace root')}</span></button>`,
+      shared||r.os==='windows'?'':`<button class="button ghost small" type="button" data-runner-workspace-root="${escapeHTML(r.id)}" aria-haspopup="dialog" ${r.status==='online'?'':'disabled'}>${huiIcon('folder')}<span>${lfT('工作区目录','Workspace root')}</span></button>`,
       shared?'':`<button class="button ghost small" type="button" data-runner-share="${escapeHTML(r.id)}" aria-haspopup="dialog">${huiIcon('users')}<span>${lfT('共享项目','Shared projects')}${r.sharedProjectIds?.length?lfT(`（${r.sharedProjectIds.length}）`,` (${r.sharedProjectIds.length})`):''}</span></button>`,
       shared||r.status==='online'?'':`<button class="button danger-outline small" type="button" data-remove-runner="${escapeHTML(r.id)}" title="机器已不再使用时移除绑定">${huiIcon('trash')}<span>移除</span></button>`
     ].filter(Boolean).join('');
@@ -537,7 +626,7 @@ function renderRunnersView(){
           <small>${escapeHTML(osLabel)} · ${escapeHTML(r.arch||'?')} · Runner ${escapeHTML(r.runnerVersion||lfT('未知','unknown'))}</small>
           ${runnerLoadHTML(r)}
         </div>
-        <div class="runner-head-actions">${runnerStatusLabel(r.status,r.lastSeenAt)}${shared?'':`<button class="button ghost runner-check-update" type="button" data-runner-check-update="${escapeHTML(r.id)}" ${r.status!=='online'?'disabled':checking?'aria-disabled="true"':''}>${huiIcon(checking?'arc-spinner':'refresh')}${checking?lfT('处理中…','Working…'):lfT('检查更新','Check for updates')}</button>`}</div>
+        <div class="runner-head-actions">${runnerStatusLabel(r.status,r.lastSeenAt)}${shared||r.os==='windows'?'':`<button class="button ghost runner-check-update" type="button" data-runner-check-update="${escapeHTML(r.id)}" ${r.status!=='online'?'disabled':checking?'aria-disabled="true"':''}>${huiIcon(checking?'arc-spinner':'refresh')}${checking?lfT('处理中…','Working…'):lfT('检查更新','Check for updates')}</button>`}</div>
       </div>
       <div class="runner-runtime-list${shared?' is-shared':''}">
         ${cliRows?`<div class="runner-runtime-heading"><span>CLI</span><button class="runner-auth-help" type="button" data-runner-auth-help aria-label="${lfT('模型认证说明','Model authentication help')}" aria-haspopup="dialog">${lfT('模型认证','Model auth')} ${huiIcon('info')}</button></div>`:''}
@@ -556,6 +645,9 @@ function renderRunnersView(){
     if(focusedPlatform)platformDefault.focus({preventScroll:true});
   }
   // Bind click handlers via JS (CSP blocks inline onclick attributes).
+  list.querySelectorAll('[data-windows-codex-probe]').forEach(button=>{
+    button.onclick=()=>probeWindowsCodex(runners.find(r=>r.id===button.dataset.windowsCodexProbe));
+  });
   list.querySelectorAll('[data-set-default]').forEach(btn=>btn.onclick=()=>{
     setDefaultRunner(btn.dataset.setDefault||'');
   });

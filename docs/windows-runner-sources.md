@@ -9,19 +9,35 @@
 | Original Windows contributions · Windows 原始贡献 | AaronWangCong, [#881](https://github.com/Tencent/LoopForge/pull/881), [#882](https://github.com/Tencent/LoopForge/pull/882), [#875](https://github.com/Tencent/LoopForge/pull/875) |
 | Process tree regression tests · 进程树回归测试 | [Jian-debug/LoopForge process_windows_test.go](https://github.com/Jian-debug/LoopForge/blob/b18ce22e06fb9378ab7750258f3da02d23e97f58/internal/processgroup/process_windows_test.go) |
 | License · 许可 | [LoopForge MIT and third-party notices · MIT 与第三方声明](../LICENSE), [community license · 社区许可](https://github.com/Jian-debug/LoopForge/blob/b18ce22e06fb9378ab7750258f3da02d23e97f58/LICENSE) |
+| Role selection and built-in Gate · 角色选择和内置 Gate | [LoopForge role UI](https://github.com/Tencent/LoopForge/blob/v0.4.6/web/app/agents.js), [Gate](https://github.com/Tencent/LoopForge/blob/v0.4.6/internal/engine/gate_submit.go) |
+| Codex CLI | [0.179.0](https://github.com/openai/codex/releases/tag/rust-v0.179.0), [Apache-2.0](https://github.com/openai/codex/blob/rust-v0.179.0/LICENSE), [model/list](https://developers.openai.com/codex/app-server/), [JSONL events · 事件](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/exec/src/event_processor_with_jsonl_output.rs#L573-L664) |
 
 ## Scope
 
 The fork adapts selected changes for the Windows x64 runner and keeps the existing Go dependencies, event protocol and Unix behavior. Build `./cmd/agentflow-runner` and `./cmd/agentflow-gate-mcp` from the same revision. Place `agentflow-gate-mcp.exe` beside `agentflow-runner.exe`. Run the Windows runner with `-auto-update=false`.
 
-Windows Codex reads generated instructions and the built-in Gate configuration directly, without creating symbolic links. Additional role assets, interactive terminals, the browser, Git review snapshots, Git helpers and host caches are outside this build's scope. Job Objects manage process lifetimes only. Building the binaries does not authorize dispatch or model use.
+Windows Codex reads the fixed role prompt and the built-in Gate configuration directly, without creating symbolic links. Additional role assets, interactive terminals, the browser, Git review snapshots, Git helpers and host caches are outside this build's scope. Job Objects manage process lifetimes only. Building the binaries does not authorize dispatch or model use.
 
-Runner `0.13.9` on Windows x64 uses the existing personal binding code, session and heartbeat. Discovery reports only `codex.exe` and leaves execution unavailable. Dispatch requires the verified `windows_codex_loop_v1` capability, local login, a discovered model and reasoning effort, and one Codex node explicitly assigned by the owner. Runs are serial. Losing the capability or model fails affected queued tasks. Retry and resume require a new manual run. This build does not advertise the verified capability.
+### One manual read-only run
+
+Runner `0.13.10` on Windows x64 reuses personal binding, sessions and heartbeats. Discovery alone leaves execution disabled. The owner explicitly checks the local login and Codex model list on the runner page. A successful check enables `windows_codex_loop_v1`. Reconnect, a changed login or a failed check requires a fresh owner check. Earlier builds cannot opt in.
+
+1. Share the machine with the project. Choose the same machine in a private project role and its only agent step. Choose Codex, a model and reasoning effort from the verified list. Use a dedicated native project sandbox without extra settings, a single attempt, no rework and stop on failure.
+2. Put the fixed instructions in the versioned role prompt. Name `材料 A/库存.txt` and require one read, one built-in `submit_gate_result` and the same single-line result in a passing Gate's `reason` and the final reply. Do not attach a repository, free-form input, knowledge, skills or extra tools. The role prompt goes to stdin without interpolation or additional role instructions.
+3. Place the nonempty UTF-8 file at `<runner workspace root>/材料 A/库存.txt`. In the run dialog choose the task workspace and enter the SHA-256 of the original bytes. `POST /api/runs/preflight` takes `projectId`, `workflowId`, empty `repositoryId` and `materialSHA256`. After reviewing the complete selection, the owner sends the returned `windowsCodex` object and the same project, workflow and repository IDs to `POST /api/runs`. Editing the digest resets consent.
+4. The runner verifies the digest and stages only that file in a fresh task workspace. The run requires a matching read, Gate, reply and separate proof of the actual model and reasoning effort. A failure or interruption stops the run. No retry, session restore, manual pass or workspace export is allowed. Check the run and its trace before starting a separate run.
 
 ## 范围
 
 本 Fork 选取社区适配中的 Windows x64 执行机改动，沿用现有 Go 依赖、事件协议与 Unix 行为。从同一提交构建 `./cmd/agentflow-runner` 和 `./cmd/agentflow-gate-mcp`，将 `agentflow-gate-mcp.exe` 与 `agentflow-runner.exe` 放在同一目录。运行时使用 `-auto-update=false`。
 
-Windows Codex 直接使用生成的说明和内置 Gate 配置，无需创建符号链接。本次范围不含额外角色资产、交互终端、浏览器、Git 评审快照、Git 辅助程序与宿主缓存。Job Objects 仅管理进程生命周期。构建成功不代表允许派发或调用模型。
+Windows Codex 直接使用固定角色说明和内置 Gate 配置，无需创建符号链接。本次范围不含额外角色资产、交互终端、浏览器、Git 评审快照、Git 辅助程序与宿主缓存。Job Objects 仅管理进程生命周期。构建成功不代表允许派发或调用模型。
 
-Windows x64 执行机 `0.13.9` 沿用个人绑定码、会话和心跳。发现阶段仅上报 `codex.exe`，暂不可执行。派发须同时满足已验证的 `windows_codex_loop_v1` 能力、本机账号登录、已发现的模型和推理等级，以及机主手动指定的单个 Codex 节点。任务串行运行。撤回能力或模型后，受影响的排队任务立即失败。需要重试或继续时，由机主重新手动发起。本版执行机尚未上报已验证能力。
+### 手动发起一次只读运行
+
+Windows x64 执行机 `0.13.10` 沿用个人绑定、会话和心跳。仅发现 CLI 时不能执行。机主在执行机器页主动探测本机登录和 Codex 模型目录。验证成功后才启用 `windows_codex_loop_v1`。断线重连、账号变化或探测失败后须由机主重新探测。旧版执行机无法启用此能力。
+
+1. 将机器共享给项目。在项目内的非共享角色和唯一 Agent 步骤中手选同一台机器，从实测目录选择 Codex、模型和推理档位。使用无附加配置的项目专属原生沙箱，尝试一次、零返工，失败即停。
+2. 固定说明写入版本化的角色提示词，注明 `材料 A/库存.txt`，要求只读取一次、仅调用一次内置 `submit_gate_result`，通过时 `reason` 与最终回复使用同一行结果。不要关联仓库、自由输入、知识库、技能或额外工具。通过标准输入原样传入角色说明，不展开变量或追加角色提示。
+3. 将非空 UTF-8 文件放在 `<执行机任务工作区根目录>/材料 A/库存.txt`。启动框中选择任务工作区，填写原文件字节的 SHA-256。向 `POST /api/runs/preflight` 提交 `projectId`、`workflowId`、空 `repositoryId` 和 `materialSHA256`。机主核对全部选择后，向 `POST /api/runs` 提交返回的完整 `windowsCodex` 对象及相同的项目、流程和仓库标识。修改摘要会取消确认。
+4. 执行机核对摘要后只将该文件放入新任务工作区。成功须有相符的文件读取、Gate、最终答复，以及独立的实际模型与推理档位证据。失败或中断即停止，不支持重试、恢复会话、人工通过或导出工作区。需要再次执行时，先核对原运行及轨迹，再单独发起新运行。

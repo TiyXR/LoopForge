@@ -315,6 +315,7 @@ async function renderWorkflowStartPreflight(host,workflow,options={}){
       check=await options.loadCheck();
     }else{
       const payload={workflowId:workflow.id,projectId,repositoryId};
+      if(options.materialSHA256)payload.materialSHA256=options.materialSHA256;
       if(options.draft)payload.draft=workflow;
       check=await api('/api/runs/preflight',{method:'POST',silent:true,body:JSON.stringify(payload)});
     }

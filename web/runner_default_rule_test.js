@@ -17,11 +17,27 @@ assert.equal(blocker({status: 'online', runnerVersion: '0.8.0'}), '');
 assert.match(blocker({os: 'windows', status: 'online', runnerVersion: '0.13.9'}), /手动指定/);
 context.runnerCLILabels = {codex: 'Codex'};
 context.escapeHTML = s => s;
-vm.runInContext(extract('runnerRuntimeHTML'), context);
+context.state.currentUser = {id: 1};
+context.runnerRuntimeTests = new Set();
+vm.runInContext(extract('windowsCodexOwner') + extract('canProbeWindowsCodex') + extract('windowsCodexReady') + extract('runnerRuntimeHTML'), context);
 const row = (status, runtimeStatus) => context.runnerRuntimeHTML({os: 'windows', status}, {provider: 'codex', status: runtimeStatus, binaryPath: 'codex.exe'}, false);
 assert.match(row('online', 'offline'), /已发现，尚不可执行/);
 assert.match(row('offline', 'online'), /尚不可执行/);
-assert.match(row('online', 'online'), /只读 LOOP/);
+assert.match(row('online', 'online'), /尚不可执行/);
+const rt = {provider: 'codex', status: 'online', authMode: 'local', version: '0.179.0',
+  windowsIdentity: {accountAlias: 'a'.repeat(24), workspaceAlias: 'b'.repeat(24)}, capabilities: ['windows_codex_loop_v1']};
+const machine = {id: 'm', os: 'windows', arch: 'amd64', status: 'online', ownerUserId: 1, runnerVersion: '0.13.10', runtimes: [rt]};
+assert.match(context.runnerRuntimeHTML(machine, rt, false), /仅限单次只读/);
+assert.doesNotMatch(context.runnerRuntimeHTML(machine, rt, true), /aaaaaaaaaaaaaaaaaaaaaaaa|data-windows-codex-probe/);
+for (const drift of [{runnerVersion:'0.13.9'},{runnerVersion:'0.13.11'},{arch:'arm64'}]) {
+  const row = context.runnerRuntimeHTML({...machine,...drift}, rt, false);
+  assert.match(row, /尚不可执行/);
+  assert.match(row, /data-windows-codex-probe="m" disabled/);
+}
+for (const change of [{version:'0.178.0'},{version:'0.180.0'},{capabilities:['windows_codex_loop_v1','other']},{windowsIdentity:{accountAlias:'invalid'}}]) {
+  assert.equal(context.windowsCodexReady({...machine,runtimes:[{...rt,...change}]}),false);
+}
+assert.match(context.runnerRuntimeHTML({...machine, runtimes: [{...rt, capabilities: ['windows_codex_catalog_v1']}]}, rt, false), /尚不可执行/);
 assert.doesNotMatch(row('online', 'offline'), /checkbox|select|data-runner-runtime-menu/);
 context.lfT = (_, en) => en;
 assert.match(row('online', 'offline'), /execution unavailable/);

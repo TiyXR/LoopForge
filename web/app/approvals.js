@@ -554,6 +554,10 @@ function failedNodeRecoveryCalloutHTML(runId,node,nr,{run=cachedRun(runId),advan
   }else if(nr?.error){
     sections.push(`<div class="callout-section"><strong class="callout-label">失败原因</strong><p class="callout-text" data-i18n-data>${escapeHTML(String(nr.error).split(/\r?\n/)[0])}</p>${credentialActionHTML(nr.error)}</div>`);
   }
+  if(run?.executionContext?.windowsCodex){
+    const note=lfT('本次运行已停止。请核对失败原因，由机主重新确认后发起新运行。','This run has stopped. Check the cause, then have the owner review and start a new run.');
+    return `<div class="approval-callout">${sections.join('')}<p class="callout-hint">${note}</p></div>`;
+  }
   const isScript=isScriptWorkflowNode(node),waiting=nr?.status==='waiting_approval';
   if(!recovery){
     const hint=nodeNeedsRoutingDecision(run,node)?lfT('该步骤负责选择下游分支，重试后才能生成有效路由。','This step selects a downstream branch. Retry it to generate a valid route.')
