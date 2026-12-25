@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -56,6 +57,17 @@ func (c *windowsCheckout) configurationDigest() string {
 func (s *WindowsCodex) bindRole(task domain.RunnerTask, r *windowsRoleTurn) error {
 	c, inv := s.checkout, task.Invocation
 	references := map[string]any{"servicePath": c.ServicePath}
+	brief, err := domain.ParseWindowsDesignBrief(task.Prompt)
+	if err != nil {
+		return errWindowsMaterial
+	}
+	if f := brief.Focus; f != nil && f.Read != nil && f.Read.Role == r.Key {
+		r.read = f.Read
+		path := filepath.Join(c.ServicePath, filepath.FromSlash(r.read.Path))
+		r.readCommand = fmt.Sprintf("Get-Content -LiteralPath '%s' -Encoding UTF8 | Select-Object -Skip %d -First %d",
+			strings.ReplaceAll(path, "'", "''"), r.read.StartLine-1, r.read.EndLine-r.read.StartLine+1)
+		references["readCommand"] = r.readCommand
+	}
 	note := "\n\n本次宿主核对的输入。按 inputs 读取当前交接，servicePath 是只读业务源码目录。不要执行 Git、创建临时源码或另存报告，产物中只记录仓库相对路径。"
 	if r.Key == "development" || r.Key == "review" || r.Key == "test" {
 		note += "上游返工由机主确认。开发遇到依赖、选型或范围变化时先停止写入并用 rework 退设计，评审或测试发现业务缺陷用 rework 退开发（无编码时退设计）。执行条件不足用 fail，勿把未运行的检查写成已通过。"
@@ -130,10 +142,17 @@ func (s *WindowsCodex) FinishRole(ctx context.Context, task domain.RunnerTask) e
 	if !gate.MatchesWindowsCodexResult(task.Result) {
 		return errWindowsGate
 	}
+	brief, err := domain.ParseWindowsDesignBrief(task.Prompt)
+	if err != nil {
+		return errWindowsMaterial
+	}
+	if f := brief.Focus; f != nil && f.Read != nil && f.Read.Role == c.role.Key &&
+		(s.role == nil || s.role.read == nil || *s.role.read != *f.Read || !s.role.readVerified) {
+		return errWindowsRead
+	}
 	if c.role.Key == "test" {
-		brief, err := domain.ParseWindowsDesignBrief(task.Prompt)
 		ran := out.WindowsTest
-		if err != nil || ran == nil || ran.TaskID != task.ID || ran.CandidateSHA != c.HeadSHA ||
+		if ran == nil || ran.TaskID != task.ID || ran.CandidateSHA != c.HeadSHA ||
 			ran.ConfigurationDigest != c.configurationDigest() || !ran.Passed(brief.AcceptanceIDs) {
 			return errWindowsTest
 		}

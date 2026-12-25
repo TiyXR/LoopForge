@@ -13,7 +13,7 @@ import (
 const (
 	RunnerVersionWindowsCodex     = "0.13.10"
 	RuntimeCapabilityWindowsCodex = "windows_codex_loop_v1"
-	RunnerVersionWindowsRoles     = "0.13.11"
+	RunnerVersionWindowsRoles     = "0.13.12"
 	RuntimeCapabilityWindowsRoles = "windows_codex_loop_v2"
 	WindowsCodexUnavailable       = "Windows 个人机器的 Codex 只读沙箱与本机账号登录尚未验证，不能执行任务"
 	WindowsWorkspaceUnavailable   = "Windows 个人机器不支持工作区操作、对话或维护"

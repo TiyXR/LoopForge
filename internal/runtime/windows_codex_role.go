@@ -1,10 +1,9 @@
 package runtime
 
 import (
-	"cmp"
 	"encoding/json"
 	"errors"
-	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -26,8 +25,11 @@ type windowsRoleTurn struct {
 	used                       bool
 	profile                    windowsMXC
 	writable                   []string
-	localContext               string
+	prompt, localContext       string
 	test                       *domain.WindowsTestExecution
+	read                       *domain.WindowsFocusRead
+	readCommand                string
+	readVerified               bool
 }
 
 // The v1 Prepare path never infers a role from a prompt or filename.
@@ -62,17 +64,8 @@ func (s *WindowsCodex) PrepareRole(r *ExecutorRunner, task domain.RunnerTask, bi
 		}
 		delete(schema.Properties, field)
 	}
-	// Preserve the engine's order for equal priorities. Display names,
-	// templates, repository files and unbound tools are not instructions.
-	rules := slices.Clone(inv.Assets.Rules)
-	slices.SortStableFunc(rules, func(a, b domain.RuleDefinition) int { return cmp.Compare(b.Priority, a.Priority) })
-	lines := []string{fmt.Sprintf("role=%s\nroleVersion=%d\nruleVersion=%s", binding.Key, inv.Agent.Version, binding.RuleVersion)}
-	for _, rule := range rules {
-		lines = append(lines, rule.Content)
-	}
-	lines = append(lines, inv.Agent.Prompt)
 	role := &windowsRoleTurn{WindowsCodexRole: binding, version: inv.Agent.Version, path: inv.Agent.ArtifactOutputs[0].Path,
-		instructions: strings.Join(lines, "\n\n"), required: schema.Required, tools: make(map[string]string)}
+		instructions: binding.Instructions(task), prompt: task.Prompt, required: schema.Required, tools: make(map[string]string)}
 	if inv.WindowsRole != nil {
 		if *inv.WindowsRole != binding || s.checkout == nil || s.checkout.role != binding {
 			return CommandSpec{}, errWindowsCheckout
@@ -171,9 +164,12 @@ func (t *windowsTurn) completed() {
 	event := domain.TelemetryEvent{Category: "lifecycle", Name: "agent.completed", Phase: "finish"}
 	if r := t.role; r != nil {
 		event.Attributes = map[string]any{
-			"role": r.Key, "roleSHA256": r.SHA256, "instructionsSHA256": WorkspaceContentSHA(r.instructions),
+			"role": r.Key, "roleSHA256": r.SHA256,
 			"schemaSHA256": WorkspaceContentSHA(r.Schema), "artifactSHA256": WorkspaceContentSHA(r.answer),
 			"gateDecision": t.decision, "webSearch": r.searches,
+		}
+		if t.input != nil && t.input.sent {
+			maps.Copy(event.Attributes, t.input.receipt)
 		}
 	}
 	t.emit(event)

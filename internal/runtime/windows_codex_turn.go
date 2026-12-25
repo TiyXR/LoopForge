@@ -191,6 +191,8 @@ func (t *windowsTurn) emitFailure(err error) {
 			kind = "model_rerouted"
 		case errWindowsRead:
 			kind = "material_read"
+		case errWindowsMaterial:
+			kind = "material_input"
 		case errWindowsGate:
 			kind = "gate_result"
 		case errWindowsUsage:
@@ -254,6 +256,10 @@ func (s *WindowsCodex) runTurn(ctx context.Context, sink EventSink) (line string
 	defer stop()
 	cmd := s.cli(process, s.command.Argv[1:]...)
 	cmd.Stdin = s.command.Stdin
+	if err = turn.bindInput(cmd); err != nil {
+		turn.emitFailure(err)
+		return "", err
+	}
 	_, processErr := runCommand(cmd, func(e domain.TelemetryEvent) {
 		turn.observe(e)
 		if turn.failure != nil {
@@ -262,6 +268,9 @@ func (s *WindowsCodex) runTurn(ctx context.Context, sink EventSink) (line string
 	})
 	if ctx.Err() != nil {
 		return "", ctx.Err()
+	}
+	if turn.input != nil && !turn.input.sent && turn.failure == nil {
+		turn.failure = windowsEvidenceError{errWindowsMaterial, "stdin_incomplete"}
 	}
 	if ownerErr := s.checkOwner(ctx); ownerErr != nil {
 		return "", ownerErr

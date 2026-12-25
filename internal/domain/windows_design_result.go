@@ -104,6 +104,9 @@ func (f WindowsDesignFacts) checkRequirementResult(flow WindowsDesignFlow, a Art
 		}
 		ids = append(ids, criterion.ID)
 	}
+	if focus := flow.Brief.Focus; focus != nil && (!sameWindowsSet(req.NonGoals, focus.NonGoals) || !sameWindowsSet(req.Superseded, focus.Supersedes)) {
+		return errDesignScope
+	}
 	if !within(ids, req.AcceptanceIDs) {
 		return errDesignScope
 	}
@@ -132,7 +135,7 @@ func (f WindowsDesignFacts) checkResult(flow WindowsDesignFlow, a Artifact, stat
 	}
 	task, b := f.Design.Task, flow.Brief
 	var d windowsDesign
-	if task.NodeID != flow.Design || task.ID == f.Requirements.Task.ID || a.ID == req.ID || !matchesWindowsInputs(task.Invocation.Inputs, req) ||
+	if task.NodeID != flow.Design || task.ID == f.Requirements.Task.ID || a.ID == req.ID || !b.matchesWindowsInputs("design", task.Invocation.Inputs, req) ||
 		!decodeWindowsDocument(a.Content, &d) || !d.matches(b, task) || d.Goal != b.Goal ||
 		!nonblank(d.Coverage, d.Rationale, d.Scope, d.RiskAndRollback) || !uniqueList(d.Alternatives) || len(d.Alternatives) == 0 ||
 		!uniqueList(d.Removals) || !uniqueList(d.Preserve) || len(d.Preserve) == 0 ||

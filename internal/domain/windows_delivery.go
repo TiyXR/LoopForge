@@ -56,7 +56,7 @@ func (f WindowsDesignFacts) roleInput(flow WindowsDesignFlow, id string) (Window
 		return none, err
 	}
 	in.Artifacts = append(in.Artifacts, design)
-	if f.PreviousCandidateSHA != "" && !matchesWindowsInputs(f.PreviousCandidateInputs, req, design) {
+	if f.PreviousCandidateSHA != "" && !flow.Brief.matchesWindowsInputs("development", f.PreviousCandidateInputs, req, design) {
 		return none, errWindowsCandidate
 	}
 	if id == flow.Development {
@@ -98,7 +98,7 @@ func (f WindowsDesignFacts) roleInput(flow WindowsDesignFlow, id string) (Window
 			return none, err
 		}
 		t := f.Review.Task
-		if t.Invocation.WindowsCandidateSHA != in.CandidateSHA || !matchesWindowsInputs(t.Invocation.Inputs, in.Artifacts...) ||
+		if t.Invocation.WindowsCandidateSHA != in.CandidateSHA || !flow.Brief.matchesWindowsInputs("review", t.Invocation.Inputs, in.Artifacts...) ||
 			checkWindowsReview(flow.Brief, t, art.Content) != nil {
 			return none, errWindowsReview
 		}
@@ -120,17 +120,17 @@ func (f WindowsDesignFacts) candidate(flow WindowsDesignFlow, a Artifact, status
 		parent = f.PreviousCandidateSHA
 	}
 	c := task.Outputs.WindowsCandidate
-	if err != nil || task.Invocation.WindowsCandidateSHA != parent || !matchesWindowsInputs(task.Invocation.Inputs, req, design) ||
+	if err != nil || task.Invocation.WindowsCandidateSHA != parent || !flow.Brief.matchesWindowsInputs("development", task.Invocation.Inputs, req, design) ||
 		!c.matches(task, flow.Brief, a, files) {
 		return "", errWindowsCandidate
 	}
 	return c.SHA, nil
 }
 
-func matchesWindowsHandoff(task RunnerTask, in WindowsRoleInput) bool {
+func (b WindowsDesignBrief) matchesWindowsHandoff(task RunnerTask, in WindowsRoleInput) bool {
 	inv := task.Invocation
 	return inv != nil && task.Prompt == in.Prompt && inv.WindowsCandidateSHA == in.CandidateSHA &&
-		inv.WindowsFeedback == in.Feedback && matchesWindowsInputs(inv.Inputs, in.Artifacts...)
+		inv.WindowsFeedback == in.Feedback && b.matchesWindowsInputs(inv.WindowsRole.Key, inv.Inputs, in.Artifacts...)
 }
 
 // CheckRoleResult runs while the node is still running and before any result
@@ -167,7 +167,7 @@ func (f WindowsDesignFacts) CheckRoleResult(id string, attempt int, artifacts []
 	if _, err = f.verifyResult(flow, ev, a, "running"); err != nil {
 		return err
 	}
-	if !matchesWindowsHandoff(ev.Task, in) {
+	if !flow.Brief.matchesWindowsHandoff(ev.Task, in) {
 		return errWindowsCandidate
 	}
 	if id == flow.Review {

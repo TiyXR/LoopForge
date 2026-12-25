@@ -32,13 +32,16 @@ func (s *WindowsCodex) runRoleTests(ctx context.Context, sink EventSink) error {
 		return err
 	}
 	result.TaskID, result.CandidateSHA, result.ConfigurationDigest = s.id, c.HeadSHA, c.configurationDigest()
-	s.role.test = result
-	report, err := json.Marshal(result)
-	if err != nil {
+	return s.appendRoleTest(result)
+}
+
+func (s *WindowsCodex) appendRoleTest(result *domain.WindowsTestExecution) error {
+	report, err := domain.WindowsTestInput(result)
+	if err != nil || report == "" {
 		return errWindowsTest
 	}
-	const note = "\n\n本次宿主测试的实际结果。按验收编号核对 stdout 的 cases，逐字引用 expected 和 actual，commandOrJob 使用 command，exitCode 为整个进程的退出值。非零、失败、跳过、缺项或缺证不得通过。无需重复执行。\n"
-	s.command.Stdin = io.MultiReader(s.command.Stdin, strings.NewReader(note+string(report)))
+	s.role.test = result
+	s.command.Stdin = io.MultiReader(s.command.Stdin, strings.NewReader(report))
 	return nil
 }
 

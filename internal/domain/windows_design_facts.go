@@ -104,7 +104,7 @@ func (f WindowsDesignFacts) checkedInput(task RunnerTask) (WindowsRoleInput, err
 	if err != nil {
 		return none, err
 	}
-	if !matchesWindowsHandoff(task, in) {
+	if !flow.Brief.matchesWindowsHandoff(task, in) {
 		return none, errDesignScope
 	}
 	return in, nil
@@ -185,11 +185,15 @@ func (f WindowsDesignFacts) artifact(nodeID, name string) (Artifact, error) {
 
 // A reworked artifact may have exactly the same bytes as its predecessor.
 // Both the ID and the hash must match the handoff frozen into the invocation.
-func matchesWindowsInputs(inputs []RunnerInputFile, artifacts ...Artifact) bool {
+func (b WindowsDesignBrief) matchesWindowsInputs(key string, inputs []RunnerInputFile, artifacts ...Artifact) bool {
 	if len(inputs) != len(artifacts) {
 		return false
 	}
-	for _, a := range artifacts {
+	for _, raw := range artifacts {
+		a, err := b.WindowsInput(key, raw)
+		if err != nil {
+			return false
+		}
 		if !slices.ContainsFunc(inputs, func(in RunnerInputFile) bool {
 			return in.ArtifactID == a.ID && in.SHA256 == a.SHA256 && !in.Restore &&
 				SafeWorkspaceRelPath(in.Path) && strings.HasPrefix(in.Path, ".agentflow/inputs/") &&
@@ -228,6 +232,18 @@ func (f WindowsDesignFacts) verifyResult(flow WindowsDesignFlow, e WindowsRoleEv
 // nonzero exit, but cannot ignore a missing, partial or unmatched finish.
 func (e WindowsRoleEvidence) checkTrace(a *Artifact) ([]WindowsCodexSearch, error) {
 	role := e.Task.Invocation.WindowsRole
+	var reads windowsReadTrace
+	focused := false
+	if a != nil {
+		b, err := ParseWindowsDesignBrief(e.Task.Prompt)
+		if err != nil {
+			return nil, err
+		}
+		focused = b.Focus != nil
+		if focused && b.Focus.Read != nil && b.Focus.Read.Role == role.Key {
+			reads.expected = b.Focus.Read
+		}
+	}
 	var completed bool
 	var lastExit int
 	var seq int64
@@ -247,6 +263,8 @@ func (e WindowsRoleEvidence) checkTrace(a *Artifact) ([]WindowsCodexSearch, erro
 			Name, Category, Phase, RunID, NodeID, Level string
 			Timestamp                                   time.Time
 			Attributes                                  struct {
+				windowsInputReceipt
+				windowsCommandReceipt
 				WindowsStage, TestSHA256                                     string
 				PID                                                          int
 				ExitCode                                                     *int
@@ -257,6 +275,16 @@ func (e WindowsRoleEvidence) checkTrace(a *Artifact) ([]WindowsCodexSearch, erro
 		}
 		if json.Unmarshal([]byte(record.Data), &event) != nil {
 			return nil, errDesignEvidence
+		}
+		if focused && event.Name == "codex.command" {
+			c := event.Attributes.windowsCommandReceipt
+			c.ExitCode = event.Attributes.ExitCode
+			if completed || record.Seq <= seq || step != len(stages)-1 || event.Category != "tool" || event.Phase != "finish" ||
+				event.RunID != "" && event.RunID != e.Task.RunID || event.NodeID != "" && event.NodeID != e.Task.NodeID || !reads.observe(c) {
+				return nil, errDesignEvidence
+			}
+			seq = record.Seq
+			continue
 		}
 		if event.Name != "agent.completed" && event.Name != "process.finished" && event.Name != "process.started" {
 			continue
@@ -297,6 +325,9 @@ func (e WindowsRoleEvidence) checkTrace(a *Artifact) ([]WindowsCodexSearch, erro
 		}
 		if step != len(stages) || event.Phase != "finish" || event.Category != "lifecycle" || v.Role != role.Key || v.RoleSHA256 != role.SHA256 ||
 			v.SchemaSHA256 != windowsDigest(role.Schema) || a != nil && (v.ArtifactSHA256 != a.SHA256 || v.GateDecision != "pass") {
+			return nil, errDesignEvidence
+		}
+		if focused && (!v.windowsInputReceipt.valid(e.Task) || reads.expected != nil && !reads.matched) {
 			return nil, errDesignEvidence
 		}
 		completed, searches = true, v.WebSearch

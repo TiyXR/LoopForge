@@ -5,6 +5,7 @@ import (
 	"errors"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 
 	"golang.org/x/text/encoding/simplifiedchinese"
 	"golang.org/x/text/encoding/unicode"
@@ -64,6 +65,7 @@ type windowsTurn struct {
 	observer                     *ProtocolObserver
 	sink                         EventSink
 	role                         *windowsRoleTurn
+	input                        *windowsRoleInput
 	decision                     string
 	material, path, thread, gate string
 	home, command                string
@@ -105,11 +107,16 @@ func (t *windowsTurn) matchesOutput(command, output string) bool {
 	if normalizedMaterial(output) == want {
 		return true
 	}
+	body, ok := t.stripTempWarning(command, output)
+	return ok && normalizedMaterial(body) == want
+}
+
+func (t *windowsTurn) stripTempWarning(command, output string) (string, bool) {
 	// PowerShell 7 can prepend a misdecoded MXC Temp warning. Match only
 	// that exact first line, including this invocation's private HOME.
 	line, body, ok := strings.Cut(output, "\r\n")
 	if !ok || t.home == "" || !windowsPwsh.MatchString(command) {
-		return false
+		return "", false
 	}
 	bad := strings.Repeat("\ufffd", 12)
 	prefix := "\u05b8" + bad + "\u013f\u00bc \""
@@ -118,20 +125,20 @@ func (t *windowsTurn) matchesOutput(command, output string) bool {
 	home, id, found := strings.Cut(path, `\tmp\Packages\sandbox.{`)
 	id, end := strings.CutSuffix(id, suffix)
 	if !ok || !found || !end || !windowsCodexUUID.MatchString(id) {
-		return false
+		return "", false
 	}
 	if home != t.home {
 		// The CLI decodes GBK output as lossy UTF-8, including the path.
 		encoded, err := simplifiedchinese.GBK.NewEncoder().String(t.home)
 		if err != nil {
-			return false
+			return "", false
 		}
 		decoded, err := unicode.UTF8.NewDecoder().String(encoded)
 		if err != nil || home != decoded {
-			return false
+			return "", false
 		}
 	}
-	return normalizedMaterial(body) == want
+	return body, true
 }
 
 // Require a complete relative path operand. Substrings such as
@@ -175,8 +182,8 @@ func (t *windowsTurn) observe(e domain.TelemetryEvent) {
 			windowsSearchItem
 			Changes                                                                 []windowsPatchChange
 			ID, Type, Status, Server, Tool, Message, Severity, Phase, Command, Text string
-			Exit                                                                    *int   `json:"exit_code"`
-			Output                                                                  string `json:"aggregated_output"`
+			Exit                                                                    *int    `json:"exit_code"`
+			Output                                                                  *string `json:"aggregated_output"`
 			Result                                                                  *struct{ IsError bool }
 			Error                                                                   *struct{}
 			Arguments                                                               domain.GateResult
@@ -184,6 +191,11 @@ func (t *windowsTurn) observe(e domain.TelemetryEvent) {
 	}
 	if t.finished {
 		t.failure = windowsEventOrder
+		return
+	}
+	// encoding/json replaces malformed UTF-8 before returning string fields.
+	if t.role != nil && !utf8.ValidString(e.Message) {
+		t.failure = windowsInvalidFrame
 		return
 	}
 	if err := json.Unmarshal([]byte(e.Message), &event); err != nil {
@@ -249,7 +261,11 @@ func (t *windowsTurn) observe(e domain.TelemetryEvent) {
 			return
 		case "command_execution":
 			if t.role != nil {
-				t.failure = t.roleCommand(event.Type, item.ID, item.Command, item.Status, item.Exit)
+				if event.Thread != "" && event.Thread != t.thread {
+					t.failure = windowsInvalidThread
+					return
+				}
+				t.failure = t.roleCommand(event.Type, item.ID, item.Command, item.Status, item.Exit, item.Output)
 				return
 			}
 			if event.Type == "item.started" {
@@ -271,7 +287,7 @@ func (t *windowsTurn) observe(e domain.TelemetryEvent) {
 				t.failure = windowsEvidenceError{errWindowsRead, "command_status"}
 			case item.Command != t.command:
 				t.failure = windowsEvidenceError{errWindowsRead, "command_changed"}
-			case !t.matchesOutput(item.Command, item.Output):
+			case item.Output == nil || !t.matchesOutput(item.Command, *item.Output):
 				t.failure = windowsEvidenceError{errWindowsRead, "output_mismatch"}
 			default:
 				t.read = true
@@ -284,6 +300,10 @@ func (t *windowsTurn) observe(e domain.TelemetryEvent) {
 				return
 			}
 			decision := item.Arguments.Decision
+			if decision == "pass" && t.role != nil && t.role.read != nil && !t.role.readVerified {
+				t.failure = errWindowsRead
+				return
+			}
 			valid := decision == "pass" || t.role != nil && (decision == "fail" || decision == "rework")
 			if item.Server != gateMCPServerID || item.Tool != "submit_gate_result" || item.Error != nil ||
 				!valid || strings.TrimSpace(item.Arguments.Reason) == "" ||

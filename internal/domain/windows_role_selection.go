@@ -22,7 +22,7 @@ func (f WindowsDesignFacts) commonRule(b WindowsDesignBrief) (RuleDefinition, er
 		}
 		common = r
 	}
-	if common.ID == "" {
+	if common.ID == "" || (b.Focus != nil || b.RuleVersion == focusRules) && common.Priority != 100 {
 		return RuleDefinition{}, errWindowsRole
 	}
 	return common, nil

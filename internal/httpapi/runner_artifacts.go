@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"errors"
+	"io"
 	"net/http"
 	"slices"
 	"strings"
@@ -95,6 +96,28 @@ func (h *runnersHandlers) runnerTaskInputFile(c *gin.Context) {
 			return
 		}
 		defer body.Close()
+		if role := task.Invocation.WindowsRole; role != nil {
+			b, err := domain.ParseWindowsDesignBrief(task.Prompt)
+			if err != nil {
+				c.JSON(http.StatusConflict, gin.H{"error": "invalid role brief"})
+				return
+			}
+			if b.Focus != nil {
+				raw, err := io.ReadAll(io.LimitReader(body, domain.MaxInlineRunnerArtifactBytes+1))
+				if err != nil || len(raw) > domain.MaxInlineRunnerArtifactBytes {
+					c.JSON(http.StatusConflict, gin.H{"error": "incomplete role input"})
+					return
+				}
+				art.Content = string(raw)
+				view, err := b.WindowsInput(role.Key, art)
+				if err != nil || view.SHA256 != input.SHA256 {
+					c.JSON(http.StatusConflict, gin.H{"error": "role input changed"})
+					return
+				}
+				c.Data(http.StatusOK, "application/octet-stream", []byte(view.Content))
+				return
+			}
+		}
 		c.DataFromReader(http.StatusOK, art.Size, "application/octet-stream", body, nil)
 		return
 	}

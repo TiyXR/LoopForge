@@ -9,7 +9,7 @@ import (
 
 // Only observe the CLI's typed tool events. Never run the command here,
 // forward a transcript, or count a model tool as the host's required test.
-func (t *windowsTurn) roleCommand(event, id, command, status string, exit *int) error {
+func (t *windowsTurn) roleCommand(event, id, command, status string, exit *int, output *string) error {
 	r := t.role
 	if t.gateID != "" || strings.TrimSpace(id) == "" || strings.TrimSpace(command) == "" {
 		return windowsEventOrder
@@ -21,14 +21,44 @@ func (t *windowsTurn) roleCommand(event, id, command, status string, exit *int) 
 		r.tools[id] = key
 		return nil
 	}
-	if event != "item.completed" || previous != key || exit == nil || *exit < 0 ||
+	if event != "item.completed" || previous != key || exit == nil || *exit < 0 || output == nil ||
 		!(*exit == 0 && status == "completed" || *exit != 0 && status == "failed") {
 		return windowsInvalidFrame
 	}
 	r.tools[id] = ""
-	t.emit(domain.TelemetryEvent{Category: "tool", Name: "codex.command", Phase: "finish",
-		Attributes: map[string]any{"commandSHA256": digest, "exitCode": *exit}})
+	attrs := map[string]any{
+		"commandSHA256": digest, "callSHA256": WorkspaceContentSHA(t.thread + "\x00" + id), "exitCode": *exit,
+		"outputSHA256": WorkspaceContentSHA(*output), "outputBytes": len(*output),
+	}
+	if r.read != nil && *exit == 0 {
+		t.verifyRead(command, *output, attrs)
+	}
+	t.emit(domain.TelemetryEvent{Category: "tool", Name: "codex.command", Phase: "finish", Attributes: attrs})
 	return nil
+}
+
+// The selector is relative to the bound service. Only the exact command
+// (optionally quoted by the CLI's pwsh wrapper) proves its path and range.
+func (t *windowsTurn) verifyRead(command, output string, attrs map[string]any) {
+	r := t.role
+	if command != r.readCommand {
+		prefix := windowsPwsh.FindString(command)
+		if prefix == "" || command != prefix+"\""+r.readCommand+"\"" {
+			return
+		}
+	}
+	if body, ok := t.stripTempWarning(command, output); ok {
+		output = body
+	}
+	text := normalizedMaterial(output)
+	if strings.TrimSpace(text) == "" || strings.ContainsRune(text, '\r') ||
+		strings.Count(text, "\n") != r.read.EndLine-r.read.StartLine || WorkspaceContentSHA(text) != r.read.SHA256 {
+		return
+	}
+	r.readVerified = true
+	attrs["readPathSHA256"] = WorkspaceContentSHA(r.read.Path)
+	attrs["readStartLine"], attrs["readEndLine"] = r.read.StartLine, r.read.EndLine
+	attrs["readBytes"], attrs["readSHA256"] = len(text), r.read.SHA256
 }
 
 type windowsPatchChange struct{ Path, Kind string }

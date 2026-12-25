@@ -1,0 +1,173 @@
+package runtime
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"agentflow/internal/domain"
+)
+
+const focusText = "private 第一行\n第二行  "
+
+func focusCheckout(t *testing.T, target string) (*checkoutFixture, *WindowsCodex) {
+	t.Helper()
+	f := newCheckoutFixture(t, "development", "change", checkoutBase)
+	b, err := domain.ParseWindowsDesignBrief(f.task.Prompt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.Focus = &domain.WindowsFocus{Version: 1, NonGoals: []string{"other"}, StopWhen: []string{"done"},
+		Supersedes: []string{}, References: []string{}, Read: &domain.WindowsFocusRead{
+			Role: target, Path: "docs/private [测]'试.txt", StartLine: 3, EndLine: 4, SHA256: WorkspaceContentSHA(focusText),
+		}}
+	raw, err := json.Marshal(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.task.Prompt = string(raw)
+	inv := f.task.Invocation
+	role, err := domain.FreezeWindowsCodexRole(f.task, "development", roleRuleSource, inv.WindowsRole.Schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inv.WindowsRole = &role
+	return f, preparedWindowsRole(t, f)
+}
+
+func focusFrames(command, output string, exit int) string {
+	cmd, _ := json.Marshal(command)
+	body, _ := json.Marshal(output)
+	status := "completed"
+	if exit != 0 {
+		status = "failed"
+	}
+	return fmt.Sprintf(`{"type":"item.started","item":{"id":"private-call","type":"command_execution","command":%s,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"private-call","type":"command_execution","command":%s,"status":"%s","exit_code":%d,"aggregated_output":%s}}
+`, cmd, cmd, status, exit, body)
+}
+
+func TestWindowsCodexFocusRead(t *testing.T) {
+	_, other := focusCheckout(t, "review")
+	if other.role.read != nil || strings.Contains(other.role.localContext, "readCommand") {
+		t.Fatal("read instruction escaped to another role")
+	}
+	f, s := focusCheckout(t, "development")
+	command := "Get-Content -LiteralPath '" + strings.ReplaceAll(filepath.Join(f.c.ServicePath, "docs/private [测]'试.txt"), "'", "''") +
+		"' -Encoding UTF8 | Select-Object -Skip 2 -First 2"
+	var refs struct{ ReadCommand string }
+	context := s.role.localContext
+	if json.Unmarshal([]byte(context[strings.LastIndex(context, "\n")+1:]), &refs) != nil || refs.ReadCommand != command ||
+		strings.Contains(context, "第一行") || strings.Contains(strings.Join(s.command.Argv, " "), "private [测]") {
+		t.Fatal("missing exact reference or disclosed content")
+	}
+	valid := focusFrames(command, focusText, 0)
+	const wrapper = `"C:\Program Files\PowerShell\7\pwsh.exe" -NoProfile -Command "`
+	verify := func(frames, decision string) *windowsTurn {
+		gate := strings.ReplaceAll(roleGateEvents, "pass", decision)
+		return simulateRoleTurn(t, *s.role, frames+gate, roleAnswer("development", ""), 0)
+	}
+	for _, frames := range []string{valid, focusFrames(wrapper+command+"\"", strings.ReplaceAll(focusText, "\n", "\r\n")+"\r\n", 0)} {
+		turn := verify(frames, "pass")
+		if _, err := turn.result(); err != nil || !turn.role.readVerified {
+			t.Fatal("unrecognized read", err)
+		}
+	}
+	for name, frames := range map[string]string{
+		"omitted": "", "duplicate": valid + valid, "end-only": valid[strings.Index(valid, "\n")+1:],
+		"wrong-call":      strings.Replace(valid, "private-call", "other", 1),
+		"wrong-thread":    strings.Replace(valid, `"type":"item.completed"`, `"type":"item.completed","thread_id":"another"`, 1),
+		"changed-command": strings.Replace(valid, "UTF8", "ASCII", 1),
+		"wrong-path":      strings.ReplaceAll(valid, "试.txt", "试.txt.bak"),
+		"wrong-start":     strings.ReplaceAll(valid, "-Skip 2", "-Skip 1"),
+		"wrong-end":       strings.ReplaceAll(valid, "-First 2", "-First 3"),
+		"extra":           focusFrames(command+" | Write-Output", focusText, 0),
+		"suffix":          focusFrames(wrapper+command+"\"; other", focusText, 0),
+		"failed":          focusFrames(command, focusText, 2),
+		"missing":         strings.Replace(valid, "aggregated_output", "other", 1),
+		"invalid-utf8":    strings.Replace(valid, "第一行", "\xff", 1),
+		"empty":           focusFrames(command, "", 0),
+		"truncated":       focusFrames(command, "private 第一行", 0),
+		"trailing-space":  focusFrames(command, strings.TrimSpace(focusText), 0),
+		"extra-line":      focusFrames(command, focusText+"\n\n", 0),
+		"wrong-value":     focusFrames(command, "private 第一行\n其他行  ", 0),
+	} {
+		if _, err := verify(frames, "pass").result(); err == nil {
+			t.Fatalf("%s passed", name)
+		}
+	}
+	for _, decision := range []string{"fail", "rework"} {
+		if _, err := verify("", decision).result(); err != nil {
+			t.Fatal("lost diagnostic", err)
+		}
+	}
+	for _, text := range []string{"  \n  ", "private 第一行"} {
+		s.role.read.SHA256 = WorkspaceContentSHA(text)
+		if _, err := verify(focusFrames(command, text, 0), "pass").result(); !errors.Is(err, errWindowsRead) {
+			t.Fatal("matching digest bypassed nonblank or line count check")
+		}
+	}
+}
+
+func TestWindowsCodexFocusReceipt(t *testing.T) {
+	_, s := focusCheckout(t, "development")
+	const home = `D:\private\.codex-home-123456`
+	const thread = "11111111-2222-4333-8444-555555555555"
+	warning := "\u05b8" + strings.Repeat("\ufffd", 12) + "\u013f\u00bc \"" + home + `\tmp\Packages\sandbox.{` + thread +
+		`}\AC\Temp\` + "\" " + strings.Repeat("\ufffd", 5) + "\u06a3" + strings.Repeat("\ufffd", 12) + "\u013c\ufffd\ufffd\u0421\ufffd\r\n"
+	command := `"C:\Program Files\PowerShell\7\pwsh.exe" -NoProfile -Command "` + s.role.readCommand + "\""
+	output := warning + strings.ReplaceAll(focusText, "\n", "\r\n") + "\r\n"
+	for _, body := range []string{output, strings.Replace(output, "123456", "654321", 1), "", "private unrelated"} {
+		var attrs map[string]any
+		turn := newWindowsTurn("", "", func(e domain.TelemetryEvent) {
+			if e.Name == "codex.command" {
+				attrs = e.Attributes
+			}
+		})
+		role := *s.role
+		role.tools = make(map[string]string)
+		turn.role, turn.home, turn.thread, turn.started = &role, home, thread, true
+		for line := range strings.SplitSeq(strings.TrimSuffix(focusFrames(command, body, 0), "\n"), "\n") {
+			turn.observe(domain.TelemetryEvent{Name: "process.stdout", Message: line})
+		}
+		if turn.failure != nil || attrs["commandSHA256"] != WorkspaceContentSHA(command) ||
+			attrs["callSHA256"] != WorkspaceContentSHA(thread+"\x00private-call") || attrs["exitCode"] != 0 ||
+			attrs["outputBytes"] != len(body) || attrs["outputSHA256"] != WorkspaceContentSHA(body) {
+			t.Fatal("lost command result or identity")
+		}
+		if body == output {
+			if !role.readVerified || attrs["readBytes"] != len(focusText) || attrs["readSHA256"] != role.read.SHA256 ||
+				attrs["readPathSHA256"] != WorkspaceContentSHA(role.read.Path) || attrs["readStartLine"] != 3 || attrs["readEndLine"] != 4 {
+				t.Fatal("missing normalized read proof")
+			}
+		} else if role.readVerified || attrs["readSHA256"] != nil {
+			t.Fatal("uncertified body became read proof")
+		}
+		raw, err := json.Marshal(attrs)
+		if err != nil || strings.Contains(string(raw), "private") || strings.Contains(string(raw), "pwsh") {
+			t.Fatal("leaked body, call ID or command")
+		}
+	}
+}
+
+func TestWindowsCodexFocusFinish(t *testing.T) {
+	for _, read := range []bool{false, true} {
+		f, s := focusCheckout(t, "development")
+		if read {
+			turn := simulateRoleTurn(t, *s.role, focusFrames(s.role.readCommand, focusText, 0)+roleGateEvents, roleAnswer("development", ""), 0)
+			s.role = turn.role
+		}
+		f.status = " M " + checkoutFile + "\x00"
+		s.outputs = &domain.RunnerTaskOutputs{Files: map[string]string{
+			"change.json": checkoutChange, f.task.Invocation.GateResultPath: `{"decision":"pass","reason":"done"}`,
+		}}
+		err := s.FinishRole(t.Context(), f.task)
+		if (read && err != nil) || (!read && !errors.Is(err, errWindowsRead)) ||
+			(len(f.writes) > 0) != read || (s.outputs.WindowsCandidate != nil) != read {
+			t.Fatalf("commit did not follow read evidence: %v", err)
+		}
+	}
+}

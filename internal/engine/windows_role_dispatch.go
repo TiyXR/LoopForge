@@ -39,7 +39,11 @@ func (e *Engine) prepareWindowsRoleTask(run domain.Run, task *domain.RunnerTask)
 	inv.GateResultPath = s.GateResultPath
 	inv.OutputFiles = []string{inv.Agent.ArtifactOutputs[0].Path, s.GateResultPath}
 	inv.ReportOutputs, inv.ArtifactTransfer = true, true
-	for _, a := range input.Artifacts {
+	for _, source := range input.Artifacts {
+		a, err := b.WindowsInput(domain.WindowsRoleKey(inv.Agent), source)
+		if err != nil {
+			return err
+		}
 		inv.Inputs = append(inv.Inputs, runnerInputFile(a, artifactInputRelPath(run, a), true))
 	}
 	role, err := domain.FreezeWindowsCodexRole(*task, domain.WindowsRoleKey(inv.Agent), b.RuleVersion, inv.Agent.WindowsOutputSchema)

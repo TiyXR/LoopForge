@@ -34,11 +34,12 @@ type windowsScope struct {
 }
 
 type WindowsDesignBrief struct {
-	RuleID        string `json:"ruleId"`
-	RuleSHA256    string `json:"ruleSha256"`
-	TaskBranch    string `json:"taskBranch"`
-	Configuration string `json:"configuration,omitempty"`
-	Goal          string `json:"goal"`
+	Focus         *WindowsFocus `json:"focus,omitempty"`
+	RuleID        string        `json:"ruleId"`
+	RuleSHA256    string        `json:"ruleSha256"`
+	TaskBranch    string        `json:"taskBranch"`
+	Configuration string        `json:"configuration,omitempty"`
+	Goal          string        `json:"goal"`
 	windowsGoal
 	windowsScope
 }
@@ -94,7 +95,7 @@ func CheckWindowsDesignWorkflow(wf WorkflowDefinition, agents map[string]AgentDe
 	// Only the approved project rule and the five reviewed templates participate.
 	for _, n := range wf.Nodes {
 		a := agents[n.AgentID]
-		if len(a.Rules) != 1 || a.Rules[0] != flow.Brief.RuleID || !strings.Contains(a.Prompt, flow.Brief.RuleVersion) {
+		if !flow.Brief.approvedTemplate(a) || len(a.Rules) != 1 || a.Rules[0] != flow.Brief.RuleID || !strings.Contains(a.Prompt, flow.Brief.RuleVersion) {
 			return flow, errWindowsRole
 		}
 	}
@@ -139,7 +140,7 @@ func CheckWindowsDesignWorkflow(wf WorkflowDefinition, agents map[string]AgentDe
 // the exact input bytes when handing the brief to another role.
 func ParseWindowsDesignBrief(raw string) (WindowsDesignBrief, error) {
 	var b WindowsDesignBrief
-	if !decodeWindowsDocument(raw, &b) || !b.valid() {
+	if !decodeWindowsDocument(raw, &b) || !b.valid() || b.Focus != nil && strings.Contains(raw, "{{") {
 		return WindowsDesignBrief{}, errDesignBrief
 	}
 	return b, nil
@@ -149,7 +150,7 @@ func (b WindowsDesignBrief) valid() bool {
 	_, shaErr := hex.DecodeString(b.BaselineSHA)
 	_, ruleErr := hex.DecodeString(b.RuleVersion)
 	_, digestErr := hex.DecodeString(b.RuleSHA256)
-	if len(b.RuleSHA256) != 64 || digestErr != nil || !nonblank(b.RuleID, b.RequirementID, b.Repository, b.Service, b.Goal) || b.Revision < 1 ||
+	if !b.Focus.valid() || len(b.RuleSHA256) != 64 || digestErr != nil || !nonblank(b.RuleID, b.RequirementID, b.Repository, b.Service, b.Goal) || b.Revision < 1 ||
 		b.Configuration != "" && strings.TrimSpace(b.Configuration) == "" || !strings.HasPrefix(b.TaskBranch, "codex/") || !ValidNewWorkBranchName(b.TaskBranch) || b.Repository != strings.TrimSpace(b.Repository) ||
 		len(b.BaselineSHA) != 40 || shaErr != nil || len(b.RuleVersion) != 40 || ruleErr != nil ||
 		len(b.AcceptanceIDs) == 0 || !uniqueList(b.AcceptanceIDs) || !uniqueList(b.AllowedFiles) ||
