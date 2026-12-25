@@ -183,7 +183,7 @@ func (t *windowsTurn) emitFailure(err error) {
 	t.emit(domain.TelemetryEvent{
 		Category: "error", Name: "model.error", Phase: "finish", Level: "error",
 		Error:      &domain.ErrorObservation{Type: kind},
-		Attributes: map[string]any{"turnStarted": t.started, "commandStarted": t.commandStarted, "turnCompleted": t.finished},
+		Attributes: map[string]any{"turnStarted": t.started, "commandStarted": t.commandID != "", "turnCompleted": t.finished},
 	})
 }
 
@@ -211,6 +211,7 @@ func (s *WindowsCodex) runTurn(ctx context.Context, sink EventSink) (line string
 		return "", err
 	}
 	turn := newWindowsTurn(material, s.selection.MaterialPath, sink)
+	turn.home = s.home.Path()
 	process, stop := context.WithCancel(ctx)
 	defer stop()
 	cmd := s.cli(process, s.command.Argv[1:]...)

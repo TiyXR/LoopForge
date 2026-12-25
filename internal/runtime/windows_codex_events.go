@@ -4,7 +4,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"regexp"
 	"strings"
+
+	"golang.org/x/text/encoding/simplifiedchinese"
+	"golang.org/x/text/encoding/unicode"
 
 	"agentflow/internal/domain"
 )
@@ -48,8 +52,10 @@ type windowsTurn struct {
 	observer                     *ProtocolObserver
 	sink                         EventSink
 	material, path, thread, gate string
+	home, command                string
+	execID, commandID, gateID    string
 	started, finished, read      bool
-	commandStarted, answered     bool
+	execOpen, gateDone, answered bool
 	usage                        domain.TokenUsage
 	failure                      error
 }
@@ -72,6 +78,45 @@ func (t *windowsTurn) emit(e domain.TelemetryEvent) {
 
 func normalizedMaterial(s string) string {
 	return strings.TrimSuffix(strings.ReplaceAll(s, "\r\n", "\n"), "\n")
+}
+
+var (
+	windowsPwsh  = regexp.MustCompile(`(?i)^"[a-z]:\\[^"\r\n]+\\pwsh\.exe" -NoProfile -Command `)
+	mxcPackageID = regexp.MustCompile(`(?i)^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$`)
+)
+
+func (t *windowsTurn) matchesOutput(command, output string) bool {
+	want := normalizedMaterial(t.material)
+	if normalizedMaterial(output) == want {
+		return true
+	}
+	// PowerShell 7 can prepend a misdecoded MXC Temp warning. Match only
+	// that exact first line, including this invocation's private HOME.
+	line, body, ok := strings.Cut(output, "\r\n")
+	if !ok || t.home == "" || !windowsPwsh.MatchString(command) {
+		return false
+	}
+	bad := strings.Repeat("\ufffd", 12)
+	prefix := "\u05b8" + bad + "\u013f\u00bc \""
+	suffix := `}\AC\Temp\" ` + strings.Repeat("\ufffd", 5) + "\u06a3" + bad + "\u013c\ufffd\ufffd\u0421\ufffd"
+	path, ok := strings.CutPrefix(line, prefix)
+	home, id, found := strings.Cut(path, `\tmp\Packages\sandbox.{`)
+	id, end := strings.CutSuffix(id, suffix)
+	if !ok || !found || !end || !mxcPackageID.MatchString(id) {
+		return false
+	}
+	if home != t.home {
+		// The CLI decodes GBK output as lossy UTF-8, including the path.
+		encoded, err := simplifiedchinese.GBK.NewEncoder().String(t.home)
+		if err != nil {
+			return false
+		}
+		decoded, err := unicode.UTF8.NewDecoder().String(encoded)
+		if err != nil || home != decoded {
+			return false
+		}
+	}
+	return normalizedMaterial(body) == want
 }
 
 // Require a complete relative path operand. Substrings such as
@@ -106,12 +151,12 @@ func (t *windowsTurn) observe(e domain.TelemetryEvent) {
 		Thread string `json:"thread_id"`
 		Usage  map[string]any
 		Item   struct {
-			Type, Status, Server, Tool, Message, Severity, Phase, Command, Text string
-			Exit                                                                *int   `json:"exit_code"`
-			Output                                                              string `json:"aggregated_output"`
-			Result                                                              *struct{}
-			Error                                                               *struct{}
-			Arguments                                                           struct{ Decision, Reason string }
+			ID, Type, Status, Server, Tool, Message, Severity, Phase, Command, Text string
+			Exit                                                                    *int   `json:"exit_code"`
+			Output                                                                  string `json:"aggregated_output"`
+			Result                                                                  *struct{}
+			Error                                                                   *struct{}
+			Arguments                                                               struct{ Decision, Reason string }
 		}
 	}
 	if t.finished {
@@ -161,48 +206,75 @@ func (t *windowsTurn) observe(e domain.TelemetryEvent) {
 			return
 		}
 		switch item.Type {
-		case "command_execution", "mcp_tool_call", "agent_message", "reasoning":
-		default:
-			t.failure = windowsUnsupportedItem
-			return
-		}
-		if event.Type == "item.started" && item.Type == "command_execution" {
-			if t.commandStarted || t.read || t.gate != "" {
-				t.failure = errWindowsRead
+		case "tool_call":
+			// Code Mode's exec only wraps the one typed command. It cannot
+			// provide read evidence or contain a Gate submission.
+			if item.Tool != "exec" {
+				t.failure = windowsUnsupportedItem
+			} else if event.Type == "item.started" && strings.TrimSpace(item.ID) != "" && t.execID == "" && t.commandID == "" {
+				t.execID, t.execOpen = item.ID, true
+			} else if event.Type == "item.completed" && t.execOpen && item.ID == t.execID && t.read {
+				t.execOpen = false
+			} else {
+				t.failure = windowsEventOrder
 			}
-			t.commandStarted = true
-		}
-		if event.Type != "item.completed" {
-			return
-		}
-		switch item.Type {
 		case "command_execution":
-			if t.read || item.Status != "completed" || item.Exit == nil || *item.Exit != 0 || !t.matchesMaterial(item.Command) ||
-				normalizedMaterial(item.Output) != normalizedMaterial(t.material) {
+			if event.Type == "item.started" {
+				if t.commandID != "" || strings.TrimSpace(item.ID) == "" || item.ID == t.execID ||
+					item.Status != "in_progress" || !t.matchesMaterial(item.Command) {
+					t.failure = errWindowsRead
+					return
+				}
+				t.commandID, t.command = item.ID, item.Command
+				return
+			}
+			if event.Type != "item.completed" || t.read || t.commandID == "" || item.ID != t.commandID ||
+				item.Status != "completed" || item.Exit == nil || *item.Exit != 0 ||
+				item.Command != t.command || !t.matchesOutput(item.Command, item.Output) {
 				t.failure = errWindowsRead
 				return
 			}
 			t.read = true
+			t.command = ""
 			t.emit(domain.TelemetryEvent{Category: "tool", Name: "codex.material.read", Phase: "finish", Attributes: map[string]any{"sha256": WorkspaceContentSHA(t.material), "pathMatched": true, "exitCode": 0}})
 		case "mcp_tool_call":
-			if !t.read {
+			if !t.read || t.execOpen {
 				t.failure = errWindowsRead
 				return
 			}
-			if t.gate != "" || item.Server != gateMCPServerID || item.Tool != "submit_gate_result" || item.Status != "completed" || item.Result == nil || item.Error != nil || item.Arguments.Decision != "pass" || strings.TrimSpace(item.Arguments.Reason) == "" {
+			if item.Server != gateMCPServerID || item.Tool != "submit_gate_result" || item.Error != nil ||
+				item.Arguments.Decision != "pass" || strings.TrimSpace(item.Arguments.Reason) == "" {
 				t.failure = errWindowsGate
 				return
 			}
-			t.gate = item.Arguments.Reason
+			if event.Type == "item.started" {
+				if t.gateID != "" || strings.TrimSpace(item.ID) == "" || item.ID == t.execID || item.ID == t.commandID ||
+					item.Status != "in_progress" || item.Result != nil {
+					t.failure = errWindowsGate
+					return
+				}
+				t.gateID, t.gate = item.ID, item.Arguments.Reason
+				return
+			}
+			if event.Type != "item.completed" || t.gateDone || t.gateID == "" || item.ID != t.gateID ||
+				item.Status != "completed" || item.Result == nil || item.Arguments.Reason != t.gate {
+				t.failure = errWindowsGate
+				return
+			}
+			t.gateDone = true
 		case "agent_message":
-			if item.Phase == "" && t.gate != "" || item.Phase == "final_answer" {
-				if t.answered || t.gate == "" || strings.TrimRight(item.Text, "\r\n") != t.gate {
+			if event.Type == "item.completed" && (item.Phase == "" && t.gateDone || item.Phase == "final_answer") {
+				if t.answered || !t.gateDone || strings.TrimRight(item.Text, "\r\n") != t.gate {
 					t.failure = errWindowsGate
 					return
 				}
 				t.answered = true
 				t.observer.Handle(e)
 			}
+		case "reasoning":
+			return
+		default:
+			t.failure = windowsUnsupportedItem
 		}
 	case "turn.completed":
 		if !t.started {
@@ -230,7 +302,7 @@ func (t *windowsTurn) result() (string, error) {
 	if !t.finished {
 		return "", windowsMissingTerminal
 	}
-	if !t.read {
+	if !t.read || t.execOpen {
 		return "", errWindowsRead
 	}
 	line := t.observer.VisibleOutput()

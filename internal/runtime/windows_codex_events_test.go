@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -16,8 +17,16 @@ func TestWindowsCodexTurnEvidence(t *testing.T) {
 	const thread = "11111111-2222-4333-8444-555555555555"
 	const started = `{"type":"thread.started","thread_id":"` + thread + `"}`
 	const turn = `{"type":"turn.started"}`
-	const read = `{"type":"item.completed","item":{"type":"command_execution","status":"completed","command":"private command '材料 A\\内容.txt'","aggregated_output":"private test material\r\n","exit_code":0}}`
-	const gate = `{"type":"item.completed","item":{"type":"mcp_tool_call","server":"agentflow-gate","tool":"submit_gate_result","arguments":{"decision":"pass","reason":"item|4"},"result":{"content":[]},"status":"completed"}}`
+	const open = `{"type":"item.started","item":{"id":"item_0","type":"tool_call","tool":"exec"}}`
+	const close = `{"type":"item.completed","item":{"id":"item_0","type":"tool_call","tool":"exec"}}`
+	const command = `"id":"item_1","type":"command_execution","command":"private command '材料 A\\内容.txt'"`
+	const readStart = `{"type":"item.started","item":{` + command + `,"status":"in_progress"}}`
+	const readEnd = `{"type":"item.completed","item":{` + command + `,"status":"completed","aggregated_output":"private test material\r\n","exit_code":0}}`
+	const read = readStart + "\n" + readEnd
+	const submit = `"id":"item_2","type":"mcp_tool_call","server":"agentflow-gate","tool":"submit_gate_result","arguments":{"decision":"pass","reason":"item|4"}`
+	const gateStart = `{"type":"item.started","item":{` + submit + `,"status":"in_progress"}}`
+	const gateEnd = `{"type":"item.completed","item":{` + submit + `,"result":{"content":[]},"status":"completed"}}`
+	const gate = gateStart + "\n" + gateEnd
 	const answer = `{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"item|4"}}`
 	const end = `{"type":"turn.completed","usage":{"input_tokens":45,"cached_input_tokens":5,"output_tokens":8,"reasoning_output_tokens":2}}`
 	run := func(events ...string) *windowsTurn {
@@ -28,7 +37,7 @@ func TestWindowsCodexTurnEvidence(t *testing.T) {
 			}
 		})
 		result.observe(domain.TelemetryEvent{Name: "process.stderr", Message: "private path"})
-		for _, line := range events {
+		for line := range strings.SplitSeq(strings.Join(events, "\n"), "\n") {
 			result.observe(domain.TelemetryEvent{Name: "process.stdout", Message: line})
 		}
 		return result
@@ -41,7 +50,39 @@ func TestWindowsCodexTurnEvidence(t *testing.T) {
 	if _, err := run(warning, started, turn, warning, read, gate, answer, end).result(); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := run(started, turn, open, read, close, gate, answer, end).result(); err != nil {
+		t.Fatal(err)
+	}
 	for name, events := range map[string][]string{
+		"unknown-wrapper":    {started, turn, strings.Replace(open, "exec", "tool_search", 1), read, close, gate, answer, end},
+		"unknown-tool":       {started, turn, strings.Replace(close, "exec", "private", 1), read, gate, answer, end},
+		"empty-exec-id":      {started, turn, strings.Replace(open, "item_0", "", 1), read, strings.Replace(close, "item_0", "", 1), gate, answer, end},
+		"mismatched-exec":    {started, turn, open, read, strings.Replace(close, "item_0", "other", 1), gate, answer, end},
+		"missing-exec-open":  {started, turn, read, close, gate, answer, end},
+		"empty-exec":         {started, turn, open, close, read, gate, answer, end},
+		"exec-without-read":  {started, turn, open, close, gate, answer, end},
+		"nested-exec":        {started, turn, open, open, read, close, close, gate, answer, end},
+		"late-exec":          {started, turn, readStart, open, readEnd, close, gate, answer, end},
+		"early-exec-close":   {started, turn, open, readStart, close, readEnd, gate, answer, end},
+		"open-exec":          {started, turn, open, read, gate, answer, end},
+		"exec-across-gate":   {started, turn, open, read, gateStart, close, gateEnd, answer, end},
+		"duplicate-exec":     {started, turn, open, read, close, open, close, gate, answer, end},
+		"exec-id-as-command": {started, turn, open, strings.ReplaceAll(read, "item_1", "item_0"), close, gate, answer, end},
+		"missing-read-start": {started, turn, readEnd, gate, answer, end},
+		"empty-read-id":      {started, turn, strings.ReplaceAll(read, "item_1", ""), gate, answer, end},
+		"mismatched-read":    {started, turn, readStart, strings.Replace(readEnd, "item_1", "other", 1), gate, answer, end},
+		"changed-command":    {started, turn, readStart, strings.Replace(readEnd, "private", "other", 1), gate, answer, end},
+		"double-read-start":  {started, turn, readStart, read, gate, answer, end},
+		"gate-during-read":   {started, turn, readStart, gateStart, readEnd, gateEnd, answer, end},
+		"missing-gate-start": {started, turn, read, gateEnd, answer, end},
+		"missing-gate-end":   {started, turn, read, gateStart, answer, end},
+		"empty-gate-id":      {started, turn, read, strings.ReplaceAll(gate, "item_2", ""), answer, end},
+		"command-id-as-gate": {started, turn, read, strings.ReplaceAll(gate, "item_2", "item_1"), answer, end},
+		"mismatched-gate":    {started, turn, read, gateStart, strings.Replace(gateEnd, "item_2", "other", 1), answer, end},
+		"changed-arguments":  {started, turn, read, strings.Replace(gateStart, "item|4", "item|5", 1), gateEnd, answer, end},
+		"double-gate-start":  {started, turn, read, gateStart, gate, answer, end},
+		"double-gate-end":    {started, turn, read, gate, gateEnd, answer, end},
+		"early-answer":       {started, turn, read, gateStart, answer, gateEnd, end},
 		"unknown-item":       {started, turn, `{"type":"item.completed","item":{"type":"other"}}`, read, gate, answer, end},
 		"unknown-severity":   {started, turn, strings.Replace(warning, "warning", "unknown", 1), read, gate, answer, end},
 		"warn-rerouted":      {started, turn, strings.Replace(warning, "private config warning", "model rerouted: private", 1), read, gate, answer, end},
@@ -81,10 +122,49 @@ func TestWindowsCodexTurnEvidence(t *testing.T) {
 	}
 }
 
+func TestWindowsCodexMXCTempWarning(t *testing.T) {
+	const home = `D:\private\任务工作区 P02\.codex-home-123456`
+	const pwsh = `"C:\Program Files\PowerShell\7\pwsh.exe" -NoProfile -Command "Get-Content -Raw '材料 A\内容.txt'"`
+	const material = "first\nsecond\n"
+	const guid = "11111111-2222-4333-8444-555555555555"
+	prefix := "\u05b8" + strings.Repeat("\ufffd", 12) + "\u013f\u00bc \""
+	suffix := "\" " + strings.Repeat("\ufffd", 5) + "\u06a3" + strings.Repeat("\ufffd", 12) + "\u013c\ufffd\ufffd\u0421\ufffd\r\n"
+	warning := prefix + home + `\tmp\Packages\sandbox.{` + guid + `}\AC\Temp\` + suffix
+	garbled := strings.Replace(warning, "任务工作区", strings.Repeat("\ufffd", 8), 1)
+	turn := windowsTurn{home: home, material: material}
+	for _, output := range []string{material, warning + material, garbled + material} {
+		if !turn.matchesOutput(pwsh, output) {
+			t.Fatalf("valid output rejected: %q", output)
+		}
+	}
+	for name, output := range map[string]string{
+		"other-home":   strings.Replace(garbled, "123456", "654321", 1) + material,
+		"other-parent": strings.Replace(garbled, " P02", " P03", 1) + material,
+		"other-drive":  strings.Replace(warning, "D:", "C:", 1) + material,
+		"invalid-guid": strings.Replace(warning, guid, "sandbox", 1) + material,
+		"other-temp":   strings.Replace(warning, `\AC\Temp`, `\AC\Other`, 1) + material,
+		"extra-text":   "private " + warning + material,
+		"other-header": "private\r\n" + material,
+		"other-footer": strings.Replace(warning, suffix, "\" private\r\n", 1) + material,
+		"duplicate":    warning + warning + material,
+		"missing-line": warning + "second\n",
+		"extra-line":   warning + material + "extra\n",
+	} {
+		if turn.matchesOutput(pwsh, output) {
+			t.Errorf("%s accepted as a read", name)
+		}
+	}
+	for _, command := range []string{strings.Replace(pwsh, "pwsh.exe", "other.exe", 1), "other " + pwsh} {
+		if turn.matchesOutput(command, warning+material) {
+			t.Error("accepted an MXC warning outside pwsh")
+		}
+	}
+}
+
 func TestWindowsCodexFailureObservation(t *testing.T) {
 	const thread = `{"type":"thread.started","thread_id":"11111111-2222-4333-8444-555555555555"}`
 	const start = `{"type":"turn.started"}`
-	const command = `{"type":"item.started","item":{"type":"command_execution","command":"private command"}}`
+	const command = `{"type":"item.started","item":{"id":"private","type":"command_execution","status":"in_progress","command":"private command 'private path'"}}`
 	const failed = `{"type":"turn.failed","error":{"message":"private request"}}`
 	for _, tc := range []struct {
 		kind   string
@@ -240,5 +320,21 @@ func TestWindowsCodexFixedPrompt(t *testing.T) {
 	args := strings.Join(cmd.Argv, " ")
 	if err != nil || string(input) != prompt || strings.Contains(args, mutable) || strings.Contains(args, prompt) || !strings.Contains(args, `developer_instructions=""`) || !strings.Contains(args, `model_reasoning_effort="high"`) || !strings.Contains(args, "agentflow-gate") || task.Invocation.Agent.Name != mutable {
 		t.Fatalf("fixed prompt or effort changed: %s", args)
+	}
+	probe := cmd.Argv
+	task.Invocation.WindowsCodex.MaterialPath = domain.WindowsCodexMaterialPath
+	task.Invocation.WindowsCodex.MaterialSHA256 = WorkspaceContentSHA("synthetic")
+	cmd, err = s.Prepare(NewExecutorRunner(), task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, option := range []string{
+		`mcp_servers.agentflow-gate.enabled_tools=["submit_gate_result"]`,
+		`mcp_servers.agentflow-gate.omit_tools_from=["deferred","code_mode"]`,
+	} {
+		i := slices.Index(cmd.Argv, option)
+		if i < 1 || cmd.Argv[i-1] != "-c" || slices.Contains(probe, option) || slices.Contains(windowsCodexConfig(), option) {
+			t.Fatalf("Gate override not confined to a bound turn: %s", option)
+		}
 	}
 }

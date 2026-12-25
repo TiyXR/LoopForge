@@ -155,6 +155,12 @@ func (s *WindowsCodex) Prepare(r *ExecutorRunner, task domain.RunnerTask) (Comma
 	args := []string{s.binary, "exec", "--json", "--skip-git-repo-check"}
 	args = append(args, windowsCodexConfig()...)
 	args = append(args, cmd.Argv[1:len(cmd.Argv)-1]...)
+	if inv.WindowsCodex.ValidMaterial() {
+		// Expose only the Gate submission directly, outside Code Mode.
+		const gate = "mcp_servers." + gateMCPServerID + "."
+		args = append(args, "-c", gate+`enabled_tools=["submit_gate_result"]`,
+			"-c", gate+`omit_tools_from=["deferred","code_mode"]`)
+	}
 	// A positional "-" reads stdin. Do not let prompt text become an option.
 	cmd.Stdin = strings.NewReader(cmd.Argv[len(cmd.Argv)-1])
 	cmd.Argv = append(args, "-")
