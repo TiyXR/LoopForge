@@ -101,7 +101,14 @@ func (q *windowsQueue) next(node string) domain.RunnerTask {
 	inv := &domain.RunnerInvocation{NodeAttempt: n.Attempt, RunID: q.run.ID, NodeID: node, InvocationID: "inv-" + id, WindowsCodex: &s, CredentialSource: domain.RuntimeAuthLocal,
 		Agent: a, Assets: domain.AgentAssetBundle{Rules: []domain.RuleDefinition{q.rule}}, DisableBrowser: true, ReportOutputs: true, GateResultPath: s.GateResultPath,
 		Executor: domain.ExecutorDefinition{ID: "codex", Kind: "codex", Protocol: "jsonl", Model: s.Model, Effort: s.Effort}, OutputFiles: []string{a.ArtifactOutputs[0].Path, s.GateResultPath}}
+	inv.WindowsCandidateSHA = s.BaselineSHA
 	for _, art := range q.run.Artifacts {
+		if art.Name == "change" {
+			inv.WindowsCandidateSHA = queueCandidate
+		}
+		if node == "test-report" && (art.Name == "review" || art.Name == "change") {
+			continue
+		}
 		if art.NodeID != node && art.Attempt == q.run.Nodes[art.NodeID].Attempt {
 			inv.Inputs = append(inv.Inputs, domain.RunnerInputFile{ArtifactID: art.ID, SHA256: art.SHA256, Path: ".agentflow/inputs/" + art.NodeID + "/" + art.Path})
 		}
@@ -147,7 +154,11 @@ func (q *windowsQueue) complete(node, body string) {
 		ev := domain.TelemetryEvent{RunID: task.RunID, NodeID: node, Timestamp: now, Category: category, Name: name, Phase: phase, Attributes: attrs}
 		events = append(events, domain.RunnerTaskEvent{Seq: int64(len(events) + 1), Type: "observation", Data: string(mustJSON(ev)), Ts: now})
 	}
-	for i, stage := range []string{"isolation", "codex"} {
+	stages := []string{"isolation", "codex"}
+	if node == "test-report" {
+		stages = []string{"isolation", "test", "codex"}
+	}
+	for i, stage := range stages {
 		emit("process", "process.started", "start", map[string]any{"windowsStage": stage, "pid": i + 21})
 		emit("process", "process.finished", "finish", map[string]any{"windowsStage": stage, "pid": i + 21, "exitCode": 0})
 	}
@@ -163,13 +174,20 @@ func (q *windowsQueue) complete(node, body string) {
 	q.check(err)
 	gate := &domain.GateResult{Decision: "pass", Reason: "ready"}
 	outputs := &domain.RunnerTaskOutputs{Files: map[string]string{art.Path: body, inv.GateResultPath: string(mustJSON(gate))}, FreshOutputFiles: []string{art.Path}}
+	switch node {
+	case "change":
+		outputs.WindowsCandidate = &domain.WindowsCandidate{TaskID: task.ID, Branch: inv.WindowsCodex.TaskBranch, BaselineSHA: inv.WindowsCodex.BaselineSHA, ParentSHA: inv.WindowsCandidateSHA, SHA: queueCandidate, TreeSHA: strings.Repeat("d", 40), Files: []string{"reader.go"}, ArtifactSHA256: art.SHA256}
+	case "test-report":
+		outputs.WindowsTest = &domain.WindowsTestExecution{Command: "python -I -S -B test-entry", Stdout: queueStdout, SHA256: queueDigest(queueStdout)}
+	}
 	q.check(q.CompleteRunnerTask(task.ID, "pc", domain.RunnerTaskSuccess, new(int), "ready", "", nil, outputs, now))
 	n := q.run.Nodes[node]
 	n.GateResult = gate
+	facts, err := q.WindowsDesignFacts(q.run.ID)
+	q.check(err)
+	facts.Run.Nodes[node].GateResult = gate
+	q.check(facts.CheckRoleResult(node, n.Attempt, []domain.Artifact{art}))
 	if node == "design" {
-		facts, err := q.WindowsDesignFacts(q.run.ID)
-		q.check(err)
-		facts.Run.Nodes[node].GateResult = gate
 		d, err := facts.CheckDesignResult(art)
 		q.check(err)
 		n.RouteDecision = &domain.RouteDecision{EdgeKeyVersion: 1, SelectedEdges: map[string]bool{"id:develop": d.Decision == "implement"}}
@@ -523,7 +541,7 @@ func TestWindowsRoleQueueReview(t *testing.T) {
 	q.complete("design", strings.Replace(raw, `["reader.go"]`, `[]`, 1))
 	q.rejectEnqueue(q.next("change"))
 	q.run.Nodes["change"] = &domain.NodeRun{NodeID: "change", Status: "skipped"}
-	q.complete("review", "{}")
+	q.complete("review", queueReview(q.run.ExecutionContext.WindowsCodex.BaselineSHA))
 	test := q.next("test-report")
 	q.check(q.enqueue(test))
 	q.run.Nodes["design"].RouteDecision = nil

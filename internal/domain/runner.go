@@ -769,6 +769,8 @@ func publicRunnerRepository(repository RunnerRepository) RunnerRepository {
 // credentials are included only when the runtime selects personal credentials
 // and are scrubbed from durable storage when the task finishes.
 type RunnerInvocation struct {
+	WindowsCandidateSHA string `json:"windowsCandidateSha,omitempty"`
+	WindowsFeedback     string `json:"windowsFeedback,omitempty"`
 	// NodeAttempt is the workflow attempt. RunnerTask.Attempt counts leases.
 	NodeAttempt     int                     `json:"nodeAttempt,omitempty"`
 	WindowsRole     *WindowsCodexRole       `json:"windowsRole,omitempty"`
@@ -926,8 +928,10 @@ type RunnerInputFile struct {
 // RunnerTaskOutputs is what a runner reports about the task workspace after
 // an invocation or script.
 type RunnerTaskOutputs struct {
-	RecoveryState string `json:"recoveryState,omitempty"`
-	DockerExit    string `json:"dockerExit,omitempty"`
+	WindowsCandidate *WindowsCandidate     `json:"windowsCandidate,omitempty"`
+	WindowsTest      *WindowsTestExecution `json:"windowsTest,omitempty"`
+	RecoveryState    string                `json:"recoveryState,omitempty"`
+	DockerExit       string                `json:"dockerExit,omitempty"`
 	// Files maps a workspace-relative OutputFiles path to its content. Missing
 	// files and non-regular files are absent; oversized ones are in TooLarge.
 	Files      map[string]string       `json:"files,omitempty"`

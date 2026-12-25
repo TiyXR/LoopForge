@@ -1045,7 +1045,7 @@ func (e *Engine) executeNode(ctx context.Context, runID string, wf domain.Workfl
 			}
 		}
 		agent = applyReplayAgent(e.repo, agent, current)
-		if s := current.ExecutionContext.WindowsCodex; s != nil {
+		if s := current.ExecutionContext.WindowsCodex; s != nil && s.RoleSetSHA256 == "" {
 			if err = s.CheckRole(agent); err != nil {
 				break
 			}
@@ -1293,7 +1293,7 @@ func (e *Engine) executeNode(ctx context.Context, runID string, wf domain.Workfl
 		var submitted *domain.GateResult
 		if err == nil && requiresSubmit {
 			submitted, err = readGateResultFrom(outputs, submitPath)
-			if oneShot && (err != nil || submitted == nil || !submitted.MatchesWindowsCodexResult(output)) {
+			if oneShot && (err != nil || submitted == nil || !submitted.MatchesWindowsSubmission(output, current.ExecutionContext.WindowsCodex.RoleSetSHA256 != "")) {
 				err = domain.WithRunRecovery(errors.New("Windows Codex 缺少与单行结果一致的有效 Gate，本次运行已停止"), domain.RunRecoveryMissingResult)
 				failedAction = "fail"
 				break
@@ -1609,6 +1609,12 @@ func (e *Engine) executeNode(ctx context.Context, runID string, wf domain.Workfl
 			route = result.Route
 		} else if !errors.Is(readErr, os.ErrNotExist) {
 			failNode(fmt.Errorf(lang.Text("读取路由文件: %w", "Read the route file: %w"), readErr), false)
+			return
+		}
+	}
+	if s := current.ExecutionContext.WindowsCodex; s != nil && s.RoleSetSHA256 != "" {
+		if err := e.checkWindowsRoleResult(runID, node.ID, executionAttempt, artifacts); err != nil {
+			failNode(err, false)
 			return
 		}
 	}

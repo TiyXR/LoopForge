@@ -97,7 +97,15 @@ func (s WindowsCodexSelection) ValidMaterial() bool {
 }
 
 func (g GateResult) MatchesWindowsCodexResult(line string) bool {
-	return g.Decision == "pass" && strings.TrimSpace(g.Reason) != "" && g.Reason == line &&
+	return g.Decision == "pass" && g.matchesWindowsLine(line)
+}
+
+func (g GateResult) MatchesWindowsSubmission(line string, role bool) bool {
+	return g.MatchesWindowsCodexResult(line) || role && (g.Decision == "fail" || g.Decision == "rework") && g.matchesWindowsLine(line)
+}
+
+func (g GateResult) matchesWindowsLine(line string) bool {
+	return strings.TrimSpace(g.Reason) != "" && g.Reason == line &&
 		len(line) <= 4000 && !strings.ContainsAny(line, "\r\n\x00") &&
 		len(g.Route)+len(g.Findings) == 0 && g.ActionRequired == "" && g.Summary == ""
 }

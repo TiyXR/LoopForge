@@ -18,12 +18,13 @@ type WindowsRoleEvidence struct {
 // WindowsDesignFacts is an in-memory view of existing records. Load these
 // again in the dispatch/claim transaction, including current artifact bodies.
 type WindowsDesignFacts struct {
-	Run                  Run
-	Workflow             WorkflowDefinition
-	Repository           Repository
-	Agents               map[string]AgentDefinition
-	Rules                []RuleDefinition
-	Requirements, Design WindowsRoleEvidence
+	Run                                             Run
+	Workflow                                        WorkflowDefinition
+	Repository                                      Repository
+	Agents                                          map[string]AgentDefinition
+	Rules                                           []RuleDefinition
+	Requirements, Design, Development, Review, Test WindowsRoleEvidence
+	PreviousCandidateSHA                            string
 }
 
 func (f WindowsDesignFacts) currentFlow() (WindowsDesignFlow, error) {
@@ -80,31 +81,32 @@ func sameWindowsRoleNodes(run Run, published []WorkflowNode) bool {
 	return true
 }
 
-// CheckRole checks an active invocation against the current catalog. Development
-// must additionally pass CheckDevelopment, which also verifies the upstream work.
+// CheckRole validates a single current attempt and its complete handoff.
 func (f WindowsDesignFacts) CheckRole(task RunnerTask) error {
+	_, err := f.checkedInput(task)
+	return err
+}
+
+func (f WindowsDesignFacts) checkedInput(task RunnerTask) (WindowsRoleInput, error) {
+	var none WindowsRoleInput
 	flow, err := f.currentFlow()
 	if err != nil {
-		return err
+		return none, err
 	}
 	if f.Run.Status != "running" || f.Run.CancelRequested || f.Run.PauseRequested {
-		return errWindowsRole
+		return none, errWindowsRole
 	}
 	if err := f.checkInvocation(flow, task, "running"); err != nil {
-		return err
+		return none, err
 	}
-	// Design only sees the current requirement, never an older attempt or
-	// unrelated artifacts. Check it here as well as when archiving the result.
-	if task.NodeID == flow.Design {
-		req, err := f.requirements(flow)
-		if err != nil {
-			return err
-		}
-		if !matchesWindowsInputs(task.Invocation.Inputs, req) {
-			return errDesignScope
-		}
+	in, err := f.roleInput(flow, task.NodeID)
+	if err != nil {
+		return none, err
 	}
-	return nil
+	if !matchesWindowsHandoff(task, in) {
+		return none, errDesignScope
+	}
+	return in, nil
 }
 
 func (f WindowsDesignFacts) checkInvocation(flow WindowsDesignFlow, task RunnerTask, status string) error {
@@ -225,7 +227,10 @@ func (e WindowsRoleEvidence) completion(a Artifact) ([]WindowsCodexSearch, error
 	var completed bool
 	var seq int64
 	step := 0
-	stages := [...]string{"isolation", "isolation", "codex", "codex"}
+	stages := []string{"isolation", "isolation", "codex", "codex"}
+	if role.Key == "test" {
+		stages = []string{"isolation", "isolation", "test", "test", "codex", "codex"}
+	}
 	var started, ended time.Time
 	var pid int
 	var searches []WindowsCodexSearch

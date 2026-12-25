@@ -241,92 +241,102 @@ func (e *Engine) dispatchRunnerTask(ctx context.Context, runnerID string, run do
 	if run.ExecutionContext.IsEvolutionReplay() && !runner.SupportsEvolutionReplayDisableBrowser() {
 		return "", fmt.Errorf("进化回放需要执行机器升级至 %s 或更新版本以禁用浏览器 MCP", domain.RunnerVersionEvolutionReplay)
 	}
-	resumeSessionID := resolveRunnerResumeSessionID(run, node.ID, options)
-	invocation := &domain.RunnerInvocation{
-		WindowsCodex:                  selection,
-		RunID:                         run.ID,
-		NodeID:                        node.ID,
-		InvocationID:                  invocationID,
-		Language:                      run.ExecutionContext.Language,
-		ResumeSessionID:               resumeSessionID,
-		Executor:                      ex,
-		Agent:                         agent,
-		Assets:                        assets,
-		Artifacts:                     node.ArtifactOutputs,
-		HumanContext:                  run.HumanContext,
-		CredentialSource:              authMode,
-		GateResultPath:                options.GateResultPath,
-		DisableBrowser:                options.DisableBrowser || run.ExecutionContext.IsEvolutionReplay(),
-		RepositoryPreparationFallback: selection == nil && firstRepositoryAgent(run.WorkflowSnapshot, node),
-	}
-	if strings.TrimSpace(options.GateResultPath) != "" {
-		invocation.Artifacts = append(invocation.Artifacts, gateResultContract(options.GateResultPath))
-	}
-	if authMode == domain.RuntimeAuthPersonal {
-		switch ex.Kind {
-		case "codex":
-			if strings.TrimSpace(sb.credentialSnapshot().Codex.APIKey) == "" {
-				if projectShare {
-					return "", errors.New("项目共享执行机器需要当前责任人的 Codex API Key，请在个人配置中填写")
-				}
-				return "", errors.New("当前责任人未配置 Codex API Key：请先在个人配置中配置，或将执行机器认证方式切回本机登录")
-			}
-			invocation.CodexAPIKey = sb.credentialSnapshot().Codex.APIKey
-			invocation.CodexBaseURL = sb.credentialSnapshot().Codex.BaseURL
-			invocation.CodexContextWindow = options.CodexContextWindow
-		case "claude-code":
-			if strings.TrimSpace(sb.credentialSnapshot().ClaudeCode.APIKey) == "" {
-				if projectShare {
-					return "", errors.New("项目共享执行机器需要当前责任人的 Claude Code API Key，请在个人配置中填写")
-				}
-				return "", errors.New("当前责任人未配置 Claude Code API Key：请先在个人配置中配置，或将执行机器认证方式切回本机登录")
-			}
-			invocation.ClaudeCodeAPIKey = sb.credentialSnapshot().ClaudeCode.APIKey
-			invocation.ClaudeCodeBaseURL = sb.credentialSnapshot().ClaudeCode.BaseURL
-		case "codebuddy":
-			credential := sb.credentialSnapshot().CodeBuddy
-			if strings.TrimSpace(credential.APIKey) == "" {
-				return "", errors.New("当前责任人未配置 CodeBuddy API Key：请先在个人配置中配置")
-			}
-			if err := runner.CheckCodeBuddyEndpoint(credential.InternetEnvironment, credential.BaseURL); err != nil {
-				return "", err
-			}
-			invocation.CodeBuddyAPIKey = credential.APIKey
-			invocation.CodeBuddyBaseURL = credential.BaseURL
-			invocation.CodeBuddyInternetEnvironment = credential.InternetEnvironment
-		default:
-			if runtime.IsAgentCLI(ex.Kind) {
-				cred := sb.credentialSnapshot().AgentCLI[ex.Kind]
-				if strings.TrimSpace(cred.APIKey) == "" {
-					return "", fmt.Errorf("当前责任人未配置 %s API Key：请先在个人配置中配置", runtime.AgentCLILabel(ex.Kind))
-				}
-				invocation.AgentCLIAPIKey = cred.APIKey
-				invocation.AgentCLIBaseURL = cred.BaseURL
-				invocation.AgentCLIProtocol = cred.Protocol
-				invocation.AgentCLIModels = cred.Models
-			}
-		}
-	}
-	if selection == nil {
-		bindRunnerRepositories(invocation, run, sb.credentialSnapshot().GitUserName, sb.credentialSnapshot().GitUserEmail)
-	}
-	if nr := run.Nodes[node.ID]; domain.IsPreviewBuildNode(node.ID) && nr != nil {
-		invocation.RepositoryPreview = run.RepositoryPreviewBuild(nr.Attempt)
-	}
+	var invocation *domain.RunnerInvocation
 	reported := sb.reportedOutputs(node.ID)
-	e.setRunnerArtifactInputs(run, node.ID, invocation, reported)
-	if reported != nil {
-		invocation.Artifacts = nil
-		invocation.ReportOutputs = true
-		invocation.OutputFiles = artifactOutputFiles(run, node)
-		if path := strings.TrimSpace(options.GateResultPath); path != "" {
-			invocation.OutputFiles = append(invocation.OutputFiles, path)
+	roles := selection != nil && selection.RoleSetSHA256 != ""
+	if roles {
+		if reported == nil {
+			return "", errors.New("Windows 角色任务需要可核验的产物回传")
 		}
-		reported.requireFreshOutputs(invocation)
-		invocation.RecoverOutputs = selection == nil && invocation.RepositoryPreview == nil && normalizeExecutionScope(node.ExecutionScope) != domain.ExecutionScopeRepositories
-	}
-	if selection == nil {
-		invocation.MCPCallServers = e.resolveRunScriptMCPAssets(run).MCPServers
+		invocation = &domain.RunnerInvocation{WindowsCodex: selection, RunID: run.ID, NodeID: node.ID, InvocationID: invocationID, Language: run.ExecutionContext.Language, Executor: ex, Agent: agent, Assets: assets, CredentialSource: authMode, DisableBrowser: options.DisableBrowser}
+	} else {
+		resumeSessionID := resolveRunnerResumeSessionID(run, node.ID, options)
+		invocation = &domain.RunnerInvocation{
+			WindowsCodex:                  selection,
+			RunID:                         run.ID,
+			NodeID:                        node.ID,
+			InvocationID:                  invocationID,
+			Language:                      run.ExecutionContext.Language,
+			ResumeSessionID:               resumeSessionID,
+			Executor:                      ex,
+			Agent:                         agent,
+			Assets:                        assets,
+			Artifacts:                     node.ArtifactOutputs,
+			HumanContext:                  run.HumanContext,
+			CredentialSource:              authMode,
+			GateResultPath:                options.GateResultPath,
+			DisableBrowser:                options.DisableBrowser || run.ExecutionContext.IsEvolutionReplay(),
+			RepositoryPreparationFallback: selection == nil && firstRepositoryAgent(run.WorkflowSnapshot, node),
+		}
+		if strings.TrimSpace(options.GateResultPath) != "" {
+			invocation.Artifacts = append(invocation.Artifacts, gateResultContract(options.GateResultPath))
+		}
+		if authMode == domain.RuntimeAuthPersonal {
+			switch ex.Kind {
+			case "codex":
+				if strings.TrimSpace(sb.credentialSnapshot().Codex.APIKey) == "" {
+					if projectShare {
+						return "", errors.New("项目共享执行机器需要当前责任人的 Codex API Key，请在个人配置中填写")
+					}
+					return "", errors.New("当前责任人未配置 Codex API Key：请先在个人配置中配置，或将执行机器认证方式切回本机登录")
+				}
+				invocation.CodexAPIKey = sb.credentialSnapshot().Codex.APIKey
+				invocation.CodexBaseURL = sb.credentialSnapshot().Codex.BaseURL
+				invocation.CodexContextWindow = options.CodexContextWindow
+			case "claude-code":
+				if strings.TrimSpace(sb.credentialSnapshot().ClaudeCode.APIKey) == "" {
+					if projectShare {
+						return "", errors.New("项目共享执行机器需要当前责任人的 Claude Code API Key，请在个人配置中填写")
+					}
+					return "", errors.New("当前责任人未配置 Claude Code API Key：请先在个人配置中配置，或将执行机器认证方式切回本机登录")
+				}
+				invocation.ClaudeCodeAPIKey = sb.credentialSnapshot().ClaudeCode.APIKey
+				invocation.ClaudeCodeBaseURL = sb.credentialSnapshot().ClaudeCode.BaseURL
+			case "codebuddy":
+				credential := sb.credentialSnapshot().CodeBuddy
+				if strings.TrimSpace(credential.APIKey) == "" {
+					return "", errors.New("当前责任人未配置 CodeBuddy API Key：请先在个人配置中配置")
+				}
+				if err := runner.CheckCodeBuddyEndpoint(credential.InternetEnvironment, credential.BaseURL); err != nil {
+					return "", err
+				}
+				invocation.CodeBuddyAPIKey = credential.APIKey
+				invocation.CodeBuddyBaseURL = credential.BaseURL
+				invocation.CodeBuddyInternetEnvironment = credential.InternetEnvironment
+			default:
+				if runtime.IsAgentCLI(ex.Kind) {
+					cred := sb.credentialSnapshot().AgentCLI[ex.Kind]
+					if strings.TrimSpace(cred.APIKey) == "" {
+						return "", fmt.Errorf("当前责任人未配置 %s API Key：请先在个人配置中配置", runtime.AgentCLILabel(ex.Kind))
+					}
+					invocation.AgentCLIAPIKey = cred.APIKey
+					invocation.AgentCLIBaseURL = cred.BaseURL
+					invocation.AgentCLIProtocol = cred.Protocol
+					invocation.AgentCLIModels = cred.Models
+				}
+			}
+		}
+		if selection == nil {
+			bindRunnerRepositories(invocation, run, sb.credentialSnapshot().GitUserName, sb.credentialSnapshot().GitUserEmail)
+		}
+		if nr := run.Nodes[node.ID]; domain.IsPreviewBuildNode(node.ID) && nr != nil {
+			invocation.RepositoryPreview = run.RepositoryPreviewBuild(nr.Attempt)
+		}
+
+		e.setRunnerArtifactInputs(run, node.ID, invocation, reported)
+		if reported != nil {
+			invocation.Artifacts = nil
+			invocation.ReportOutputs = true
+			invocation.OutputFiles = artifactOutputFiles(run, node)
+			if path := strings.TrimSpace(options.GateResultPath); path != "" {
+				invocation.OutputFiles = append(invocation.OutputFiles, path)
+			}
+			reported.requireFreshOutputs(invocation)
+			invocation.RecoverOutputs = selection == nil && invocation.RepositoryPreview == nil && normalizeExecutionScope(node.ExecutionScope) != domain.ExecutionScopeRepositories
+		}
+		if selection == nil {
+			invocation.MCPCallServers = e.resolveRunScriptMCPAssets(run).MCPServers
+		}
 	}
 	task := domain.RunnerTask{
 		ID:          fmt.Sprintf("rt-%d-%s", time.Now().UnixNano(), safeRunnerPath(node.ID)),
@@ -346,6 +356,11 @@ func (e *Engine) dispatchRunnerTask(ctx context.Context, runnerID string, run do
 	}
 	task.ProjectCredentialIDs = run.WorkflowSnapshot.ProjectCredentialIDs
 	task.Sandbox = sandboxSpec
+	if roles {
+		if err := e.prepareWindowsRoleTask(run, &task); err != nil {
+			return "", err
+		}
+	}
 	if selection != nil {
 		if err := task.CheckWindowsCodexTask(runner.ID, runner.Runtimes); err != nil {
 			return "", err

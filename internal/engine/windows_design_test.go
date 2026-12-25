@@ -79,7 +79,7 @@ func (f *windowsDesignCase) task(t *testing.T, i int) domain.RunnerTask {
 	s := *f.Run.ExecutionContext.WindowsCodex
 	s.NodeID, s.AgentID, s.AgentVersion, s.AgentPromptHash = n.ID, a.ID, a.Version, domain.ContentHash(a.Prompt)
 	s.Model, s.Effort, s.GateResultPath = a.Model, a.Effort, gateResultPath(n.ID, 2)
-	inv := &domain.RunnerInvocation{RunID: f.Run.ID, NodeID: n.ID, NodeAttempt: 2, InvocationID: "inv-" + n.ID, WindowsCodex: &s,
+	inv := &domain.RunnerInvocation{RunID: f.Run.ID, NodeID: n.ID, NodeAttempt: 2, InvocationID: "inv-" + n.ID, WindowsCodex: &s, WindowsCandidateSHA: s.BaselineSHA,
 		GateResultPath: s.GateResultPath, Agent: a, Assets: domain.AgentAssetBundle{Rules: slices.Clone(f.Rules)},
 		Executor: domain.ExecutorDefinition{ID: "codex", Kind: "codex", Protocol: "jsonl", Model: a.Model, Effort: a.Effort}}
 	for _, art := range f.Run.Artifacts {

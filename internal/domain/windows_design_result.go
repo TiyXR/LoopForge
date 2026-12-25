@@ -54,27 +54,31 @@ func (f WindowsDesignFacts) requirements(flow WindowsDesignFlow) (Artifact, erro
 	if err != nil {
 		return Artifact{}, err
 	}
-	if _, err := f.verifyResult(flow, f.Requirements, a, "succeeded"); err != nil {
-		return Artifact{}, err
+	return a, f.checkRequirementResult(flow, a, "succeeded")
+}
+
+func (f WindowsDesignFacts) checkRequirementResult(flow WindowsDesignFlow, a Artifact, status string) error {
+	if _, err := f.verifyResult(flow, f.Requirements, a, status); err != nil {
+		return err
 	}
 	var req windowsRequirements
 	if !decodeWindowsDocument(a.Content, &req) || !req.matches(flow.Brief, f.Requirements.Task) ||
 		!uniqueList(req.NonGoals) || !uniqueList(req.Materials) || !uniqueList(req.Exclusions) ||
 		!uniqueList(req.Superseded) || !uniqueList(req.RelatedTasks) || req.OpenQuestions == nil ||
 		len(req.OpenQuestions) != 0 || len(req.Criteria) != len(req.AcceptanceIDs) {
-		return Artifact{}, errDesignScope
+		return errDesignScope
 	}
 	var ids []string
 	for _, criterion := range req.Criteria {
 		if !nonblank(criterion.Expected) {
-			return Artifact{}, errDesignScope
+			return errDesignScope
 		}
 		ids = append(ids, criterion.ID)
 	}
 	if !within(ids, req.AcceptanceIDs) {
-		return Artifact{}, errDesignScope
+		return errDesignScope
 	}
-	return a, nil
+	return nil
 }
 
 // CheckDesignResult runs before the workflow router can use its default edge.
@@ -163,20 +167,14 @@ func (f WindowsDesignFacts) CheckDesign() (WindowsDesignDecision, error) {
 }
 
 func (f WindowsDesignFacts) CheckDevelopment(task RunnerTask) (WindowsDesignDecision, error) {
-	if err := f.CheckRole(task); err != nil {
-		return WindowsDesignDecision{}, err
-	}
-	d, err := f.CheckDesign()
+	input, err := f.checkedInput(task)
 	if err != nil {
 		return WindowsDesignDecision{}, err
 	}
-	if d.Decision != "implement" || task.Invocation.WindowsRole.Key != "development" ||
-		!matchesWindowsInputs(task.Invocation.Inputs,
-			Artifact{ID: d.RequirementArtifactID, SHA256: d.RequirementSHA256, Path: "requirement.json"},
-			Artifact{ID: d.DesignArtifactID, SHA256: d.DesignSHA256, Path: "design.json"}) {
+	if input.decision.Decision != "implement" || task.Invocation.WindowsRole.Key != "development" {
 		return WindowsDesignDecision{}, errDesignScope
 	}
-	return d, nil
+	return input.decision, nil
 }
 
 // encoding/json accepts repeated object names and case-insensitive aliases.

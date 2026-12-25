@@ -68,19 +68,11 @@ func checkWindowsRoleDispatch(tx *gorm.DB, row runRow, task domain.RunnerTask, n
 	if !windowsLeaseCurrent(row.LeaseUntil, now) || task.Status == domain.RunnerTaskLeased && !windowsLeaseCurrent(task.LeaseUntil, now) {
 		return ErrRunnerTaskLeaseLost
 	}
-	key := task.Invocation.WindowsRole.Key
-	if key == "development" {
+	if task.Invocation.WindowsRole.Key == "development" {
 		_, err := facts.CheckDevelopment(task)
 		return err
 	}
-	if err := facts.CheckRole(task); err != nil {
-		return err
-	}
-	if key == "review" || key == "test" {
-		_, err := facts.CheckDesign()
-		return err
-	}
-	return nil
+	return facts.CheckRole(task)
 }
 
 func loadWindowsDesignFacts(tx *gorm.DB, row runRow, pending *domain.RunnerTask) (domain.WindowsDesignFacts, error) {
@@ -140,6 +132,7 @@ func loadWindowsDesignFacts(tx *gorm.DB, row runRow, pending *domain.RunnerTask)
 	if err := q.Find(&rows).Error; err != nil {
 		return f, err
 	}
+	var previousAttempt int
 	for _, row := range rows {
 		prior := runnerTaskFromRow(row)
 		if prior.RunID != f.Run.ID || prior.CompletedAt == nil || prior.LeaseOwner != "" || prior.LeaseUntil != nil ||
@@ -158,6 +151,16 @@ func loadWindowsDesignFacts(tx *gorm.DB, row runRow, pending *domain.RunnerTask)
 		if pending != nil && prior.NodeID == pending.NodeID && inv.NodeAttempt >= pending.Invocation.NodeAttempt {
 			return f, errors.New("Windows 节点的本次尝试已派发，请先核对原任务")
 		}
+		if prior.NodeID == flow.Development && inv.NodeAttempt < n.Attempt && prior.Outputs != nil && prior.Outputs.WindowsCandidate != nil {
+			c := prior.Outputs.WindowsCandidate
+			if prior.Status != domain.RunnerTaskSuccess || c.TaskID != prior.ID || c.Branch != flow.Brief.TaskBranch || c.BaselineSHA != flow.Brief.BaselineSHA || c.ParentSHA != inv.WindowsCandidateSHA || c.SHA == "" || inv.NodeAttempt == previousAttempt {
+				return f, ErrRunDecisionStale
+			}
+			if inv.NodeAttempt > previousAttempt {
+				f.PreviousCandidateSHA = c.SHA
+				previousAttempt = inv.NodeAttempt
+			}
+		}
 		if n.Attempt != inv.NodeAttempt {
 			continue
 		}
@@ -167,6 +170,12 @@ func loadWindowsDesignFacts(tx *gorm.DB, row runRow, pending *domain.RunnerTask)
 			evidence = &f.Requirements
 		case flow.Design:
 			evidence = &f.Design
+		case flow.Development:
+			evidence = &f.Development
+		case flow.Review:
+			evidence = &f.Review
+		case flow.Test:
+			evidence = &f.Test
 		default:
 			continue
 		}

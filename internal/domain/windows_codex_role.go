@@ -108,7 +108,7 @@ func FreezeWindowsCodexRole(t RunnerTask, key, ruleVersion, schema string) (Wind
 	if len(inputs) == 0 {
 		inputs = nil // Empty inputs are omitted on the wire.
 	}
-	raw, err := json.Marshal([]any{role, t.ID, t.RunID, inv.InvocationID, inv.NodeAttempt, inputs, s, a.Prompt, a.Rules, rules, a.ArtifactOutputs, t.Prompt})
+	raw, err := json.Marshal([]any{role, t.ID, t.RunID, inv.InvocationID, inv.NodeAttempt, inv.WindowsCandidateSHA, inv.WindowsFeedback, inputs, s, a.Prompt, a.Rules, rules, a.ArtifactOutputs, t.Prompt})
 	if err != nil {
 		return none, errWindowsRole
 	}
