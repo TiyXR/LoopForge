@@ -137,11 +137,12 @@ func VerifiedWindowsResearch(events []WindowsCodexSearch, queries, sources []str
 	if len(queries) == 0 || len(sources) == 0 {
 		return false
 	}
-	searched, visited := map[string]bool{}, map[string]bool{}
+	searched, visited, calls := map[string]bool{}, map[string]bool{}, map[string]bool{}
 	for _, e := range events {
-		if e.CallSHA256 == "" || e.At.IsZero() {
+		if _, err := hex.DecodeString(e.CallSHA256); err != nil || len(e.CallSHA256) != 64 || calls[e.CallSHA256] || e.At.IsZero() {
 			return false
 		}
+		calls[e.CallSHA256] = true
 		switch e.Action {
 		case "search":
 			for _, q := range e.QuerySHA256 {

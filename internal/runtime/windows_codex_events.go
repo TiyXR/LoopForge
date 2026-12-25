@@ -156,6 +156,9 @@ func (t *windowsTurn) observe(e domain.TelemetryEvent) {
 			}
 		}
 		if t.sink != nil && (e.Name == "process.started" || e.Name == "process.finished") {
+			if t.role != nil && e.Attributes != nil {
+				e.Attributes["windowsStage"] = "codex"
+			}
 			e.Message = e.Name
 			t.sink(e)
 		}

@@ -28,7 +28,7 @@ type windowsDesignCase struct {
 func designCase(t *testing.T, requirement, design string) *windowsDesignCase {
 	t.Helper()
 	wf := domain.WorkflowDefinition{ID: "flow", Version: 1, Revision: 7, PublishedRevision: 7, Status: "published", ProjectID: "project", SandboxProfileID: "profile"}
-	machine := domain.WindowsCodexSelection{ProjectID: wf.ProjectID, WorkflowID: wf.ID, WorkflowRevision: wf.Revision, OwnerUserID: 42, RunnerID: "runner",
+	machine := domain.WindowsCodexSelection{Model: "test-model", Effort: "high", RunnerVersion: domain.RunnerVersionWindowsRoles, ProjectID: wf.ProjectID, WorkflowID: wf.ID, WorkflowRevision: wf.Revision, OwnerUserID: 42, RunnerID: "runner",
 		Identity: domain.WindowsCodexIdentity{AccountAlias: strings.Repeat("1", 24), WorkspaceAlias: strings.Repeat("2", 24)},
 		AuthMode: domain.RuntimeAuthLocal, CLIVersion: domain.WindowsCodexVersion, SandboxProfileID: wf.SandboxProfileID}
 	f := &windowsDesignCase{}
@@ -45,7 +45,7 @@ func designCase(t *testing.T, requirement, design string) *windowsDesignCase {
 		wf.Nodes = append(wf.Nodes, node)
 		f.Run.Nodes[node.ID] = &domain.NodeRun{NodeID: node.ID, Status: "pending"}
 	}
-	wf.Nodes[0].NodePrompt = `{` + designTestGoal + `,` + designTestScope + `}`
+	wf.Nodes[0].NodePrompt = `{"ruleId":"policy","ruleSha256":"ebe111ba53d67de7be56fd0e74251e45639ddf189387a62c161e5f4751f93c16",` + designTestGoal + `,` + designTestScope + `}`
 	wf.Nodes[1].DefaultTarget = "n3"
 	wf.Nodes[3].JoinRule = "none_failed_min_one_success"
 	wf.Edges = []domain.WorkflowEdge{
@@ -109,10 +109,14 @@ func (f *windowsDesignCase) complete(t *testing.T, i int, raw string) domain.Win
 		}
 	}
 	event, _ := json.Marshal(domain.TelemetryEvent{Category: "lifecycle", Name: "agent.completed", Phase: "finish", Attributes: attrs})
-	return domain.WindowsRoleEvidence{Task: task, Events: []domain.RunnerTaskEvent{
-		{Seq: 1, Type: "observation", Data: `{"name":"process.finished","phase":"finish","category":"process","attributes":{"exitCode":0}}`},
-		{Seq: 2, Type: "observation", Data: string(event)},
-	}}
+	var events []domain.RunnerTaskEvent
+	for _, stage := range []string{"isolation", "codex"} {
+		for _, p := range []struct{ name, phase string }{{"process.started", "start"}, {"process.finished", "finish"}} {
+			raw, _ := json.Marshal(domain.TelemetryEvent{Name: p.name, Phase: p.phase, Category: "process", Timestamp: now, Attributes: map[string]any{"windowsStage": stage, "exitCode": 0}})
+			events = append(events, domain.RunnerTaskEvent{Seq: int64(len(events) + 1), Type: "observation", Data: string(raw)})
+		}
+	}
+	return domain.WindowsRoleEvidence{Task: task, Events: append(events, domain.RunnerTaskEvent{Seq: 5, Type: "observation", Data: string(event)})}
 }
 
 func (f *windowsDesignCase) route(t *testing.T) {

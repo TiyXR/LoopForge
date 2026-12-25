@@ -5,6 +5,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"time"
 )
 
 // The caller reads Events by the exact task ID. Never supply run-wide
@@ -28,11 +29,35 @@ func (f WindowsDesignFacts) currentFlow() (WindowsDesignFlow, error) {
 	r, wf, snapshot := f.Run, f.Workflow, f.Run.WorkflowSnapshot
 	if r.ID == "" || r.WorkflowID != wf.ID || snapshot.ID != wf.ID || snapshot.ProjectID != wf.ProjectID ||
 		snapshot.Version != wf.Version || snapshot.Status != wf.Status || snapshot.Revision != wf.Revision ||
-		snapshot.PublishedRevision != wf.PublishedRevision || !reflect.DeepEqual(snapshot.Nodes, wf.Nodes) ||
+		snapshot.PublishedRevision != wf.PublishedRevision || !sameWindowsRoleNodes(r, wf.Nodes) ||
 		!reflect.DeepEqual(snapshot.Edges, wf.Edges) {
 		return WindowsDesignFlow{}, errDesignBrief
 	}
 	return CheckWindowsDesignWorkflow(wf, f.Agents)
+}
+
+// A manual retry adds one attempt to the run snapshot, leaving the published
+// nodes alone. It does not authorize any change to the role or its inputs.
+func sameWindowsRoleNodes(run Run, published []WorkflowNode) bool {
+	nodes := run.WorkflowSnapshot.Nodes
+	if len(published) != len(nodes) {
+		return false
+	}
+	for i, n := range nodes {
+		if n.MaxAttempts > published[i].MaxAttempts {
+			current := run.Nodes[n.ID]
+			if current == nil || n.MaxAttempts > current.Attempt || !slices.ContainsFunc(run.Events, func(e RunEvent) bool {
+				return e.RunID == run.ID && e.NodeID == n.ID && e.Type == "node.retry_requested"
+			}) {
+				return false
+			}
+			n.MaxAttempts = published[i].MaxAttempts
+		}
+		if !reflect.DeepEqual(n, published[i]) {
+			return false
+		}
+	}
+	return true
 }
 
 // CheckRole checks an active invocation against the current catalog. Development
@@ -52,7 +77,7 @@ func (f WindowsDesignFacts) checkInvocation(flow WindowsDesignFlow, task RunnerT
 	ctx, inv, node := f.Run.ExecutionContext, task.Invocation, f.Run.Nodes[task.NodeID]
 	base := ctx.WindowsCodex
 	if inv == nil || inv.WindowsRole == nil || inv.WindowsCodex == nil || base == nil ||
-		node == nil || node.Status != status || node.Error != "" || node.RecoveryState != "" ||
+		node == nil || node.Status != status || (node.Error != "" && (status != "running" || node.Attempt < 2)) || node.RecoveryState != "" ||
 		node.NodeID != task.NodeID || node.Attempt < 1 || node.Attempt != inv.NodeAttempt ||
 		task.Provider != "codex" || task.RunID != f.Run.ID || task.RunnerID != ctx.ExecutionRunnerID ||
 		!ctx.WorkflowRunnerPinned || ctx.ResponsibleUserID <= 0 || base.OwnerUserID != ctx.ResponsibleUserID ||
@@ -66,12 +91,15 @@ func (f WindowsDesignFacts) checkInvocation(flow WindowsDesignFlow, task RunnerT
 		return errWindowsRole
 	}
 	agent := f.Agents[f.Workflow.Nodes[idx].AgentID]
-	// The reviewed login and machine are shared. The agent, model and Gate
-	// are resolved for each node and checked by the invocation fingerprint.
+	// The platform supplies only the published brief. Per-attempt inputs and
+	// feedback must stay separate from the reviewed prompt.
+	brief := slices.IndexFunc(f.Workflow.Nodes, func(n WorkflowNode) bool { return n.ID == flow.Requirements })
+	if task.Prompt != f.Workflow.Nodes[brief].NodePrompt || base.Model != agent.Model || base.Effort != agent.Effort {
+		return errWindowsRole
+	}
 	want := *base
 	want.NodeID, want.GateResultPath = task.NodeID, inv.GateResultPath
 	want.AgentID, want.AgentVersion, want.AgentPromptHash = agent.ID, agent.Version, ContentHash(agent.Prompt)
-	want.Model, want.Effort = agent.Model, agent.Effort
 	if want != *inv.WindowsCodex {
 		return errWindowsRole
 	}
@@ -89,6 +117,10 @@ func (f WindowsDesignFacts) checkInvocation(flow WindowsDesignFlow, task RunnerT
 			}
 			relevant[rule.ID] = rule
 		}
+	}
+	common, ok := relevant[flow.Brief.RuleID]
+	if len(relevant) != 1 || !ok || common.Shared || common.ProjectID != ctx.ProjectID || windowsDigest(common.Content) != flow.Brief.RuleSHA256 {
+		return errWindowsRole
 	}
 	live.Assets.Rules = slices.Clone(inv.Assets.Rules)
 	for i, frozen := range inv.Assets.Rules {
@@ -175,7 +207,10 @@ func (f WindowsDesignFacts) verifyResult(flow WindowsDesignFlow, e WindowsRoleEv
 func (e WindowsRoleEvidence) completion(a Artifact) ([]WindowsCodexSearch, error) {
 	role := e.Task.Invocation.WindowsRole
 	var completed bool
-	var exitSeq int64
+	var seq int64
+	step := 0
+	stages := [...]string{"isolation", "isolation", "codex", "codex"}
+	var started, ended time.Time
 	var searches []WindowsCodexSearch
 	for _, record := range e.Events {
 		if record.Type != "observation" {
@@ -183,7 +218,9 @@ func (e WindowsRoleEvidence) completion(a Artifact) ([]WindowsCodexSearch, error
 		}
 		var event struct {
 			Name, Category, Phase, RunID, NodeID, Level string
+			Timestamp                                   time.Time
 			Attributes                                  struct {
+				WindowsStage                                                 string
 				ExitCode                                                     *int
 				OutputIncomplete                                             bool
 				Role, RoleSHA256, SchemaSHA256, ArtifactSHA256, GateDecision string
@@ -193,22 +230,40 @@ func (e WindowsRoleEvidence) completion(a Artifact) ([]WindowsCodexSearch, error
 		if json.Unmarshal([]byte(record.Data), &event) != nil {
 			return nil, errDesignEvidence
 		}
-		if event.Name != "agent.completed" && event.Name != "process.finished" {
+		if event.Name != "agent.completed" && event.Name != "process.finished" && event.Name != "process.started" {
 			continue
 		}
 		v := event.Attributes
-		if completed || record.Seq <= exitSeq || event.Phase != "finish" || event.Level == "error" ||
+		if completed || record.Seq <= seq || event.Level == "error" ||
 			event.RunID != "" && event.RunID != a.RunID || event.NodeID != "" && event.NodeID != a.NodeID {
 			return nil, errDesignEvidence
 		}
-		if event.Name == "process.finished" {
-			if exitSeq != 0 || event.Category != "process" || v.ExitCode == nil || *v.ExitCode != 0 || v.OutputIncomplete {
+		seq = record.Seq
+		if event.Name != "agent.completed" {
+			if step >= len(stages) || v.WindowsStage != stages[step] || event.Category != "process" || event.Timestamp.IsZero() {
 				return nil, errDesignEvidence
 			}
-			exitSeq = record.Seq
+			if step%2 == 0 {
+				if event.Name != "process.started" || event.Phase != "start" {
+					return nil, errDesignEvidence
+				}
+				started = event.Timestamp
+			} else {
+				if event.Name != "process.finished" || event.Phase != "finish" || v.ExitCode == nil || *v.ExitCode != 0 || v.OutputIncomplete || event.Timestamp.Before(started) {
+					return nil, errDesignEvidence
+				}
+				ended = event.Timestamp
+			}
+			step++
 			continue
 		}
-		if exitSeq == 0 || event.Category != "lifecycle" || v.Role != role.Key || v.RoleSHA256 != role.SHA256 ||
+		// These timestamps all come from the worker, independent of server skew.
+		for _, s := range v.WebSearch {
+			if s.At.Before(started) || s.At.After(ended) {
+				return nil, errDesignEvidence
+			}
+		}
+		if step != len(stages) || event.Phase != "finish" || event.Category != "lifecycle" || v.Role != role.Key || v.RoleSHA256 != role.SHA256 ||
 			v.SchemaSHA256 != windowsDigest(role.Schema) || v.ArtifactSHA256 != a.SHA256 || v.GateDecision != "pass" {
 			return nil, errDesignEvidence
 		}

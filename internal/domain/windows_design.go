@@ -35,6 +35,8 @@ type windowsScope struct {
 }
 
 type WindowsDesignBrief struct {
+	RuleID     string `json:"ruleId"`
+	RuleSHA256 string `json:"ruleSha256"`
 	windowsGoal
 	windowsScope
 }
@@ -63,7 +65,7 @@ func CheckWindowsDesignWorkflow(wf WorkflowDefinition, agents map[string]AgentDe
 		agent, ok := agents[node.AgentID]
 		key := WindowsRoleKey(agent)
 		slot := roles[key]
-		if !ok || slot == nil || *slot != "" || node.Type != "agent" || node.AgentID != agent.ID || agent.ID == "" ||
+		if !ok || !SafeWorkspaceRelPath(node.ID) || strings.Contains(node.ID, "/") || slot == nil || *slot != "" || node.Type != "agent" || node.AgentID != agent.ID || agent.ID == "" ||
 			agent.Shared || agent.ProjectID != wf.ProjectID || agent.Version < 1 || agent.ExecutorID != "codex" ||
 			node.ExecutionRunnerID == "" || agent.ExecutionRunnerID != node.ExecutionRunnerID ||
 			(runner != "" && runner != node.ExecutionRunnerID) || node.ExecutionScope != "" && node.ExecutionScope != ExecutionScopeRun ||
@@ -83,6 +85,13 @@ func CheckWindowsDesignWorkflow(wf WorkflowDefinition, agents map[string]AgentDe
 			if node.JoinRule != "none_failed_min_one_success" {
 				return flow, errDesignGraph
 			}
+		}
+	}
+	// Only the approved project rule and the five reviewed templates participate.
+	for _, n := range wf.Nodes {
+		a := agents[n.AgentID]
+		if len(a.Rules) != 1 || a.Rules[0] != flow.Brief.RuleID || !strings.Contains(a.Prompt, flow.Brief.RuleVersion) {
+			return flow, errWindowsRole
 		}
 	}
 	// A single default to review keeps the graph editable in the designer.
@@ -125,7 +134,8 @@ func CheckWindowsDesignWorkflow(wf WorkflowDefinition, agents map[string]AgentDe
 func (b WindowsDesignBrief) valid() bool {
 	_, shaErr := hex.DecodeString(b.BaselineSHA)
 	_, ruleErr := hex.DecodeString(b.RuleVersion)
-	if !nonblank(b.RequirementID, b.Repository, b.Service, b.Goal) || b.Revision < 1 ||
+	_, digestErr := hex.DecodeString(b.RuleSHA256)
+	if len(b.RuleSHA256) != 64 || digestErr != nil || !nonblank(b.RuleID, b.RequirementID, b.Repository, b.Service, b.Goal) || b.Revision < 1 ||
 		len(b.BaselineSHA) != 40 || shaErr != nil || len(b.RuleVersion) != 40 || ruleErr != nil ||
 		len(b.AcceptanceIDs) == 0 || !uniqueList(b.AcceptanceIDs) || !uniqueList(b.AllowedFiles) ||
 		!uniqueList(b.Dependencies) || !uniqueList(b.RemoveDependencies) {

@@ -52,6 +52,9 @@ Write-Output $value`, name, s.home.Rel)
 			proof += e.Message
 		}
 		if sink != nil {
+			if s.role != nil && (e.Name == "process.finished" || e.Name == "process.started") {
+				e.Attributes["windowsStage"] = "isolation"
+			}
 			sink(e)
 		}
 	})

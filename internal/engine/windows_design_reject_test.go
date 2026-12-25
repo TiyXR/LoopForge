@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	"agentflow/internal/domain"
 )
@@ -135,24 +136,36 @@ func TestWindowsDesignRejectEvidence(t *testing.T) {
 		"old-task":        func(f *windowsDesignCase) { f.Design.Task.Invocation.NodeAttempt-- },
 		"cross-run":       func(f *windowsDesignCase) { f.Design.Task.RunID = "other" },
 		"cross-attempt":   func(f *windowsDesignCase) { f.Design.Events = f.Requirements.Events },
-		"duplicate-event": func(f *windowsDesignCase) { f.Design.Events = append(f.Design.Events, f.Design.Events[1]) },
+		"duplicate-event": func(f *windowsDesignCase) { f.Design.Events = append(f.Design.Events, f.Design.Events[4]) },
 		"no-search": func(f *windowsDesignCase) {
-			ev := &f.Design.Events[1]
+			ev := &f.Design.Events[4]
 			ev.Data = strings.Replace(ev.Data, "webSearch", "selfReported", 1)
 		},
 		"no-open-page": func(f *windowsDesignCase) {
-			ev := &f.Design.Events[1]
+			ev := &f.Design.Events[4]
 			ev.Data = strings.Replace(ev.Data, "open_page", "search", 1)
 		},
 		"wrong-event-digest": func(f *windowsDesignCase) {
-			ev := &f.Design.Events[1]
+			ev := &f.Design.Events[4]
 			ev.Data = strings.Replace(ev.Data, f.Run.Artifacts[1].SHA256, "fake", 1)
+		},
+		"no-probe":   func(f *windowsDesignCase) { f.Design.Events = f.Design.Events[2:] },
+		"probe-only": func(f *windowsDesignCase) { f.Design.Events = append(f.Design.Events[:2], f.Design.Events[4]) },
+		"wrong-stage": func(f *windowsDesignCase) {
+			ev := &f.Design.Events[1]
+			ev.Data = strings.Replace(ev.Data, "isolation", "codex", 1)
+		},
+		"duplicate-call": func(f *windowsDesignCase) {
+			editDesignSearches(t, f, func(e []domain.WindowsCodexSearch) { e[1].CallSHA256 = e[0].CallSHA256 })
+		},
+		"old-search": func(f *windowsDesignCase) {
+			editDesignSearches(t, f, func(e []domain.WindowsCodexSearch) { e[0].At = e[0].At.Add(-time.Hour) })
 		},
 		"wrong-gate": func(f *windowsDesignCase) { f.Run.Nodes["n1"].GateResult.Decision = "fail" },
 		"no-exit":    func(f *windowsDesignCase) { f.Design.Task.ExitCode = nil },
 		"failed-process": func(f *windowsDesignCase) {
-			ev := &f.Design.Events[0]
-			ev.Data = strings.Replace(ev.Data, "0", "19", 1)
+			ev := &f.Design.Events[3]
+			ev.Data = strings.Replace(ev.Data, `"exitCode":0`, `"exitCode":19`, 1)
 		},
 		"failed-task": func(f *windowsDesignCase) { *f.Design.Task.ExitCode = 19 },
 		"missing-gate-file": func(f *windowsDesignCase) {
@@ -191,5 +204,76 @@ func TestWindowsDesignIgnoresUnrelatedCatalogChanges(t *testing.T) {
 	f.Run.Nodes["n2"].Status, f.Run.Nodes["n2"].Attempt = "running", 2
 	if _, err := f.CheckDevelopment(f.dev); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func editDesignSearches(t *testing.T, f *windowsDesignCase, edit func([]domain.WindowsCodexSearch)) {
+	t.Helper()
+	ev := &f.Design.Events[4]
+	var e domain.TelemetryEvent
+	if err := json.Unmarshal([]byte(ev.Data), &e); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(e.Attributes["webSearch"])
+	var calls []domain.WindowsCodexSearch
+	if err := json.Unmarshal(raw, &calls); err != nil {
+		t.Fatal(err)
+	}
+	edit(calls)
+	e.Attributes["webSearch"] = calls
+	raw, _ = json.Marshal(e)
+	ev.Data = string(raw)
+}
+
+func TestWindowsDesignReboundInputs(t *testing.T) {
+	for name, change := range map[string]func(*windowsDesignCase){
+		"empty-body": func(f *windowsDesignCase) { f.Rules[0].Content = "common " + designTestRule },
+		"different-rule": func(f *windowsDesignCase) {
+			a := f.Agents["project-change"]
+			a.Rules = []string{"replacement"}
+			f.Agents[a.ID] = a
+			f.Rules[0].ID = "replacement"
+		},
+		"different-effort": func(f *windowsDesignCase) { a := f.Agents["project-change"]; a.Effort = "low"; f.Agents[a.ID] = a },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := designCase(t, designTestRequirement, designTestOutput)
+			f.route(t)
+			f.Run.Nodes["n2"].Status, f.Run.Nodes["n2"].Attempt = "running", 2
+			change(f)
+			task := f.task(t, 2)
+			if err := f.CheckRole(task); err == nil {
+				t.Fatal("accepted changed role")
+			}
+		})
+	}
+}
+
+func TestWindowsDesignRetry(t *testing.T) {
+	f := designCase(t, designTestRequirement, designTestOutput)
+	f.route(t)
+	n := f.Run.Nodes["n2"]
+	n.Status, n.Attempt = "running", 2
+	f.Run.WorkflowSnapshot.Nodes[2].MaxAttempts = 2
+	if _, err := f.CheckDevelopment(f.dev); err == nil {
+		t.Fatal("unexplained attempt change")
+	}
+	f.Run.Events = []domain.RunEvent{{Type: "node.retry_requested", RunID: f.Run.ID, NodeID: n.NodeID}}
+	if _, err := f.CheckDevelopment(f.dev); err != nil {
+		t.Fatal(err)
+	}
+	f.Run.WorkflowSnapshot.Nodes[2].MaxAttempts = 1
+	n.Error = "previous attempt"
+	if _, err := f.CheckDevelopment(f.dev); err != nil {
+		t.Fatal(err)
+	}
+	f.dev.Prompt = "old"
+	binding, err := domain.FreezeWindowsCodexRole(f.dev, "development", designTestRule, f.dev.Invocation.WindowsRole.Schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.dev.Invocation.WindowsRole = &binding
+	if f.CheckRole(f.dev) == nil {
+		t.Fatal("wrong brief")
 	}
 }
