@@ -480,6 +480,9 @@ func (e *Engine) DeleteRun(runID string) error {
 	if !ok {
 		return fmt.Errorf("run not found")
 	}
+	if err := domain.CheckWindowsDeletion(run); err != nil {
+		return err
+	}
 	if run.Status == "running" || run.Status == "waiting" || run.Status == "queued" {
 		return fmt.Errorf("run %s is %s: cancel it before deleting", runID, run.Status)
 	}

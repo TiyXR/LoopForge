@@ -2,7 +2,10 @@ package repo
 
 import (
 	"errors"
+	"fmt"
 	"slices"
+	"strconv"
+	"time"
 
 	"agentflow/internal/apperr"
 	"agentflow/internal/domain"
@@ -156,7 +159,7 @@ func checkWindowsPublication(tx *gorm.DB, workflowID string) error {
 	return nil
 }
 
-func (r *RunsRepo) checkWindowsRunWrite(tx *gorm.DB, run domain.Run, current runRow) error {
+func (r *RunsRepo) checkWindowsRunWrite(tx *gorm.DB, run *domain.Run, current runRow) error {
 	s := run.ExecutionContext.WindowsCodex
 	if s == nil || s.RequirementID == "" {
 		return nil
@@ -164,6 +167,9 @@ func (r *RunsRepo) checkWindowsRunWrite(tx *gorm.DB, run domain.Run, current run
 	if current.ID != "" {
 		if run.Revision != current.Revision+1 {
 			return ErrRunDecisionStale
+		}
+		if current.Status == "running" && (run.Status == "failed" || run.Status == "cancelled") {
+			return recordWindowsRefusals(tx, run)
 		}
 		if current.Status != "failed" || run.Status != "running" {
 			return nil
@@ -180,6 +186,35 @@ func (r *RunsRepo) checkWindowsRunWrite(tx *gorm.DB, run domain.Run, current run
 		if err := checkWindowsPredecessor(tx, run.WorkflowSnapshot, *s); err != nil {
 			return apperr.New(apperr.Conflict, err.Error())
 		}
+	}
+	return nil
+}
+
+// QueueRunnerTaskAtLease takes the same run lock and only accepts running
+// runs. Record the last attempt that stopped before enqueue, while the
+// terminal transition still holds that lock. Missing older tasks stay fatal.
+func recordWindowsRefusals(tx *gorm.DB, run *domain.Run) error {
+	tasks, err := newStore(tx).windowsRunTasks(run.ID, "")
+	if err != nil {
+		return err
+	}
+	for id, n := range run.Nodes {
+		if n == nil || n.Attempt < 1 || n.StartedAt.IsZero() || n.Status != "failed" && n.Status != "cancelled" {
+			continue
+		}
+		starts := 0
+		for _, ev := range run.Events {
+			if ev.RunID == run.ID && ev.NodeID == id && ev.Type == "node.started" {
+				starts++
+			}
+		}
+		if starts != n.Attempt || slices.ContainsFunc(tasks, func(t domain.RunnerTask) bool {
+			return t.NodeID == id && (t.Invocation == nil || t.Invocation.NodeAttempt >= n.Attempt)
+		}) {
+			continue
+		}
+		now := time.Now().UTC()
+		run.Events = append(run.Events, domain.RunEvent{ID: fmt.Sprintf("evt-%d-%d", now.UnixNano(), len(run.Events)), RunID: run.ID, NodeID: id, Type: domain.WindowsNotDispatched, Message: strconv.Itoa(n.Attempt), Timestamp: now})
 	}
 	return nil
 }

@@ -130,6 +130,14 @@ func (e *Engine) execute(ctx context.Context, runID string) {
 		e.mu.Lock()
 		delete(e.running, runID)
 		e.mu.Unlock()
+		// A focus subscriber makes one authoritative read at the terminal
+		// event. Publish after lease release, even when release failed (the
+		// detail read must then report unconfirmed exit).
+		if s := r.ExecutionContext.WindowsCodex; s != nil && s.RequirementID != "" {
+			if final, ok := e.repo.RunStreamView(runID); ok && domain.TerminalRunStatus(final.Status) {
+				e.publishRun(final)
+			}
+		}
 	}()
 	orphanRunningTicks := 0
 	for {

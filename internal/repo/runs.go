@@ -1248,7 +1248,7 @@ func (r *RunsRepo) writeRunOnce(run domain.Run, lockKey string, guard ...runWrit
 		if err := r.prepareRunAdmission(tx, &run, current, err == nil, lockKey); err != nil {
 			return err
 		}
-		if err := r.checkWindowsRunWrite(tx, run, current); err != nil {
+		if err := r.checkWindowsRunWrite(tx, &run, current); err != nil {
 			return err
 		}
 		if run.Status == "queued" {
@@ -1442,6 +1442,9 @@ func (r *RunsRepo) DeleteRun(id string) error {
 	return r.DB.Transaction(func(tx *gorm.DB) error {
 		row, err := r.takeRunForUpdate(tx, id)
 		if err != nil {
+			return err
+		}
+		if err := domain.CheckWindowsDeletion(runFromRow(row)); err != nil {
 			return err
 		}
 		if row.Status == "running" || row.Status == "waiting" || row.Status == "queued" {

@@ -546,17 +546,14 @@ func (e *Engine) retryContext(ctx context.Context, runID, nodeID, reason, humanC
 		return fmt.Errorf("run not found")
 	}
 	windows := len(expected) == 1 && expected[0].WindowsCodex != nil
+	var correction *domain.WindowsCorrection
 	if windows {
-		correction, err := e.checkWindowsRetry(r, nodeID, reason, humanContext, keepChildRunID, expected)
+		var err error
+		correction, err = e.checkWindowsRetry(r, nodeID, reason, humanContext, keepChildRunID, expected)
 		if err != nil {
 			return err
 		}
 		if correction != nil {
-			body, err := json.Marshal(correction)
-			if err != nil {
-				return err
-			}
-			e.event(&r, nodeID, domain.WindowsCorrectionEvent, string(body))
 			reason = correction.Feedback()
 		}
 	} else if err := CheckRunReactivation(r); err != nil {
@@ -730,6 +727,15 @@ func (e *Engine) retryContext(ctx context.Context, runID, nodeID, reason, humanC
 	retryLabel := "从中断处继续"
 	if explicitNode {
 		retryLabel = "从指定节点重跑"
+	}
+	// Acquiring the execution lease reloads the run. Record the diagnosis on
+	// that exact revision, in the same transaction as the retry decision.
+	if correction != nil {
+		body, err := json.Marshal(correction)
+		if err != nil {
+			return err
+		}
+		e.event(&r, nodeID, domain.WindowsCorrectionEvent, string(body))
 	}
 	e.event(&r, nodeID, "node.retry_requested", labelRetryMessage(retryLabel, note))
 	if len(revived) > 0 {

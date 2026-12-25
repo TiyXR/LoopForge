@@ -41,3 +41,17 @@ Windows x64 执行机 `0.13.10` 沿用个人绑定、会话和心跳。仅发现
 2. 固定说明写入版本化的角色提示词，注明 `材料 A/库存.txt`，要求只读取一次、仅调用一次内置 `submit_gate_result`，通过时 `reason` 与最终回复使用同一行结果。不要关联仓库、自由输入、知识库、技能或额外工具。通过标准输入原样传入角色说明，不展开变量或追加角色提示。
 3. 将非空 UTF-8 文件放在 `<执行机任务工作区根目录>/材料 A/库存.txt`。启动框中选择任务工作区，填写原文件字节的 SHA-256。向 `POST /api/runs/preflight` 提交 `projectId`、`workflowId`、空 `repositoryId` 和 `materialSHA256`。机主核对全部选择后，向 `POST /api/runs` 提交返回的完整 `windowsCodex` 对象及相同的项目、流程和仓库标识。修改摘要会取消确认。
 4. 执行机核对摘要后只将该文件放入新任务工作区。成功须有相符的文件读取、Gate、最终答复，以及独立的实际模型与推理档位证据。失败或中断即停止，不支持重试、恢复会话、人工通过或导出工作区。需要再次执行时，先核对原运行及轨迹，再单独发起新运行。
+
+## Five Windows roles · Windows 五角色
+
+Build the platform, Runner and Gate from the same revision. Runner `0.13.12` advertises `windows_codex_loop_v2`. Stop dispatch and confirm exit before replacing the `0.13.11` pair. Recheck the local catalog, role bindings and preflight. Keep the original revision available for rollback. A change of version invalidates saved selections. No database migration is required.
+
+- The original five-role template stays at version 1. Template 2 requires a `focus.version=1` brief, current rule and exact role bindings. Each attempt receives the current brief, selected handoffs, scoped feedback and its own test or read evidence.
+- Lifecycle events report segment sizes and SHA-256 for delivered input. A cancelled test can report `windows.test_stopped` with its paired process exit. Confirm every dispatched attempt and release the lease before reopening. A controller refusal before enqueue is recorded separately.
+- Read `windowsFocus` on the run detail. Confirm retry or cancellation against the observed revision. A correction cites the original attempt. After two consecutive failures of the same cause, supply the previous approach, new evidence and a different plan. Keep linked runs for history. The workbench uses one shared observer per target where supported. On unsupported browsers a lost stream requires a manual check.
+
+平台、Runner 与 Gate 必须来自同一提交。Windows Runner `0.13.12` 声明 `windows_codex_loop_v2`。替换 `0.13.11` 的配套程序前须停派并确认退出。保留原版以便回退，重新探测本机目录、核对角色绑定并预检。版本变化后原选择失效。无需迁移数据库。
+
+- 保留第一版五角色模板。第二版要求 `focus.version=1` 简报、当前规则和准确的角色绑定。每次尝试仅接收当前简报、选定的上游结论、限定的反馈及本次测试或读取凭据。
+- 生命周期事件记录实发输入各段的长度与 SHA-256。测试取消时可用成对的进程退出记录和 `windows.test_stopped` 确认未启动模型。主控单独记录入队前拒派。重开前须逐次核实退出并释放租约。
+- 运行详情的 `windowsFocus` 提供纠正与退出状态。重做或取消须确认目标修订。纠正记录关联原尝试。连续两次同因失败时须补充已试方法、新证据和不同方案。保留关联运行以便追溯。浏览器支持时同一目标共用观察者，不支持时断流后须手动核对。

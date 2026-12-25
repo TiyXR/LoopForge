@@ -135,9 +135,11 @@ func (e *Engine) Subscribe(runID string) (<-chan domain.Run, func(), error) {
 		cancel()
 		return nil, nil, fmt.Errorf("run not found")
 	}
-	e.subMu.Lock()
-	offerRunSnapshot(ch, current)
-	e.subMu.Unlock()
+	if !e.finishingWindowsRun(current) {
+		e.subMu.Lock()
+		offerRunSnapshot(ch, current)
+		e.subMu.Unlock()
+	}
 	go e.pollRun(runID, stop, current.Revision)
 	return ch, cancel, nil
 }
@@ -210,7 +212,15 @@ func (e *Engine) publish(runID string) {
 	e.publishRun(current)
 }
 
+func (e *Engine) finishingWindowsRun(r domain.Run) bool {
+	s := r.ExecutionContext.WindowsCodex
+	return s != nil && s.RequirementID != "" && domain.TerminalRunStatus(r.Status) && e.ownsRun(r) && e.isRunSchedulerActive(r.ID)
+}
+
 func (e *Engine) publishRun(current domain.Run) {
+	if e.finishingWindowsRun(current) {
+		return
+	}
 	e.subMu.Lock()
 	defer e.subMu.Unlock()
 	for ch := range e.subs[current.ID] {

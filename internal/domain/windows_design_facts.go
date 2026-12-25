@@ -227,6 +227,8 @@ func (f WindowsDesignFacts) verifyResult(flow WindowsDesignFlow, e WindowsRoleEv
 	return e.checkTrace(&a)
 }
 
+const WindowsTestStopped = "windows.test_stopped"
+
 // checkTrace validates the Runner's paired process events. A retry only
 // needs proof of exit, not a passing result. It may follow an earlier
 // nonzero exit, but cannot ignore a missing, partial or unmatched finish.
@@ -244,7 +246,7 @@ func (e WindowsRoleEvidence) checkTrace(a *Artifact) ([]WindowsCodexSearch, erro
 			reads.expected = b.Focus.Read
 		}
 	}
-	var completed bool
+	var completed, stopped bool
 	var lastExit int
 	var seq int64
 	step := 0
@@ -265,7 +267,7 @@ func (e WindowsRoleEvidence) checkTrace(a *Artifact) ([]WindowsCodexSearch, erro
 			Attributes                                  struct {
 				windowsInputReceipt
 				windowsCommandReceipt
-				WindowsStage, TestSHA256                                     string
+				TaskID, WindowsStage, TestSHA256                             string
 				PID                                                          int
 				ExitCode                                                     *int
 				OutputIncomplete                                             bool
@@ -275,6 +277,19 @@ func (e WindowsRoleEvidence) checkTrace(a *Artifact) ([]WindowsCodexSearch, erro
 		}
 		if json.Unmarshal([]byte(record.Data), &event) != nil {
 			return nil, errDesignEvidence
+		}
+		if stopped {
+			return nil, errDesignEvidence
+		}
+		if event.Name == WindowsTestStopped {
+			v := event.Attributes
+			if a != nil || completed || role.Key != "test" || step != 4 || record.Seq <= seq || event.Category != "lifecycle" || event.Phase != "finish" ||
+				event.Timestamp.Before(ended) || v.TaskID != e.Task.ID || v.Role != role.Key || v.RoleSHA256 != role.SHA256 ||
+				event.RunID != "" && event.RunID != e.Task.RunID || event.NodeID != "" && event.NodeID != e.Task.NodeID {
+				return nil, errDesignEvidence
+			}
+			stopped = true
+			continue
 		}
 		if focused && event.Name == "codex.command" {
 			c := event.Attributes.windowsCommandReceipt
@@ -334,8 +349,8 @@ func (e WindowsRoleEvidence) checkTrace(a *Artifact) ([]WindowsCodexSearch, erro
 	}
 	if a == nil {
 		// Successful isolation alone cannot prove that the CLI exited.
-		// A failed isolation probe is the only conclusive early stop.
-		if step != len(stages) && (step != 2 || lastExit == 0) || e.Task.ExitCode == nil || *e.Task.ExitCode != lastExit ||
+		// A test exit alone also needs an explicit no-turn receipt.
+		if !stopped && step != len(stages) && (step != 2 || lastExit == 0) || e.Task.ExitCode == nil || *e.Task.ExitCode != lastExit ||
 			e.Task.Status == RunnerTaskSuccess && (!completed || lastExit != 0) {
 			return nil, errDesignEvidence
 		}

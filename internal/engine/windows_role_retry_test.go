@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
@@ -178,5 +179,43 @@ func TestWindowsRoleCleanupAndRetryRace(t *testing.T) {
 	run.Status = "running"
 	if err := store.PutRunAtRevision(run, run.Revision); !errors.Is(err, repo.ErrRunDecisionStale) {
 		t.Fatalf("stale manual retry: %v", err)
+	}
+}
+
+func TestWindowsRoleTestStoppedBeforeCodex(t *testing.T) {
+	f := designCase(t, designTestRequirement, designTestOutput)
+	e := f.Design
+	task := &e.Task
+	role := task.Invocation.WindowsRole
+	role.Key = "test"
+	task.Status = domain.RunnerTaskCanceled
+	task.ExitCode = new(int)
+	e.Events = slices.Clone(e.Events[:4])
+	for i := 2; i <= 3; i++ {
+		e.Events[i].Data = strings.ReplaceAll(e.Events[i].Data, "codex", "test")
+	}
+	if e.ConfirmedExit() {
+		t.Fatal("missing no-turn receipt")
+	}
+	end := domain.TelemetryEvent{Timestamp: time.Now().UTC().Add(time.Minute), Name: domain.WindowsTestStopped, Phase: "finish", Category: "lifecycle",
+		Attributes: map[string]any{"role": "test", "roleSHA256": role.SHA256, "taskId": task.ID}}
+	raw, _ := json.Marshal(end)
+	last := domain.RunnerTaskEvent{Seq: 5, Type: "observation", Data: string(raw)}
+	e.Events = append(e.Events, last)
+	if !e.ConfirmedExit() {
+		t.Fatal("rejected explicit no-turn receipt after test exit")
+	}
+	e.Events[4].Data = strings.Replace(last.Data, task.ID, "other", 1)
+	if e.ConfirmedExit() {
+		t.Fatal("accepted stop from another task")
+	}
+	e.Events[4] = last
+	e.Events = append(e.Events, last)
+	if e.ConfirmedExit() {
+		t.Fatal("accepted events after final stop")
+	}
+	e.Events = []domain.RunnerTaskEvent{e.Events[0], e.Events[1], e.Events[2], last}
+	if e.ConfirmedExit() {
+		t.Fatal("missing test exit")
 	}
 }

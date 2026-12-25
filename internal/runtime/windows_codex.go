@@ -269,6 +269,12 @@ func (s *WindowsCodex) Exec(ctx context.Context, command CommandSpec, sink Event
 	}
 	if s.checkout != nil && s.role.Key == "test" {
 		if err := s.runRoleTests(ctx, sink); err != nil {
+			// This branch cannot fall through to runTurn. Pair the decision
+			// with the test process receipt, including on cancellation.
+			if sink != nil && s.selection.RequirementID != "" {
+				sink(domain.TelemetryEvent{Category: "lifecycle", Name: domain.WindowsTestStopped, Phase: "finish", Timestamp: time.Now().UTC(),
+					Attributes: map[string]any{"role": s.role.Key, "roleSHA256": s.role.SHA256, "taskId": s.id}})
+			}
 			return "", err
 		}
 	}

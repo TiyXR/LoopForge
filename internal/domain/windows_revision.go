@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 )
 
 // WindowsRunHistory is for local control decisions only. Never serialize
@@ -65,6 +66,27 @@ func (h WindowsRunHistory) CheckSuccessor(b WindowsDesignBrief, s WindowsCodexSe
 	return invalid
 }
 
+// Retain the chain of evidence even when a run has settled. Removing an
+// earlier link would also reset the failure count for the next run.
+func CheckWindowsDeletion(r Run) error {
+	if s := r.ExecutionContext.WindowsCodex; s != nil && s.RequirementID != "" {
+		return errors.New("此运行用于核对修订、退出和纠正记录，不能删除。可单独清理工作区")
+	}
+	return nil
+}
+
+const WindowsNotDispatched = "windows.not_dispatched"
+
+func (h WindowsRunHistory) refused(id string) bool {
+	n := h.Run.Nodes[id]
+	if n == nil || n.Attempt < 1 || (n.Status != "failed" && n.Status != "cancelled") {
+		return false
+	}
+	return slices.ContainsFunc(h.Run.Events, func(event RunEvent) bool {
+		return event.Type == WindowsNotDispatched && event.RunID == h.Run.ID && event.NodeID == id && event.Message == strconv.Itoa(n.Attempt)
+	})
+}
+
 // CheckWindowsRestart keeps a failed attempt on the targeted retry path.
 func CheckWindowsRestart(current WindowsDesignBrief, prior []WindowsRunHistory) error {
 	if len(prior) > 0 {
@@ -75,6 +97,11 @@ func CheckWindowsRestart(current WindowsDesignBrief, prior []WindowsRunHistory) 
 			// newly cited source and the full, fresh approval path.
 			old := last.Brief
 			changed := old.BaselineSHA != current.BaselineSHA || !sameWindowsSet(old.AllowedFiles, current.AllowedFiles) || !sameWindowsSet(old.Dependencies, current.Dependencies) || !sameWindowsSet(old.RemoveDependencies, current.RemoveDependencies) || old.Configuration != current.Configuration
+			for id := range last.Run.Nodes {
+				if last.refused(id) {
+					changed = true
+				}
+			}
 			if changed && old.Focus != nil && current.Focus != nil {
 				for _, ref := range current.Focus.References {
 					if !slices.Contains(old.Focus.References, ref) {
@@ -113,7 +140,14 @@ func (h WindowsRunHistory) ConfirmedExit(events map[string][]RunnerTaskEvent) bo
 	}
 	for _, n := range r.WorkflowSnapshot.Nodes {
 		state := r.Nodes[n.ID]
-		if state == nil || state.Status == "waiting_approval" || state.Attempt != len(seen[n.ID]) {
+		count := len(seen[n.ID])
+		if h.refused(n.ID) {
+			if seen[n.ID][state.Attempt] {
+				return false
+			}
+			count++
+		}
+		if state == nil || state.Status == "waiting_approval" || state.Attempt != count {
 			return false
 		}
 	}

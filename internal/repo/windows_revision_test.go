@@ -213,3 +213,56 @@ func TestWindowsRevisionRequiresExit(t *testing.T) {
 		})
 	}
 }
+
+func TestWindowsRevisionRefusedBeforeDispatch(t *testing.T) {
+	for _, status := range []string{"failed", "cancelled"} {
+		t.Run(status, func(t *testing.T) {
+			q := newWindowsQueue(t)
+			initial := q.run
+			initial.Status = "succeeded"
+			q.check(q.PutRun(initial))
+			q.check(q.ReleaseRunLease(initial.ID, "engine", 1))
+			r := q.focusRevision("guarded", "", 2)
+			q.check(q.PutRun(r))
+			r, _ = q.RunState(r.ID)
+			id := "requirement"
+			n := r.Nodes[id]
+			now := time.Now().UTC()
+			n.StartedAt, n.Status, n.Attempt = now, "running", 1
+			r.Events = append(r.Events, domain.RunEvent{ID: "started", RunID: r.ID, NodeID: id, Type: "node.started", Timestamp: now})
+			q.check(q.PutRun(r))
+			r, _ = q.RunState(r.ID)
+			r.Status, r.Nodes[id].Status = status, status
+			q.check(q.PutRunSettlement(r))
+			if q.DeleteRun(r.ID) == nil {
+				t.Fatal("deleted correction history")
+			}
+			h, err := q.WindowsHistory(r.ID)
+			q.check(err)
+			if !h.ConfirmedExit(nil) {
+				t.Fatalf("refusal not recognized %s, events %v", h.Run.Status, h.Run.Events)
+			}
+			ev := h.Run.Events[len(h.Run.Events)-1]
+			if ev.Type != domain.WindowsNotDispatched || ev.Message != "1" {
+				t.Fatal("missing dispatch receipt")
+			}
+			h.Run.Events[len(h.Run.Events)-1].Message = "2"
+			if h.ConfirmedExit(nil) {
+				t.Fatal("accepted mismatched dispatch receipt")
+			}
+			h.Run.Events[len(h.Run.Events)-1] = ev
+			if status == "failed" {
+				if domain.CheckWindowsRestart(h.Brief, []domain.WindowsRunHistory{h}) == nil {
+					t.Fatal("accepted unverified restart")
+				}
+				b := h.Brief
+				f := *b.Focus
+				f.References = []string{"verified/current"}
+				b.Focus = &f
+				q.check(domain.CheckWindowsRestart(b, []domain.WindowsRunHistory{h}))
+			}
+			next := q.focusRevision("fixed", r.ID, 3)
+			q.check(q.PutRun(next))
+		})
+	}
+}

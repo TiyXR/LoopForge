@@ -76,7 +76,7 @@ func (d *Daemon) executeSandboxProcess(ctx context.Context, task domain.RunnerTa
 			batcher.touchActivity()
 			switch event.Name {
 			case "process.started", "process.finished", "agent.initialized", "codex.material.read",
-				"codex.web_search", "codex.command", "codex.file_change", "usage.final", "model.error", "agent.completed":
+				"codex.web_search", "codex.command", "codex.file_change", "usage.final", "model.error", "agent.completed", domain.WindowsTestStopped:
 				if event.Name == "process.finished" {
 					if code, ok := event.Attributes["exitCode"].(int); ok {
 						windowsExit = &code
