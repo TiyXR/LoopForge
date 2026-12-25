@@ -971,7 +971,6 @@ function flowDesignerEscape(e){
 function ensureNodeDefaults(n){
   n.onFailure=n.onFailure||(n.rejectTo?'reject':'fail');
   n.retryStrategy=n.retryStrategy||'targeted_fix';
-  n.carryOver=n.carryOver||['failed_checks','last_error','upstream_artifacts'];
 }
 function inferArtifactOutputMediaType(path, current){
   const p=String(path||'').trim().toLowerCase();
@@ -1635,10 +1634,10 @@ function bindNodeProperties(host,n){
       const machine=el.runnerOptions?.find(r=>r.id===el.value);
       if(machine?.os==='windows'&&flowAllowsWindows(n,machine)){
         if(!flowBeforeWindows.has(n)){
-          const {maxAttempts,maxReworks,onFailure,rejectTo}=n;
-          flowBeforeWindows.set(n,{policy:{maxAttempts,maxReworks,onFailure,rejectTo},wantReject:state.flowWantReject});
+          const {maxAttempts,maxReworks,onFailure,rejectTo,carryOver}=n;
+          flowBeforeWindows.set(n,{policy:{maxAttempts,maxReworks,onFailure,rejectTo,carryOver},wantReject:state.flowWantReject});
         }
-        Object.assign(n,{maxAttempts:1,maxReworks:0,onFailure:'fail',rejectTo:''});
+        Object.assign(n,{maxAttempts:1,maxReworks:0,onFailure:'fail',rejectTo:'',carryOver:[]});
         state.flowWantReject=false;
         dirty();renderProperties();renderCanvas();return;
       }

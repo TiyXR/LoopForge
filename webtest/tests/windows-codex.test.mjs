@@ -90,6 +90,7 @@ test('changing to Windows clears inherited settings and offers only exact model-
   get('#agentForm [name="shared"]').checked=false;
   const path = '外部资料/批次 清单.csv';
   const material = get('[name="windowsMaterialPath"]');
+  assert.match(get('#agentExecutionRunnerHint').textContent,/相对路径|relative material path/);
   assert.equal(material.disabled, false);
   assert.equal(material.value, '');
   await app.evaluate('persistAgent(document.querySelector("#agentForm"))');
@@ -111,7 +112,7 @@ test('changing to Windows clears inherited settings and offers only exact model-
 
 test('explicit Windows step selection pins one attempt, zero rework and stop on failure', async t => {
   const { app, get, set } = await setup(t);
-  app.evaluate("state.data.agents[0].executionRunnerId='windows';state.workflow.nodes[0].rejectTo='old';renderProperties()");
+  app.evaluate("state.data.agents[0].executionRunnerId='windows';state.workflow.nodes[0].rejectTo='old';state.workflow.nodes[0].carryOver=['failed_checks'];renderProperties()");
   await settle(4);
   set('#flowExecutionRunner', 'windows');
   await settle(4);
@@ -120,6 +121,7 @@ test('explicit Windows step selection pins one attempt, zero rework and stop on 
   assert.equal(n.maxReworks, 0);
   assert.equal(n.onFailure, 'fail');
   assert.equal(n.rejectTo, '');
+  assert.equal(n.carryOver.length,0);
   assert.equal(get('[data-p="maxReworks"]').value, '0');
   assert.equal(get('[data-p="maxAttempts"]').disabled, true);
   assert.equal(get('[data-fail="reject"]').disabled, true);
@@ -129,6 +131,7 @@ test('explicit Windows step selection pins one attempt, zero rework and stop on 
   assert.equal(n.maxReworks,4);
   assert.equal(n.onFailure,'reject');
   assert.equal(n.rejectTo,'old');
+  assert.deepEqual(Array.from(n.carryOver),['failed_checks']);
   assert.equal(get('[data-p="maxReworks"]').disabled,false);
 });
 
@@ -246,6 +249,26 @@ async function setupRoles(t) {
   return fixture;
 }
 
+test('opening and saving an imported Windows step does not add retry context',async t=>{
+  const {app}=await setupRoles(t);
+  app.router.put('/api/workflows',call=>({status:200,body:call.body}));
+  app.evaluate('renderProperties()');
+  await settle(4);
+  await app.evaluate('saveWorkflow()');
+  const saved=app.router.calls.find(c=>c.method==='PUT'&&c.path==='/api/workflows').body;
+  for(const n of saved.nodes)assert.equal(n.carryOver?.length||0,0);
+});
+
+test('saving before the machine settings load cannot silently remove the selected material',async t=>{
+  const {app}=await setup(t);
+  app.evaluate(`
+    Object.assign(state.data.agents[0],{executionRunnerId:'windows',windowsMaterialPath:'fixtures/a.txt',prompt:'fixtures/a.txt submit_gate_result'});
+    openAgentWizard(state.data.agents[0],1,{loaded:true});
+    void persistAgent(document.querySelector("#agentForm"))`);
+  await settle(4);
+  assert.equal(app.router.calls.some(c=>c.method==='PUT'&&c.path==='/api/agents'),false);
+});
+
 test('a Windows role keeps its imported schema verbatim and supports a multi-step brief', async t => {
   const { app, get } = await setupRoles(t);
   const schema = '{\n  "type": "object", "properties": {}\n}';
@@ -254,6 +277,7 @@ test('a Windows role keeps its imported schema verbatim and supports a multi-ste
     openAgentWizard(state.data.agents[0],1,{loaded:true})`);
   await settle(4);
   assert.ok(get('[name="windowsMaterialPath"]').disabled);
+  assert.match(get('#agentExecutionRunnerHint').textContent,/共同规则|common rule/);
   await app.evaluate('persistAgent(document.querySelector("#agentForm"))');
   const saved = app.router.calls.find(c => c.method === 'PUT' && c.path === '/api/agents').body;
   assert.equal(saved.windowsOutputSchema, schema);
@@ -446,5 +470,24 @@ test('the owner can retry the failed step once, and a rejected request refreshes
   assert.equal(posts.length,1);
   assert.deepEqual(posts[0].body,{nodeId:'step-2',reason:'counterexample',windowsCodex:published,
     expected:{revision:12,status:'failed',attempt:3,reworkCount:1}});
+  assert.equal(app.evaluate('state.activeRun.revision'),13);
+});
+
+for(const status of [200,409])test('retry refreshes the same run after a step redraw on HTTP '+status, async t=>{
+  const {app,get}=await setupRoles(t);
+  const run=renderRoleFailure(app,2);
+  const path='/api/runs/role-run',pending=Promise.withResolvers();
+  app.router.post(path+'/retry',()=>pending.promise);
+  app.router.get(path,{...run,revision:13,workflowSnapshot:app.evaluate('state.workflow')});
+  const target=get('[data-windows-retry="step-2"]');
+  target.click();
+  get('#confirmPromptMultiline').value='counterexample';
+  get('#confirmOkBtn').click();
+  await settle(2);
+  app.evaluate('selectRunNode("step-1")');
+  assert.equal(target.isConnected,false);
+  pending.resolve({status,body:status===200?{}:{error:'changed'}});
+  await settle(6);
+  assert.equal(app.router.calls.filter(c=>c.path===path+'/retry').length,1);
   assert.equal(app.evaluate('state.activeRun.revision'),13);
 });

@@ -567,9 +567,10 @@ async function retryWindowsRole(run,button){
   const node=run.nodes[nodeId],failedId=failedNodeId(run);
   const expected={revision:run.revision,status:node.status,attempt:node.attempt,reworkCount:node.reworkCount||0};
   const reviewed=JSON.stringify(run.executionContext.windowsCodex);
+  const sameRun=()=>state.selectedRun===id&&state.activeRun?.id===id;
   const current=()=>{
     const active=state.activeRun,n=active?.nodes?.[nodeId];
-    return button.isConnected&&state.selectedRun===id&&active?.id===id&&active.revision===expected.revision&&
+    return button.isConnected&&sameRun()&&active.revision===expected.revision&&
       n?.status===expected.status&&n.attempt===expected.attempt&&(n.reworkCount||0)===expected.reworkCount&&
       windowsRetryTargets(active).some(t=>t.nodeId===nodeId)&&JSON.stringify(active.executionContext.windowsCodex)===reviewed;
   };
@@ -599,9 +600,10 @@ async function retryWindowsRole(run,button){
       // Windows only accepts the confirmed attempt. Never replay after workspace restoration.
       await api(`/api/runs/${encodeURIComponent(id)}/retry`,{method:'POST',body:JSON.stringify({nodeId,reason,windowsCodex:JSON.parse(reviewed),expected})});
     }catch(error){
-      if(current())toast(error.message,'err');
+      if(sameRun())toast(error.message,'err');
     }
-    if(current())await loadSelectedRunDetail(id);
+    // Selecting a different step redraws the buttons without changing the run.
+    if(sameRun())await loadSelectedRunDetail(id);
   }finally{
     windowsRetryPending.delete(id);
     toggle(false);

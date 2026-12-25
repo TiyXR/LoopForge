@@ -307,7 +307,9 @@ function applyAgentModelUI(executorId,model,effort,pickFirst=false){
   const windows=executorModelCatalogs().codex?.source==='windows_login';
   const hint=$('#agentExecutionRunnerHint');
   if(hint){
-    if(windows)hint.textContent=lfT('本机登录。请手选 Codex、模型和推理档位，在本项目的非共享角色说明中写明 材料 A/库存.txt 和 submit_gate_result，关闭额外资产与循环。','Use local login. Choose Codex, a model and reasoning effort. Include 材料 A/库存.txt and submit_gate_result in the private project role prompt. Leave extra assets and loops off.');
+    if(windows)hint.textContent=state.agentDraft?.windowsOutputSchema
+      ?lfT('使用本机登录。五个项目角色须绑定同一台 Windows 机器，保留共同规则、产物与输出格式。','Use local sign-in. Bind all five project roles to one Windows machine and keep the common rule, artifact and output schema.')
+      :lfT('使用本机登录。请选择 Codex、模型和推理档位，在只读角色说明中写明所选材料的相对路径和 submit_gate_result。关闭共享、额外资产和循环。','Use local sign-in. Choose Codex, a model and reasoning effort. Include the selected relative material path and submit_gate_result in the read-only role prompt. Disable sharing, extra assets and loops.');
     else if(hint.dataset.defaultText)hint.textContent=hint.dataset.defaultText;
   }
   if(windows){
@@ -690,7 +692,8 @@ async function persistAgent(f){
     }
   }
   const material=f.elements.windowsMaterialPath;
-  if(windows?.source==='windows_login'&&!state.agentDraft?.windowsOutputSchema&&material?.disabled){
+  const boundMaterial=state.agentDraft?.windowsMaterialPath&&machine?.value===state.agentDraft.executionRunnerId;
+  if((boundMaterial||windows?.source==='windows_login')&&!state.agentDraft?.windowsOutputSchema&&material?.disabled){
     toast(lfT('请等待本机材料配置加载完成，或重新打开角色。','Wait for the machine settings to load or reopen the role.'),'err');
     return null;
   }
