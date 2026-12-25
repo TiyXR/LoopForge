@@ -3,6 +3,8 @@ package runner
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"time"
 
 	"agentflow/internal/domain"
 	"agentflow/internal/runtime"
@@ -16,6 +18,8 @@ func (d *Daemon) executeWindowsCodex(ctx context.Context, task domain.RunnerTask
 		return result
 	}
 	defer d.windowsCodexMu.Unlock()
+	ctx, stop := d.watchWindowsControl(ctx, task.ID)
+	defer stop()
 	base := d.taskWorkspaceBase(task)
 	sandbox, err := runtime.OpenWindowsCodex(ctx, base, d.runnerID(), d.currentRuntimes(), task)
 	if err != nil {
@@ -61,6 +65,14 @@ func (d *Daemon) executeWindowsCodex(ctx context.Context, task domain.RunnerTask
 		result.status = domain.RunnerTaskFailed
 		result.errMsg = domain.WindowsCodexUnavailable
 	} else if result.status == domain.RunnerTaskSuccess && role != nil {
+		if role.Key == "development" {
+			if err := d.confirmWindowsCommit(ctx, task.ID); err != nil {
+				if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+					return execResult{status: domain.RunnerTaskCanceled, exitCode: -1, errMsg: "runner stopped"}
+				}
+				return execResult{status: domain.RunnerTaskFailed, exitCode: -1, errMsg: "无法确认开发任务仍在运行，未提交候选"}
+			}
+		}
 		task.Result = result.result
 		result.outputs = sandbox.RoleOutputs()
 		if err := sandbox.FinishRole(ctx, task); err != nil {
@@ -92,4 +104,45 @@ func windowsGateOutput(workspace, path, line string) *domain.RunnerTaskOutputs {
 		return nil
 	}
 	return &domain.RunnerTaskOutputs{Files: map[string]string{path: string(raw)}}
+}
+
+var errWindowsControl = errors.New("cancel requested by platform")
+
+// The lease renewal already reconciles durable state. Keep the existing
+// push channel active during final event delivery, cleanup and Git, too.
+func (d *Daemon) watchWindowsControl(parent context.Context, id string) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancelCause(parent)
+	ch := d.taskControl(id)
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case state, ok := <-ch:
+				if !ok || state == domain.RunnerTaskDesiredCancel {
+					cancel(errWindowsControl)
+					return
+				}
+			}
+		}
+	}()
+	return ctx, func() { cancel(nil) }
+}
+
+// Confirm the task is still running and the lease is ours before a Git
+// write, even if the control socket missed a cancellation.
+func (d *Daemon) confirmWindowsCommit(ctx context.Context, id string) error {
+	check, stop := context.WithTimeout(ctx, 5*time.Second)
+	defer stop()
+	state, err := d.client.TaskControl(check, id)
+	if err != nil {
+		return err
+	}
+	if state.DesiredState == domain.RunnerTaskDesiredCancel || state.Status == domain.RunnerTaskCanceled {
+		return context.Canceled
+	}
+	if state.DesiredState != "" || state.Status != domain.RunnerTaskRunning {
+		return ErrTaskLeaseLost
+	}
+	return ctx.Err()
 }

@@ -28,13 +28,13 @@ type windowsSearchItem struct {
 // never a model-authored list of queries, supplies the evidence.
 func (t *windowsTurn) roleTool(event, kind, id, tool string, item windowsSearchItem, at time.Time) error {
 	r := t.role
-	if r == nil || kind == "tool_call" && tool != "exec" {
+	if r == nil || kind == "tool_call" && tool != "exec" && tool != "update_plan" {
 		return windowsUnsupportedItem
 	}
 	if t.gateID != "" || strings.TrimSpace(id) == "" || kind == "web_search" && strings.TrimSpace(item.CallID) == "" {
 		return windowsEventOrder
 	}
-	key := kind + ":" + item.CallID
+	key := kind + ":" + tool + ":" + item.CallID
 	previous, seen := r.tools[id]
 	if event == "item.started" && !seen {
 		r.tools[id] = key

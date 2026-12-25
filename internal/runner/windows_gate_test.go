@@ -1,10 +1,12 @@
 package runner
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"time"
 
 	"agentflow/internal/domain"
 	"path/filepath"
@@ -79,5 +81,60 @@ func TestWindowsCodexRoleStaysInline(t *testing.T) {
 	if out.FileBlobs != nil || out.FileErrors != nil || out.WindowsTest.Command != "test-entry" ||
 		out.Files["test-report.json"] != "report" || out.Files["gate.json"] != "gate" {
 		t.Fatal("secondary upload modified inline role output")
+	}
+}
+
+func TestWindowsCodexCancelDuringFinalDelivery(t *testing.T) {
+	d := &Daemon{controls: map[string]chan string{}, pendingControls: map[string]string{}}
+	d.registerTaskControl("job")
+	defer d.unregisterTaskControl("job")
+	ctx, stop := d.watchWindowsControl(t.Context(), "job")
+	defer stop()
+	// Final event upload is synchronous. The control channel must remain
+	// live even though the command has already exited.
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		d.signalTaskControl("job", domain.RunnerTaskDesiredCancel)
+		select {
+		case <-ctx.Done():
+		case <-time.After(3 * time.Second):
+			t.Error("cancel lost during final upload")
+		}
+	}))
+	defer server.Close()
+	d.client = NewClient(server.URL)
+	b := newEventBatcher(domain.RunnerTask{ID: "job"}, d.client)
+	b.addLine("stdout", "final")
+	if !b.flushFinal(true) || ctx.Err() != context.Canceled {
+		t.Fatal("canceled owner task could commit")
+	}
+}
+
+func TestWindowsCodexVerifyBeforeCommit(t *testing.T) {
+	for _, tc := range []struct {
+		raw string
+		ok  bool
+	}{
+		{`{"status":"running","desiredState":""}`, true},
+		{`{"status":"running","desiredState":"cancel"}`, false},
+		{`{"status":"success"}`, false},
+		{`{}`, false},
+		{"", false},
+	} {
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet || r.URL.Path != "/runners/tasks/job/control" {
+				t.Error("wrong control request")
+			}
+			if tc.raw == "" {
+				w.WriteHeader(http.StatusConflict)
+				return
+			}
+			_, _ = io.WriteString(w, tc.raw)
+		}))
+		d := Daemon{client: NewClient(s.URL)}
+		err := d.confirmWindowsCommit(t.Context(), "job")
+		s.Close()
+		if (err == nil) != tc.ok {
+			t.Errorf("control %s: %v", tc.raw, err)
+		}
 	}
 }

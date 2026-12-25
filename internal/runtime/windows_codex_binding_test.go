@@ -127,6 +127,14 @@ func TestWindowsCodexRoleToolEvidence(t *testing.T) {
 	}
 	verify(start+finish+patch+roleGateEvents, true)
 	verify(patchStart+patch+roleGateEvents, true)
+	const todo = `{"type":"item.started","item":{"type":"todo_list","id":"list","items":[]}}` + "\n"
+	const plan = `{"type":"item.started","item":{"type":"tool_call","id":"plan","tool":"update_plan"}}` + "\n"
+	end := strings.Replace(plan, "started", "completed", 1)
+	progress := plan + todo + strings.Replace(todo, "started", "updated", 1) + end
+	verify(progress+roleGateEvents+strings.Replace(todo, "started", "completed", 1), true)
+	verify(progress, false)
+	verify(plan+strings.Replace(end, "update_plan", "exec", 1)+roleGateEvents, false)
+	verify(roleGateEvents+plan+end, false)
 	verify(roleGateEvents+start+finish, false)
 	for _, events := range []string{
 		start, finish, start + start + finish, start + finish + finish, start + strings.Replace(finish, "private read", "other", 1),

@@ -104,6 +104,11 @@ func (d *Daemon) executeSandboxProcess(ctx context.Context, task domain.RunnerTa
 	controlTicker := time.NewTicker(controlFallbackInterval)
 	defer controlTicker.Stop()
 	controlCh := d.taskControl(task.ID)
+	if windowsCodex {
+		// The Windows invocation listens for cancellation through finalization.
+		controlCh = nil
+		controlTicker.Stop()
+	}
 	flushTicker := time.NewTicker(eventFlushInterval)
 	defer flushTicker.Stop()
 	canceled := false
@@ -133,6 +138,9 @@ func (d *Daemon) executeSandboxProcess(ctx context.Context, task domain.RunnerTa
 			if completed.dockerExit == domain.RunnerDockerExitUnconfirmed {
 				// A protocol drain or cancellation must not hide a failed stop.
 				err = errors.New("无法确认 Docker 任务已退出，请在执行机器核实后重试")
+			}
+			if windowsCodex && context.Cause(ctx) == errWindowsControl {
+				batcher.addLine("system", errWindowsControl.Error())
 			}
 			batcher.finalizeProtocol(err == nil)
 			if !batcher.flushFinal(windowsCodex && err == nil) {

@@ -324,6 +324,13 @@ func (t *windowsTurn) observe(e domain.TelemetryEvent) {
 				}
 				t.answered = true
 			}
+		case "todo_list":
+			// The CLI closes progress lists at turn completion, possibly after the Gate.
+			// They are neither task results nor proof of a tool execution.
+			if t.role == nil {
+				t.failure = windowsUnsupportedItem
+			}
+			return
 		case "reasoning":
 			return
 		default:

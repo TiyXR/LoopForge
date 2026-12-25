@@ -267,6 +267,7 @@ func (c *Client) StartTask(ctx context.Context, taskID string) error {
 }
 
 type RenewResponse struct {
+	Status       string    `json:"status,omitempty"`
 	LeaseUntil   time.Time `json:"leaseUntil"`
 	DesiredState string    `json:"desiredState"`
 }
