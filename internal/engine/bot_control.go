@@ -8,6 +8,9 @@ import (
 // NodeExpectation binds chat-card actions to the exact attempt displayed. The
 // existing engine state lock and persistence conflict checks still apply.
 type NodeExpectation struct {
+	Revision             int
+	ManualRunUserID      int64
+	WindowsCodex         *domain.WindowsCodexSelection
 	NodeID, Status       string
 	Attempt, ReworkCount int
 }

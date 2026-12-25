@@ -25,6 +25,7 @@ type WindowsDesignFacts struct {
 	Rules                                           []RuleDefinition
 	Requirements, Design, Development, Review, Test WindowsRoleEvidence
 	PreviousCandidateSHA                            string
+	PreviousCandidateInputs                         []RunnerInputFile
 }
 
 func (f WindowsDesignFacts) currentFlow() (WindowsDesignFlow, error) {
@@ -113,7 +114,7 @@ func (f WindowsDesignFacts) checkInvocation(flow WindowsDesignFlow, task RunnerT
 	ctx, inv, node := f.Run.ExecutionContext, task.Invocation, f.Run.Nodes[task.NodeID]
 	base := ctx.WindowsCodex
 	if inv == nil || inv.WindowsRole == nil || inv.WindowsCodex == nil || base == nil ||
-		node == nil || node.Status != status || (node.Error != "" && (status != "running" || node.Attempt < 2)) || node.RecoveryState != "" ||
+		node == nil || node.Status != status || status != "failed" && ((node.Error != "" && (status != "running" || node.Attempt < 2)) || node.RecoveryState != "") ||
 		task.NodeID == flow.Requirements && len(inv.Inputs) != 0 ||
 		node.NodeID != task.NodeID || node.Attempt < 1 || node.Attempt != inv.NodeAttempt ||
 		task.Provider != "codex" || task.RunID != f.Run.ID || task.RunnerID != ctx.ExecutionRunnerID ||

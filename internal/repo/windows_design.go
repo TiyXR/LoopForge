@@ -158,6 +158,7 @@ func loadWindowsDesignFacts(tx *gorm.DB, row runRow, pending *domain.RunnerTask)
 			}
 			if inv.NodeAttempt > previousAttempt {
 				f.PreviousCandidateSHA = c.SHA
+				f.PreviousCandidateInputs = inv.Inputs
 				previousAttempt = inv.NodeAttempt
 			}
 		}

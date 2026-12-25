@@ -496,6 +496,20 @@ func (h *runsHandlers) run(c *gin.Context) {
 			if rejectBlockedIssueRun(h.deps, c, id) || !h.requireRunNodeApprover(c, id, req.NodeID) {
 				return
 			}
+			if req.WindowsCodex != nil {
+				actor, ok := h.requestUser(c.Request, true)
+				if _, err := c.Request.Cookie(authCookieName); !ok || err != nil || c.GetHeader("Authorization") != "" || scheduledAssetsFrom(c.Request.Context()).Version.ID != "" || actor.ID <= 0 || req.Expected == nil || req.WindowsCodex.RoleSetSHA256 == "" {
+					c.JSON(http.StatusConflict, gin.H{"error": "请由机主从当前运行详情确认本次重做"})
+					return
+				}
+				if !h.requireProjectWriter(c, req.WindowsCodex.ProjectID) {
+					return
+				}
+				expect := decisionExpectation(req.NodeID, req.Expected)[0]
+				expect.Revision, expect.ManualRunUserID, expect.WindowsCodex = req.Expected.Revision, actor.ID, req.WindowsCodex
+				respond(c, h.engine.RetryContext(c.Request.Context(), id, req.NodeID, req.Reason, req.Context, expect))
+				return
+			}
 			if h.prepareRunActivationWorkspace(c, id) {
 				return
 			}

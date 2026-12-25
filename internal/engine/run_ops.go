@@ -535,7 +535,12 @@ func (e *Engine) retryContext(ctx context.Context, runID, nodeID, reason, humanC
 	if !ok {
 		return fmt.Errorf("run not found")
 	}
-	if err := CheckRunReactivation(r); err != nil {
+	windows := len(expected) == 1 && expected[0].WindowsCodex != nil
+	if windows {
+		if err := e.checkWindowsRetry(r, nodeID, reason, humanContext, keepChildRunID, expected); err != nil {
+			return err
+		}
+	} else if err := CheckRunReactivation(r); err != nil {
 		return err
 	}
 	if e.executes() && e.workspaceBlocked(r) {
@@ -547,6 +552,9 @@ func (e *Engine) retryContext(ctx context.Context, runID, nodeID, reason, humanC
 		if err != nil {
 			return err
 		}
+	}
+	if windows && (expected[0].Revision != r.Revision || r.Status != "failed" || !r.WorkspaceCleanedAt.IsZero()) {
+		return repo.ErrRunDecisionStale
 	}
 	if err := checkNodeExpectation(r, expected); err != nil {
 		return err
@@ -651,7 +659,7 @@ func (e *Engine) retryContext(ctx context.Context, runID, nodeID, reason, humanC
 			reason = "从中断处继续"
 		}
 	}
-	if e.executes() && !deferRestore && wholeWorkflow {
+	if !windows && e.executes() && !deferRestore && wholeWorkflow {
 		// Replaying the whole LOOP against the previous attempt's container
 		// inherits whatever that attempt broke or filled up, and the container
 		// would otherwise survive until the run finally succeeds. Dropping the
@@ -662,8 +670,10 @@ func (e *Engine) retryContext(ctx context.Context, runID, nodeID, reason, humanC
 		}
 		e.sandboxes.DiscardRunContainer(context.Background(), runID)
 	}
-	markLegacyRoutingReplays(&r, reset)
-	overlayLatestNodeBindings(e.repo, &r, reset)
+	if !windows {
+		markLegacyRoutingReplays(&r, reset)
+		overlayLatestNodeBindings(e.repo, &r, reset)
+	}
 	for _, node := range r.WorkflowSnapshot.Nodes {
 		if node.ID == nodeID && isScriptNode(node) {
 			humanContext = ""
@@ -676,6 +686,11 @@ func (e *Engine) retryContext(ctx context.Context, runID, nodeID, reason, humanC
 		if nr := r.Nodes[id]; nr != nil {
 			if nr.ChildRunID != keepChildRunID {
 				stale = append(stale, nr.ChildRunID)
+			}
+			if windows {
+				// The old attempt and its evidence remain in the task history.
+				// No session, gate, recovery status or usage cursor crosses attempts.
+				*nr = domain.NodeRun{NodeID: id, Attempt: nr.Attempt, ReworkCount: nr.ReworkCount}
 			}
 			nr.Status = "pending"
 			nr.RouteDecision, nr.SkipReason = nil, ""

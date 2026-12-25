@@ -451,7 +451,7 @@ func (e *Engine) finishAtReason(id string, generation int, status, msg string, r
 			e.cancelRunningNodes(r)
 		}
 		r.Status, settledStatus = finalStatus, finalStatus
-		failedOneShot = finalStatus == "failed" && r.ExecutionContext.WindowsCodex != nil
+		failedOneShot = finalStatus == "failed" && r.ExecutionContext.WindowsCodex != nil && r.ExecutionContext.WindowsCodex.RoleSetSHA256 == ""
 		e.event(r, "", "run."+finalStatus, finalMessage)
 		// A child LOOP shares the parent's issue; only the top-level run delivers it.
 		// Evolution replays never deliver.
