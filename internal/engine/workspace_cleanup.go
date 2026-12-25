@@ -182,6 +182,12 @@ func (e *Engine) cleanupRunWorkspace(runID string) {
 }
 
 func (e *Engine) cleanupWorkspace(run domain.Run, now time.Time) {
+	// A failed Windows role run stays available for a manual decision
+	// until the existing idle timeout. No checkpoint or clone is needed.
+	if s := run.ExecutionContext.WindowsCodex; s != nil && s.RoleSetSHA256 != "" && run.Status == "failed" &&
+		run.WorkspaceCleanedAt.IsZero() && now.Before(run.UpdatedAt.Add(ConversationWorkspaceIdleTimeout())) {
+		return
+	}
 	if run.Status == "running" || run.Status == "queued" {
 		return
 	}
@@ -239,7 +245,7 @@ func (e *Engine) cleanupWorkspace(run domain.Run, now time.Time) {
 	}
 	claimed, err := checkpointClaimed, error(nil)
 	if !managed {
-		claimed, err = e.repo.ClaimRunWorkspaceCleanup(run.ID, now)
+		claimed, err = e.repo.ClaimRunWorkspaceCleanup(run, now)
 	}
 	if err != nil {
 		log.Printf("claim workspace cleanup %s: %v", run.ID, err)

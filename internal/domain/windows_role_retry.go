@@ -45,8 +45,7 @@ func (f WindowsDesignFacts) CheckRetry(id string) error {
 	}
 	t := evidence.Task
 	if t.ID == "" || t.Status != RunnerTaskSuccess && t.Status != RunnerTaskFailed ||
-		t.DesiredState != "" || t.CompletedAt == nil || t.ExitUnconfirmed() || t.StartedAt != nil && t.ExitCode == nil ||
-		f.checkInvocation(flow, t, "failed") != nil {
+		t.DesiredState != "" || t.CompletedAt == nil || t.ExitUnconfirmed() || f.checkInvocation(flow, t, "failed") != nil || !evidence.confirmedExit() {
 		return bad
 	}
 	if id != failed && !(id == flow.Development && (failed == flow.Review || failed == flow.Test)) &&
@@ -55,6 +54,21 @@ func (f WindowsDesignFacts) CheckRetry(id string) error {
 	}
 	dev := f.Development.Task
 	committed := dev.Outputs != nil && dev.Outputs.WindowsCandidate != nil
+	// A request for upstream changes cannot turn into a second opinion
+	// on the same design or the same candidate. Failures of the execution
+	// itself can still be retried on that node.
+	if gate := r.Nodes[failed].GateResult; gate != nil && gate.Decision == "rework" {
+		switch failed {
+		case flow.Development:
+			if id != flow.Design {
+				return bad
+			}
+		case flow.Review, flow.Test:
+			if committed && id != flow.Development || !committed && id != flow.Design {
+				return bad
+			}
+		}
+	}
 	if id == flow.Design && (committed || f.PreviousCandidateSHA != "") {
 		return bad
 	}
@@ -85,4 +99,18 @@ func (f WindowsDesignFacts) retiredDevelopment(design Artifact) bool {
 		}
 	}
 	return false
+}
+
+// A refusal before the runner started carries no process events. Once
+// started, a terminal status and exit code alone do not prove termination.
+func (e WindowsRoleEvidence) confirmedExit() bool {
+	t := e.Task
+	if t.StartedAt == nil {
+		return t.Status == RunnerTaskFailed && t.Outputs == nil && len(e.Events) == 0
+	}
+	if t.CompletedAt.Before(*t.StartedAt) {
+		return false
+	}
+	_, err := e.checkTrace(nil)
+	return err == nil
 }

@@ -57,6 +57,9 @@ func (s *WindowsCodex) bindRole(task domain.RunnerTask, r *windowsRoleTurn) erro
 	c, inv := s.checkout, task.Invocation
 	references := map[string]any{"servicePath": c.ServicePath}
 	note := "\n\n本次宿主核对的输入。按 inputs 读取当前交接，servicePath 是只读业务源码目录。不要执行 Git、创建临时源码或另存报告，产物中只记录仓库相对路径。"
+	if r.Key == "development" || r.Key == "review" || r.Key == "test" {
+		note += "上游返工由机主确认。开发遇到依赖、选型或范围变化时先停止写入并用 rework 退设计，评审或测试发现业务缺陷用 rework 退开发（无编码时退设计）。执行条件不足用 fail，勿把未运行的检查写成已通过。"
+	}
 	if inv.WindowsFeedback != "" {
 		references["feedback"] = inv.WindowsFeedback
 	}

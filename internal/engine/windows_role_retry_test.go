@@ -1,11 +1,14 @@
 package engine
 
 import (
+	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"agentflow/internal/domain"
+	"agentflow/internal/repo"
 )
 
 func TestWindowsRoleConsumeOwnerRetry(t *testing.T) {
@@ -64,6 +67,30 @@ func TestWindowsRoleOnlyRetrySettledAttempt(t *testing.T) {
 	code := 19
 	task.Status, task.CompletedAt, task.StartedAt, task.ExitCode = domain.RunnerTaskFailed, &now, &now, &code
 	f.Development.Task = task
+	if f.CheckRetry("n2") == nil {
+		t.Fatal("no process events")
+	}
+	events := slices.Clone(f.Design.Events[:4])
+	f.Development.Events = events
+	if f.CheckRetry("n2") == nil {
+		t.Fatal("task exit mismatch")
+	}
+	good := strings.Replace(events[3].Data, `"exitCode":0`, `"exitCode":19`, 1)
+	events[3].Data = strings.Replace(good, `"pid":5`, `"pid":44`, 1)
+	if f.CheckRetry("n2") == nil {
+		t.Fatal("wrong PID")
+	}
+	events[3].Data = good
+	f.Development.Events = events[:3]
+	if f.CheckRetry("n2") == nil {
+		t.Fatal("missing process finish")
+	}
+	f.Development.Events = events
+	n.GateResult = &domain.GateResult{Decision: "rework"}
+	if f.CheckRetry("n2") == nil || f.CheckRetry("n1") != nil {
+		t.Fatal("redesign request ignored")
+	}
+	n.GateResult = nil
 	for _, id := range []string{"n2", "n1"} {
 		if err := f.CheckRetry(id); err != nil {
 			t.Fatalf("settled %s: %v", id, err)
@@ -90,5 +117,50 @@ func TestWindowsRoleOnlyRetrySettledAttempt(t *testing.T) {
 				t.Fatal("reopened a stale or uncertain design")
 			}
 		})
+	}
+}
+
+func TestWindowsRoleCleanupAndRetryRace(t *testing.T) {
+	engine, store := newRecoveryEngine(t)
+	runner := domain.Runner{ID: "windows-owner", Name: "owner", Status: domain.RunnerStatusOffline}
+	if err := store.PutRunner(runner); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"roles", "oneshot"} {
+		selection := &domain.WindowsCodexSelection{RunnerID: runner.ID}
+		if id == "roles" {
+			selection.RoleSetSHA256 = strings.Repeat("f", 64)
+		}
+		run := domain.Run{ID: id, Status: "failed", UpdatedAt: time.Now().UTC(),
+			ExecutionContext: domain.TelemetryContext{ExecutionMode: domain.ExecutionModeRunner, ExecutionRunnerID: runner.ID, WindowsCodex: selection},
+			Nodes:            map[string]*domain.NodeRun{}}
+		if err := store.PutRun(run); err != nil {
+			t.Fatal(err)
+		}
+	}
+	engine.reconcileTerminalWorkspaceCleanup()
+	for _, id := range []string{"roles", "oneshot"} {
+		if _, found := store.RunnerTask("rt-cleanup-" + id); found != (id == "oneshot") {
+			t.Fatalf("unexpected immediate cleanup %s", id)
+		}
+	}
+	old, _ := store.RunState("roles")
+	if !old.WorkspaceCleanedAt.IsZero() {
+		t.Fatal("lost opportunity to reopen")
+	}
+	if err := store.PutRunAtRevision(old, old.Revision); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := store.ClaimRunWorkspaceCleanup(old, time.Now().UTC()); err != nil || ok {
+		t.Fatalf("claimed stale revision: %v", err)
+	}
+	run, _ := store.RunState("roles")
+	engine.cleanupWorkspace(run, run.UpdatedAt.Add(ConversationWorkspaceIdleTimeout()))
+	if _, found := store.RunnerTask("rt-cleanup-roles"); !found {
+		t.Fatal("idle cleanup task missing")
+	}
+	run.Status = "running"
+	if err := store.PutRunAtRevision(run, run.Revision); !errors.Is(err, repo.ErrRunDecisionStale) {
+		t.Fatalf("stale manual retry: %v", err)
 	}
 }

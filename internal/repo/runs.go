@@ -623,13 +623,13 @@ func (r *RunsRepo) IdleSandboxRunIDs(terminalBefore, waitingBefore time.Time) []
 	return ids
 }
 
-// A failed Windows one-shot run cannot be retried or restored. Reuse this
-// predicate when claiming cleanup and when reconciling after a restart.
+// Failed Windows runs do not have a restorable checkpoint. The engine
+// waits for the normal idle deadline on runs eligible for owner rework.
 func (r *RunsRepo) terminalWorkspaceQuery() *gorm.DB {
 	return r.DB.Model(&runRow{}).Where("(status IN ? OR (status = ? AND "+r.sqlExecutionContextJSONText("windowsCodex.runnerId")+" IS NOT NULL))", []string{"succeeded", "cancelled"}, "failed")
 }
 
-// TerminalWorkspaceCleanupRuns returns runs eligible for immediate cleanup.
+// TerminalWorkspaceCleanupRuns returns candidates for cleanup reconciliation.
 func (r *RunsRepo) TerminalWorkspaceCleanupRuns() []domain.Run {
 	var rows []runRow
 	err := r.terminalWorkspaceQuery().Find(&rows).Error
@@ -697,10 +697,10 @@ func (r *RunsRepo) RunsAwaitingBuiltPreview() []string {
 // unavailable before cleanup starts. This prevents a concurrent retry from
 // reusing a directory while a local deletion or durable Runner cleanup is in
 // flight.
-func (r *RunsRepo) ClaimRunWorkspaceCleanup(runID string, now time.Time) (bool, error) {
+func (r *RunsRepo) ClaimRunWorkspaceCleanup(run domain.Run, now time.Time) (bool, error) {
 	result := r.terminalWorkspaceQuery().
-		Where("id = ? AND workspace_cleaned_at IS NULL AND (workspace_cleanup_not_before IS NULL OR workspace_cleanup_not_before <= ?)",
-			runID, now).
+		Where("id = ? AND revision = ? AND workspace_cleaned_at IS NULL AND (workspace_cleanup_not_before IS NULL OR workspace_cleanup_not_before <= ?)",
+			run.ID, run.Revision, now).
 		Updates(map[string]any{"workspace_cleaned_at": now, "sandbox_id": ""})
 	return result.RowsAffected == 1, result.Error
 }
@@ -1213,6 +1213,9 @@ func (r *RunsRepo) writeRunOnce(run domain.Run, lockKey string, guard ...runWrit
 				return ErrRunLeaseLost
 			}
 			if run.WorkspaceCleanedAt.IsZero() && current.WorkspaceCleaned != nil {
+				if s := run.ExecutionContext.WindowsCodex; s != nil && s.RoleSetSHA256 != "" && current.Status == "failed" && run.Status == "running" {
+					return ErrRunDecisionStale
+				}
 				run.WorkspaceCleanedAt = *current.WorkspaceCleaned
 			}
 			if run.WorkspaceCleanupNotBefore.IsZero() && current.CleanupNotBefore != nil {

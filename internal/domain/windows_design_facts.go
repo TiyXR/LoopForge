@@ -220,12 +220,16 @@ func (f WindowsDesignFacts) verifyResult(flow WindowsDesignFlow, e WindowsRoleEv
 		windowsDigest(a.Content) != a.SHA256 || out.Files[a.Path] != a.Content || !slices.Contains(out.FreshOutputFiles, a.Path) {
 		return nil, errDesignEvidence
 	}
-	return e.completion(a)
+	return e.checkTrace(&a)
 }
 
-func (e WindowsRoleEvidence) completion(a Artifact) ([]WindowsCodexSearch, error) {
+// checkTrace validates the Runner's paired process events. A retry only
+// needs proof of exit, not a passing result. It may follow an earlier
+// nonzero exit, but cannot ignore a missing, partial or unmatched finish.
+func (e WindowsRoleEvidence) checkTrace(a *Artifact) ([]WindowsCodexSearch, error) {
 	role := e.Task.Invocation.WindowsRole
 	var completed bool
+	var lastExit int
 	var seq int64
 	step := 0
 	stages := []string{"isolation", "isolation", "codex", "codex"}
@@ -258,8 +262,8 @@ func (e WindowsRoleEvidence) completion(a Artifact) ([]WindowsCodexSearch, error
 			continue
 		}
 		v := event.Attributes
-		if completed || record.Seq <= seq || event.Level == "error" ||
-			event.RunID != "" && event.RunID != a.RunID || event.NodeID != "" && event.NodeID != a.NodeID {
+		if completed || record.Seq <= seq || event.Level == "error" && (a != nil || event.Name != "process.finished") ||
+			event.RunID != "" && event.RunID != e.Task.RunID || event.NodeID != "" && event.NodeID != e.Task.NodeID {
 			return nil, errDesignEvidence
 		}
 		seq = record.Seq
@@ -273,10 +277,11 @@ func (e WindowsRoleEvidence) completion(a Artifact) ([]WindowsCodexSearch, error
 				}
 				started, pid = event.Timestamp, v.PID
 			} else {
-				if event.Name != "process.finished" || event.Phase != "finish" || v.PID != pid || v.ExitCode == nil || *v.ExitCode != 0 || v.OutputIncomplete || event.Timestamp.Before(started) {
+				if event.Name != "process.finished" || event.Phase != "finish" || v.PID != pid || v.ExitCode == nil || *v.ExitCode < 0 || a != nil && *v.ExitCode != 0 || v.OutputIncomplete || event.Timestamp.Before(started) {
 					return nil, errDesignEvidence
 				}
-				if v.WindowsStage == "test" && (e.Task.Outputs.WindowsTest == nil || v.TestSHA256 == "" || v.TestSHA256 != e.Task.Outputs.WindowsTest.SHA256) {
+				lastExit = *v.ExitCode
+				if a != nil && v.WindowsStage == "test" && (e.Task.Outputs.WindowsTest == nil || v.TestSHA256 == "" || v.TestSHA256 != e.Task.Outputs.WindowsTest.SHA256) {
 					return nil, errWindowsTest
 				}
 				ended = event.Timestamp
@@ -291,10 +296,17 @@ func (e WindowsRoleEvidence) completion(a Artifact) ([]WindowsCodexSearch, error
 			}
 		}
 		if step != len(stages) || event.Phase != "finish" || event.Category != "lifecycle" || v.Role != role.Key || v.RoleSHA256 != role.SHA256 ||
-			v.SchemaSHA256 != windowsDigest(role.Schema) || v.ArtifactSHA256 != a.SHA256 || v.GateDecision != "pass" {
+			v.SchemaSHA256 != windowsDigest(role.Schema) || a != nil && (v.ArtifactSHA256 != a.SHA256 || v.GateDecision != "pass") {
 			return nil, errDesignEvidence
 		}
 		completed, searches = true, v.WebSearch
+	}
+	if a == nil {
+		if step == 0 || step%2 != 0 || e.Task.ExitCode == nil || *e.Task.ExitCode != lastExit ||
+			e.Task.Status == RunnerTaskSuccess && (!completed || lastExit != 0) {
+			return nil, errDesignEvidence
+		}
+		return nil, nil
 	}
 	if !completed {
 		return nil, errDesignEvidence

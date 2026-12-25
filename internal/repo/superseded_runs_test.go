@@ -66,7 +66,8 @@ func TestSupersededIssueRunIDsSkipsAlreadyCleaned(t *testing.T) {
 	t.Cleanup(func() { s.Close() })
 
 	issueRun(t, s, "run-cleaned", "issue-1", "cancelled")
-	claimed, err := s.ClaimRunWorkspaceCleanup("run-cleaned", time.Now().UTC())
+	current, _ := s.RunState("run-cleaned")
+	claimed, err := s.ClaimRunWorkspaceCleanup(current, time.Now().UTC())
 	if err != nil || !claimed {
 		t.Fatalf("cleanup claim failed: claimed=%v err=%v", claimed, err)
 	}
