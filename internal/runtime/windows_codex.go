@@ -22,6 +22,8 @@ type WindowsCodex struct {
 	lock                  *os.File
 	command               CommandSpec
 	selection             domain.WindowsCodexSelection
+	role                  *windowsRoleTurn
+	outputs               *domain.RunnerTaskOutputs
 }
 
 const windowsCodexVersion = domain.WindowsCodexVersion
@@ -30,6 +32,14 @@ const windowsCodexProfile = "loopforge-read"
 // Use the same CLI overrides for the probe, Gate and subsequent exec.
 // Any legacy sandbox_mode or --sandbox could supersede a named profile.
 func windowsCodexConfig() []string {
+	return windowsCodexCommandConfig(false)
+}
+
+func windowsCodexCommandConfig(liveSearch bool) []string {
+	search := `web_search="disabled"`
+	if liveSearch {
+		search = `web_search="live"`
+	}
 	return []string{
 		"-c", `windows.sandbox="mxc"`,
 		"-c", `default_permissions="` + windowsCodexProfile + `"`,
@@ -41,7 +51,7 @@ func windowsCodexConfig() []string {
 		"-c", "project_root_markers=[]",
 		"-c", "allow_login_shell=false",
 		"-c", "skills.include_instructions=false",
-		"-c", `web_search="disabled"`,
+		"-c", search,
 		"-c", "features.apps=false",
 		"-c", "features.plugins=false",
 		"-c", "features.multi_agent=false",
@@ -61,6 +71,7 @@ func (s *WindowsCodex) Close(context.Context) error {
 	lease := s.lock
 	s.lock = nil
 	s.command = CommandSpec{}
+	s.role, s.outputs = nil, nil
 	var err error
 	if s.home.Rel != "" {
 		err = RemoveWorkspaceTree(s.home.Path())
@@ -128,20 +139,28 @@ func (s *WindowsCodex) open(dir AgentCLIHome) error {
 // Prepare builds only the fixed one-shot command. The empty executor path
 // stays empty in run-context.json. Never expose the installation or HOME.
 func (s *WindowsCodex) Prepare(r *ExecutorRunner, task domain.RunnerTask) (CommandSpec, error) {
+	return s.prepare(r, task, nil)
+}
+
+func (s *WindowsCodex) prepare(r *ExecutorRunner, task domain.RunnerTask, role *windowsRoleTurn) (CommandSpec, error) {
 	inv := task.Invocation
 	if s.lock == nil || task.ID != s.id || inv == nil || inv.WindowsCodex == nil || inv.Executor.Kind != "codex" || len(inv.Executor.Args) != 0 || inv.Executor.Binary != "" {
 		return CommandSpec{}, errors.ErrUnsupported
 	}
-	if task.Prompt == "" || len(task.Prompt) > maxArgvPromptBytes || task.Prompt != inv.Agent.Prompt {
+	if s.role != nil || task.Prompt == "" || len(task.Prompt) > maxArgvPromptBytes || role == nil && task.Prompt != inv.Agent.Prompt {
 		return CommandSpec{}, errors.ErrUnsupported
 	}
 	// Names are editable independently of the role version. Keep display
 	// metadata out of developer_instructions and effort option detection.
 	agent := inv.Agent
 	agent.Name = "Codex"
+	var instructions string
+	if role != nil {
+		instructions = role.instructions
+	}
 	remote, err := r.PrepareRemote(s.workspace, RemoteInvocation{
 		InvocationID: inv.InvocationID, Executor: inv.Executor, Agent: agent, Assets: inv.Assets, Prompt: task.Prompt,
-		Driver: domain.SandboxDriverNative, Options: InvocationOptions{fixedCodexPrompt: true,
+		Driver: domain.SandboxDriverNative, Options: InvocationOptions{fixedCodexPrompt: true, windowsCodexInstructions: instructions,
 			RunID: inv.RunID, NodeID: inv.NodeID, Language: inv.Language, GateResultPath: inv.GateResultPath, DisableBrowser: true, RunnerLogin: true,
 		},
 	})
@@ -153,9 +172,15 @@ func (s *WindowsCodex) Prepare(r *ExecutorRunner, task domain.RunnerTask) (Comma
 		return CommandSpec{}, errors.ErrUnsupported
 	}
 	args := []string{s.binary, "exec", "--json", "--skip-git-repo-check"}
-	args = append(args, windowsCodexConfig()...)
+	args = append(args, windowsCodexCommandConfig(role != nil)...)
 	args = append(args, cmd.Argv[1:len(cmd.Argv)-1]...)
-	if inv.WindowsCodex.ValidMaterial() {
+	if role != nil {
+		if _, err := WriteWorkspaceFile(s.home.Path(), windowsRoleSchema, role.Schema, "missing"); err != nil {
+			return CommandSpec{}, errWindowsMaterial
+		}
+		args = append(args, "--output-schema", filepath.Join(s.home.Path(), windowsRoleSchema))
+	}
+	if role != nil || inv.WindowsCodex.ValidMaterial() {
 		// Expose only the Gate submission directly, outside Code Mode.
 		const gate = "mcp_servers." + gateMCPServerID + "."
 		args = append(args, "-c", gate+`enabled_tools=["submit_gate_result"]`,
@@ -168,6 +193,7 @@ func (s *WindowsCodex) Prepare(r *ExecutorRunner, task domain.RunnerTask) (Comma
 	cmd.environment = nil
 	cmd = cmd.WithPrivateHomeDir(s.home.Path())
 	s.command = cmd
+	s.role = role
 	s.selection = *inv.WindowsCodex
 	s.command.Argv = slices.Clone(cmd.Argv)
 	return cmd, nil
@@ -192,11 +218,17 @@ func (s *WindowsCodex) cli(ctx context.Context, args ...string) *exec.Cmd {
 	return cmd
 }
 
-// An empty material binding is the no-model MXC probe only. Catalog-only
+// No role or material binding means a no-model MXC probe. Catalog-only
 // machines cannot open an invocation or claim a LOOP.
 func (s *WindowsCodex) Exec(ctx context.Context, command CommandSpec, sink EventSink) (string, error) {
 	if s.lock == nil || len(s.command.Argv) == 0 || command.Provider != "codex" || !slices.Equal(s.command.Argv, command.Argv) || command.WorkingDir != "" {
 		return "", errors.ErrUnsupported
+	}
+	if s.role != nil {
+		if s.role.used {
+			return "", errors.ErrUnsupported
+		}
+		s.role.used = true
 	}
 	probe, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
@@ -207,7 +239,7 @@ func (s *WindowsCodex) Exec(ctx context.Context, command CommandSpec, sink Event
 	if err := s.checkIsolation(probe, sink); err != nil {
 		return "", err
 	}
-	if s.selection.MaterialPath == "" && s.selection.MaterialSHA256 == "" {
+	if s.role == nil && s.selection.MaterialPath == "" && s.selection.MaterialSHA256 == "" {
 		return "", nil
 	}
 	return s.runTurn(ctx, sink)

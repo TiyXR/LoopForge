@@ -64,8 +64,13 @@ func materializeInvocationForDriver(workspace, invocationID string, ex domain.Ex
 	agentRel := filepath.Join(".agentflow", agentID)
 	// Windows Codex reads the generated configuration directly. The built-in
 	// Gate needs no catalog aliases or permission to create symbolic links.
-	directCodex := goruntime.GOOS == "windows" && ex.Kind == "codex"
+	directCodex := ex.Kind == "codex" && (goruntime.GOOS == "windows" || options.fixedCodexPrompt)
 	if directCodex {
+		// The role adapter has already inlined the verified rules. Do not
+		// write a second copy or link them into a catalog on Windows.
+		if options.windowsCodexInstructions != "" {
+			a.Rules, assets.Rules = nil, nil
+		}
 		if len(effectiveHookDefinitions)+len(a.Rules)+len(a.Skills)+len(a.MCPServers) > 0 || a.PlatformMCP || a.KnowledgeBase ||
 			len(assets.Rules)+len(assets.Skills)+len(assets.MCPServers)+len(assets.SkillFiles)+len(assets.MCPFiles) > 0 || options.BrowserMCP != nil {
 			return compiledConfig{}, fmt.Errorf("Windows Codex only supports the built-in Gate: %w", errors.ErrUnsupported)
@@ -169,9 +174,8 @@ func materializeInvocationForDriver(workspace, invocationID string, ex domain.Ex
 	}
 	content := []byte(strings.Join(lines, "\n") + "\n")
 	if options.fixedCodexPrompt {
-		// The built-in Gate stays configured below, without generic
-		// skill, role or tool instructions in the model's context.
-		content = nil
+		// Keep the built-in Gate without generic skill or tool hints.
+		content = []byte(options.windowsCodexInstructions)
 	}
 	agentSystemPath := filepath.Join(configRoot, "agent-system.md")
 	if err := os.WriteFile(agentSystemPath, content, 0o600); err != nil {

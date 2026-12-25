@@ -63,6 +63,8 @@ var (
 type windowsTurn struct {
 	observer                     *ProtocolObserver
 	sink                         EventSink
+	role                         *windowsRoleTurn
+	decision                     string
 	material, path, thread, gate string
 	home, command                string
 	execID, commandID, gateID    string
@@ -167,12 +169,13 @@ func (t *windowsTurn) observe(e domain.TelemetryEvent) {
 		Thread string `json:"thread_id"`
 		Usage  json.RawMessage
 		Item   struct {
+			windowsSearchItem
 			ID, Type, Status, Server, Tool, Message, Severity, Phase, Command, Text string
 			Exit                                                                    *int   `json:"exit_code"`
 			Output                                                                  string `json:"aggregated_output"`
-			Result                                                                  *struct{}
+			Result                                                                  *struct{ IsError bool }
 			Error                                                                   *struct{}
-			Arguments                                                               struct{ Decision, Reason string }
+			Arguments                                                               domain.GateResult
 		}
 	}
 	if t.finished {
@@ -221,7 +224,11 @@ func (t *windowsTurn) observe(e domain.TelemetryEvent) {
 			return
 		}
 		switch item.Type {
-		case "tool_call":
+		case "tool_call", "web_search":
+			if t.role != nil || item.Type == "web_search" {
+				t.failure = t.roleTool(event.Type, item.Type, item.ID, item.Tool, item.windowsSearchItem, e.Timestamp)
+				return
+			}
 			// Code Mode's exec only wraps the one typed command. It cannot
 			// provide read evidence or contain a Gate submission.
 			if item.Tool != "exec" {
@@ -234,6 +241,10 @@ func (t *windowsTurn) observe(e domain.TelemetryEvent) {
 				t.failure = windowsEventOrder
 			}
 		case "command_execution":
+			if t.role != nil {
+				t.failure = windowsUnsupportedItem
+				return
+			}
 			if event.Type == "item.started" {
 				if t.commandID != "" || strings.TrimSpace(item.ID) == "" || item.ID == t.execID || item.Status != "in_progress" {
 					t.failure = errWindowsCommandOrder
@@ -261,12 +272,15 @@ func (t *windowsTurn) observe(e domain.TelemetryEvent) {
 				t.emit(domain.TelemetryEvent{Category: "tool", Name: "codex.material.read", Phase: "finish", Attributes: map[string]any{"sha256": WorkspaceContentSHA(t.material), "pathMatched": true, "exitCode": 0}})
 			}
 		case "mcp_tool_call":
-			if !t.read || t.execOpen {
+			if t.role == nil && (!t.read || t.execOpen) {
 				t.failure = windowsEvidenceError{errWindowsRead, "early_gate"}
 				return
 			}
+			decision := item.Arguments.Decision
+			valid := decision == "pass" || t.role != nil && (decision == "fail" || decision == "rework")
 			if item.Server != gateMCPServerID || item.Tool != "submit_gate_result" || item.Error != nil ||
-				item.Arguments.Decision != "pass" || strings.TrimSpace(item.Arguments.Reason) == "" {
+				!valid || strings.TrimSpace(item.Arguments.Reason) == "" ||
+				t.role != nil && (!t.role.readyForGate(item.ID) || !windowsPlainGate(item.Arguments)) {
 				t.failure = errWindowsGate
 				return
 			}
@@ -276,23 +290,32 @@ func (t *windowsTurn) observe(e domain.TelemetryEvent) {
 					t.failure = errWindowsGate
 					return
 				}
-				t.gateID, t.gate = item.ID, item.Arguments.Reason
+				t.gateID, t.gate, t.decision = item.ID, item.Arguments.Reason, decision
 				return
 			}
 			if event.Type != "item.completed" || t.gateDone || t.gateID == "" || item.ID != t.gateID ||
-				item.Status != "completed" || item.Result == nil || item.Arguments.Reason != t.gate {
+				item.Status != "completed" || item.Result == nil || item.Result.IsError ||
+				item.Arguments.Reason != t.gate || decision != t.decision {
 				t.failure = errWindowsGate
 				return
 			}
 			t.gateDone = true
 		case "agent_message":
 			if event.Type == "item.completed" && (item.Phase == "" && t.gateDone || item.Phase == "final_answer") {
-				if t.answered || !t.gateDone || strings.TrimRight(item.Text, "\r\n") != t.gate {
+				answer := strings.TrimRight(item.Text, "\r\n")
+				if t.answered || !t.gateDone || t.role == nil && answer != t.gate {
 					t.failure = errWindowsGate
 					return
 				}
+				if t.role != nil {
+					if err := t.role.acceptAnswer(answer, t.decision, t.gate); err != nil {
+						t.failure = err
+						return
+					}
+				} else {
+					t.observer.Handle(e)
+				}
 				t.answered = true
-				t.observer.Handle(e)
 			}
 		case "reasoning":
 			return
@@ -329,6 +352,15 @@ func (t *windowsTurn) result() (string, error) {
 	}
 	if !t.finished {
 		return "", windowsMissingTerminal
+	}
+	if t.role != nil {
+		if !t.cliSucceeded {
+			return "", windowsMissingTerminal
+		}
+		if !t.answered || !t.gateDone || t.role.answer == "" {
+			return "", errWindowsGate
+		}
+		return t.gate, nil
 	}
 	if !t.read || t.execOpen {
 		return "", errWindowsCommandOrder

@@ -61,6 +61,13 @@ func windowsMaterial(base string, selection domain.WindowsCodexSelection) (strin
 }
 
 func (s *WindowsCodex) material() (string, error) {
+	if s.role != nil {
+		raw, err := readWorkspaceFile(s.home.Path(), filepath.Join(s.home.Path(), windowsRoleSchema))
+		if err != nil || string(raw) != s.role.Schema {
+			return "", errWindowsMaterial
+		}
+		return "", nil
+	}
 	return windowsMaterial(s.workspace, s.selection)
 }
 
@@ -194,6 +201,9 @@ func (t *windowsTurn) emitFailure(err error) {
 	// which model ran or turn a failed attribution check into success.
 	if t.cliSucceeded && (err == errWindowsUsage || err == errWindowsModel) {
 		if line, resultErr := t.result(); resultErr == nil {
+			if t.role != nil {
+				line = t.role.answer
+			}
 			attrs["gateVerified"] = true
 			attrs["answerSHA256"] = WorkspaceContentSHA(line)
 		}
@@ -217,6 +227,9 @@ func (s *WindowsCodex) runTurn(ctx context.Context, sink EventSink) (line string
 	if err != nil {
 		return "", err
 	}
+	var outputs *domain.RunnerTaskOutputs
+	turn := newWindowsTurn(material, s.selection.MaterialPath, sink)
+	turn.home, turn.role = s.home.Path(), s.role
 	defer func() {
 		if cleanup() != nil {
 			line, err = "", errWindowsLogin
@@ -224,12 +237,17 @@ func (s *WindowsCodex) runTurn(ctx context.Context, sink EventSink) (line string
 		if !WindowsCodexLoginCurrent(s.selection.Identity) {
 			line, err = "", errWindowsIdentity
 		}
+		if err == nil && ctx.Err() != nil {
+			line, err = "", ctx.Err()
+		}
+		if err == nil {
+			s.outputs = outputs
+			turn.completed()
+		}
 	}()
 	if _, err = s.material(); err != nil {
 		return "", err
 	}
-	turn := newWindowsTurn(material, s.selection.MaterialPath, sink)
-	turn.home = s.home.Path()
 	process, stop := context.WithCancel(ctx)
 	defer stop()
 	cmd := s.cli(process, s.command.Argv[1:]...)
@@ -254,6 +272,9 @@ func (s *WindowsCodex) runTurn(ctx context.Context, sink EventSink) (line string
 	if processErr != nil && turn.failure == nil {
 		err = processErr
 	}
+	if err == nil && turn.role != nil {
+		outputs, err = turn.roleOutputs(s.workspace, s.selection.GateResultPath)
+	}
 	if err == nil {
 		proof, err = s.actualModel(ctx, turn)
 	}
@@ -269,6 +290,5 @@ func (s *WindowsCodex) runTurn(ctx context.Context, sink EventSink) (line string
 		turn.emitFailure(err)
 		return "", err
 	}
-	turn.emit(domain.TelemetryEvent{Category: "lifecycle", Name: "agent.completed", Phase: "finish"})
 	return line, nil
 }

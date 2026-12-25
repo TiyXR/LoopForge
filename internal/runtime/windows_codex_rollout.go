@@ -126,8 +126,12 @@ func (t *windowsTurn) checkRollout(expected domain.WindowsCodexSelection) (windo
 				}
 				turn = p.Turn
 			case "task_complete":
+				answer := t.gate
+				if t.role != nil {
+					answer = t.role.answer
+				}
 				if turn == "" || p.Turn != turn || p.Root != turn || len(seen) == 0 || len(p.Error) > 0 && string(p.Error) != "null" ||
-					t.gate == "" || strings.TrimRight(p.Answer, "\r\n") != t.gate {
+					answer == "" || strings.TrimRight(p.Answer, "\r\n") != answer {
 					return none, windowsEvidenceError{errWindowsUsage, "rollout_completion"}
 				}
 				complete = true

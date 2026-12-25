@@ -1,0 +1,166 @@
+package runtime
+
+import (
+	"cmp"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+
+	"agentflow/internal/domain"
+)
+
+// windowsRoleTurn belongs to a single CLI process. Neither queried pages
+// nor the JSON answer can be inherited by a later attempt.
+type windowsRoleTurn struct {
+	domain.WindowsCodexRole
+	version                    int
+	path, instructions, answer string
+	required                   []string
+	tools                      map[string]string
+	searches                   []domain.WindowsCodexSearch
+	used                       bool
+}
+
+// PrepareRole is explicit until the control plane can dispatch a role-aware
+// task. The v1 Prepare path never infers a role from the prompt or outputs.
+func (s *WindowsCodex) PrepareRole(r *ExecutorRunner, task domain.RunnerTask, binding domain.WindowsCodexRole) (CommandSpec, error) {
+	if err := binding.Check(task); err != nil {
+		return CommandSpec{}, err
+	}
+	inv := task.Invocation
+	if s.role != nil || s.selection.ValidMaterial() || !filepath.IsLocal(inv.GateResultPath) || !filepath.IsAbs(s.home.Path()) {
+		return CommandSpec{}, errors.ErrUnsupported
+	}
+	if _, err := os.Lstat(filepath.Join(s.workspace, filepath.FromSlash(inv.GateResultPath))); !os.IsNotExist(err) {
+		return CommandSpec{}, errWindowsGate
+	}
+	var schema struct {
+		Type                 string
+		Properties           map[string]json.RawMessage
+		Required             []string
+		AdditionalProperties *bool
+	}
+	var key struct{ Enum []string }
+	if json.Unmarshal([]byte(binding.Schema), &schema) != nil || schema.Type != "object" ||
+		schema.AdditionalProperties == nil || *schema.AdditionalProperties || len(schema.Required) != len(schema.Properties) ||
+		schema.Properties["roleVersion"] == nil || schema.Properties["ruleVersion"] == nil || schema.Properties["summary"] == nil ||
+		binding.Key == "design" && (schema.Properties["decision"] == nil || schema.Properties["sources"] == nil) ||
+		json.Unmarshal(schema.Properties["role"], &key) != nil || !slices.Equal(key.Enum, []string{binding.Key}) {
+		return CommandSpec{}, errWindowsMaterial
+	}
+	for _, field := range schema.Required {
+		if _, ok := schema.Properties[field]; !ok {
+			return CommandSpec{}, errWindowsMaterial
+		}
+		delete(schema.Properties, field)
+	}
+	// Preserve the engine's order for equal priorities. Display names,
+	// templates, repository files and unbound tools are not instructions.
+	rules := slices.Clone(inv.Assets.Rules)
+	slices.SortStableFunc(rules, func(a, b domain.RuleDefinition) int { return cmp.Compare(b.Priority, a.Priority) })
+	lines := []string{fmt.Sprintf("role=%s\nroleVersion=%d\nruleVersion=%s", binding.Key, inv.Agent.Version, binding.RuleVersion)}
+	for _, rule := range rules {
+		lines = append(lines, rule.Content)
+	}
+	lines = append(lines, inv.Agent.Prompt)
+	role := &windowsRoleTurn{WindowsCodexRole: binding, version: inv.Agent.Version, path: inv.Agent.ArtifactOutputs[0].Path,
+		instructions: strings.Join(lines, "\n\n"), required: schema.Required, tools: make(map[string]string)}
+	return s.prepare(r, task, role)
+}
+
+// RoleOutputs is populated only after the real Gate file, model, CLI exit
+// and login cleanup have all been verified. A non-pass Gate is preserved.
+func (s *WindowsCodex) RoleOutputs() *domain.RunnerTaskOutputs { return s.outputs }
+
+const windowsRoleSchema = "output-schema.json"
+
+// Check exact top-level keys, including duplicates. The CLI enforces the
+// supplied schema. Business validation stays with the workflow.
+func (r *windowsRoleTurn) acceptAnswer(raw, decision, reason string) error {
+	var result struct {
+		Role, Summary, RuleVersion string
+		RoleVersion                int
+		Decision                   *string
+		Sources                    []struct{ URL string }
+	}
+	if len(raw) > domain.MaxInlineRunnerArtifactBytes || json.Unmarshal([]byte(raw), &result) != nil ||
+		result.Role != r.Key || result.RoleVersion != r.version || result.RuleVersion != r.RuleVersion ||
+		result.Summary != reason || strings.TrimSpace(reason) != reason || reason == "" || len(reason) > 4000 || strings.ContainsAny(reason, "\r\n\x00") {
+		return errWindowsGate
+	}
+	dec := json.NewDecoder(strings.NewReader(raw))
+	if start, err := dec.Token(); err != nil || start != json.Delim('{') {
+		return windowsInvalidFrame
+	}
+	remaining := make(map[string]bool, len(r.required))
+	for _, key := range r.required {
+		remaining[key] = true
+	}
+	for dec.More() {
+		token, err := dec.Token()
+		key, ok := token.(string)
+		var value json.RawMessage
+		if err != nil || !ok || !remaining[key] || dec.Decode(&value) != nil {
+			return windowsInvalidFrame
+		}
+		delete(remaining, key)
+	}
+	if len(remaining) != 0 {
+		return windowsInvalidFrame
+	}
+	if r.Key == "design" {
+		if decision != "pass" && result.Decision != nil {
+			return errWindowsGate
+		}
+		if decision == "pass" {
+			if result.Decision == nil || !slices.Contains([]string{"reuse", "configure", "implement"}, *result.Decision) {
+				return errWindowsGate
+			}
+			if len(result.Sources) == 0 || !slices.ContainsFunc(r.searches, func(s domain.WindowsCodexSearch) bool { return s.Action == "search" && s.QuerySHA256 != "" }) {
+				return windowsMissingResearch
+			}
+			for _, source := range result.Sources {
+				digest := domain.WindowsCodexSourceSHA256(source.URL)
+				if digest == "" || !slices.ContainsFunc(r.searches, func(s domain.WindowsCodexSearch) bool { return slices.Contains(s.SourceSHA256, digest) }) {
+					return windowsMissingResearch
+				}
+			}
+		}
+	}
+	r.answer = raw
+	return nil
+}
+
+func (t *windowsTurn) roleOutputs(workspace, path string) (*domain.RunnerTaskOutputs, error) {
+	raw, err := readWorkspaceFile(workspace, filepath.Join(workspace, filepath.FromSlash(path)))
+	var gate domain.GateResult
+	if err != nil || t.role == nil || t.role.answer == "" || !t.gateDone || !t.answered ||
+		json.Unmarshal(raw, &gate) != nil || gate.Decision != t.decision || gate.Reason != t.gate || !windowsPlainGate(gate) {
+		return nil, errWindowsGate
+	}
+	encoded, err := json.Marshal(gate)
+	if err != nil {
+		return nil, errWindowsGate
+	}
+	return &domain.RunnerTaskOutputs{Files: map[string]string{path: string(encoded), t.role.path: t.role.answer}, FreshOutputFiles: []string{t.role.path}}, nil
+}
+
+func windowsPlainGate(g domain.GateResult) bool {
+	return g.ActionRequired == "" && g.Summary == "" && len(g.Findings)+len(g.Route) == 0
+}
+
+func (t *windowsTurn) completed() {
+	event := domain.TelemetryEvent{Category: "lifecycle", Name: "agent.completed", Phase: "finish"}
+	if r := t.role; r != nil {
+		event.Attributes = map[string]any{
+			"role": r.Key, "roleSHA256": r.SHA256, "instructionsSHA256": WorkspaceContentSHA(r.instructions),
+			"schemaSHA256": WorkspaceContentSHA(r.Schema), "artifactSHA256": WorkspaceContentSHA(r.answer),
+			"gateDecision": t.decision, "webSearch": r.searches,
+		}
+	}
+	t.emit(event)
+}

@@ -49,6 +49,16 @@ func TestWindowsCodexRollout(t *testing.T) {
 	if err != nil || got != (windowsCodexEvidence{model: "one", effort: "high", source: "codex/turn_context"}) {
 		t.Fatalf("wrong CLI evidence: %v", err)
 	}
+	structured := *turn
+	structured.role = &windowsRoleTurn{answer: `{"summary":"item|4"}`}
+	if _, err := structured.checkRollout(selection); !errors.Is(err, errWindowsUsage) {
+		t.Fatal("matched only the summary instead of the complete role output")
+	}
+	write(name, strings.Replace(rows, `"item|4"`, fmt.Sprintf("%q", structured.role.answer), 1))
+	if _, err := structured.checkRollout(selection); err != nil {
+		t.Fatal("complete role output did not match the CLI rollout")
+	}
+	write(name, rows)
 	changed := *turn
 	changed.usage.ReasoningTokens++
 	if _, err := changed.checkRollout(selection); !errors.Is(err, errWindowsUsage) {
