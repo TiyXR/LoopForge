@@ -1,0 +1,221 @@
+package domain
+
+import (
+	"encoding/json"
+	"reflect"
+	"slices"
+	"strings"
+)
+
+// The caller reads Events by the exact task ID. Never supply run-wide
+// telemetry, which can include earlier attempts or parallel roles.
+type WindowsRoleEvidence struct {
+	Task   RunnerTask
+	Events []RunnerTaskEvent
+}
+
+// WindowsDesignFacts is an in-memory view of existing records. Load these
+// again in the dispatch/claim transaction, including current artifact bodies.
+type WindowsDesignFacts struct {
+	Run                  Run
+	Workflow             WorkflowDefinition
+	Agents               map[string]AgentDefinition
+	Rules                []RuleDefinition
+	Requirements, Design WindowsRoleEvidence
+}
+
+func (f WindowsDesignFacts) currentFlow() (WindowsDesignFlow, error) {
+	r, wf, snapshot := f.Run, f.Workflow, f.Run.WorkflowSnapshot
+	if r.ID == "" || r.WorkflowID != wf.ID || snapshot.ID != wf.ID || snapshot.ProjectID != wf.ProjectID ||
+		snapshot.Version != wf.Version || snapshot.Status != wf.Status || snapshot.Revision != wf.Revision ||
+		snapshot.PublishedRevision != wf.PublishedRevision || !reflect.DeepEqual(snapshot.Nodes, wf.Nodes) ||
+		!reflect.DeepEqual(snapshot.Edges, wf.Edges) {
+		return WindowsDesignFlow{}, errDesignBrief
+	}
+	return CheckWindowsDesignWorkflow(wf, f.Agents)
+}
+
+// CheckRole checks an active invocation against the current catalog. Development
+// must additionally pass CheckDevelopment, which also verifies the upstream work.
+func (f WindowsDesignFacts) CheckRole(task RunnerTask) error {
+	flow, err := f.currentFlow()
+	if err != nil {
+		return err
+	}
+	if f.Run.Status != "running" || f.Run.CancelRequested || f.Run.PauseRequested {
+		return errWindowsRole
+	}
+	return f.checkInvocation(flow, task, "running")
+}
+
+func (f WindowsDesignFacts) checkInvocation(flow WindowsDesignFlow, task RunnerTask, status string) error {
+	ctx, inv, node := f.Run.ExecutionContext, task.Invocation, f.Run.Nodes[task.NodeID]
+	base := ctx.WindowsCodex
+	if inv == nil || inv.WindowsRole == nil || inv.WindowsCodex == nil || base == nil ||
+		node == nil || node.Status != status || node.Error != "" || node.RecoveryState != "" ||
+		node.NodeID != task.NodeID || node.Attempt < 1 || node.Attempt != inv.NodeAttempt ||
+		task.Provider != "codex" || task.RunID != f.Run.ID || task.RunnerID != ctx.ExecutionRunnerID ||
+		!ctx.WorkflowRunnerPinned || ctx.ResponsibleUserID <= 0 || base.OwnerUserID != ctx.ResponsibleUserID ||
+		!base.Identity.Valid() || base.ProjectID != ctx.ProjectID || ctx.ProjectID != f.Workflow.ProjectID ||
+		base.WorkflowID != f.Workflow.ID || base.WorkflowRevision != f.Workflow.Revision ||
+		inv.WindowsRole.RuleVersion != flow.Brief.RuleVersion || inv.WindowsRole.Check(task) != nil {
+		return errWindowsRole
+	}
+	idx := slices.IndexFunc(f.Workflow.Nodes, func(n WorkflowNode) bool { return n.ID == task.NodeID })
+	if idx < 0 {
+		return errWindowsRole
+	}
+	agent := f.Agents[f.Workflow.Nodes[idx].AgentID]
+	// The reviewed login and machine are shared. The agent, model and Gate
+	// are resolved for each node and checked by the invocation fingerprint.
+	want := *base
+	want.NodeID, want.GateResultPath = task.NodeID, inv.GateResultPath
+	want.AgentID, want.AgentVersion, want.AgentPromptHash = agent.ID, agent.Version, ContentHash(agent.Prompt)
+	want.Model, want.Effort = agent.Model, agent.Effort
+	if want != *inv.WindowsCodex {
+		return errWindowsRole
+	}
+
+	// Rebuild against live definitions. A saved role version or common-rule
+	// header alone does not rule out an edit to its text or priority.
+	live := *inv
+	live.Agent = agent
+	relevant := make(map[string]RuleDefinition)
+	for _, rule := range f.Rules {
+		if (rule.ProjectID == ctx.ProjectID || rule.Shared) && (slices.Contains(agent.Rules, rule.ID) ||
+			rule.Global && slices.Contains(rule.WorkflowIDs, f.Workflow.ID)) {
+			if _, duplicate := relevant[rule.ID]; duplicate {
+				return errWindowsRole
+			}
+			relevant[rule.ID] = rule
+		}
+	}
+	live.Assets.Rules = slices.Clone(inv.Assets.Rules)
+	for i, frozen := range inv.Assets.Rules {
+		current, ok := relevant[frozen.ID]
+		if !ok {
+			return errWindowsRole
+		}
+		live.Assets.Rules[i] = current
+		delete(relevant, frozen.ID)
+	}
+	if len(relevant) != 0 {
+		return errWindowsRole
+	}
+	task.Invocation = &live
+	return inv.WindowsRole.Check(task)
+}
+
+func (f WindowsDesignFacts) artifact(nodeID, name string) (Artifact, error) {
+	n := f.Run.Nodes[nodeID]
+	if n == nil || n.Status != "succeeded" || n.Attempt < 1 {
+		return Artifact{}, errDesignEvidence
+	}
+	var found Artifact
+	for _, a := range f.Run.Artifacts {
+		if a.NodeID != nodeID || a.Attempt != n.Attempt {
+			continue
+		}
+		if a.Name == "decision" {
+			return Artifact{}, errDesignEvidence
+		}
+		if a.Name == name {
+			if found.ID != "" || a.ID == "" {
+				return Artifact{}, errDesignEvidence
+			}
+			found = a
+		}
+	}
+	if found.ID == "" {
+		return Artifact{}, errDesignEvidence
+	}
+	return found, nil
+}
+
+// A reworked artifact may have exactly the same bytes as its predecessor.
+// Both the ID and the hash must match the handoff frozen into the invocation.
+func matchesWindowsInputs(inputs []RunnerInputFile, artifacts ...Artifact) bool {
+	if len(inputs) != len(artifacts) {
+		return false
+	}
+	for _, a := range artifacts {
+		if !slices.ContainsFunc(inputs, func(in RunnerInputFile) bool {
+			return in.ArtifactID == a.ID && in.SHA256 == a.SHA256 && !in.Restore &&
+				SafeWorkspaceRelPath(in.Path) && strings.HasPrefix(in.Path, ".agentflow/inputs/") &&
+				strings.HasSuffix(in.Path, "/"+a.Path) && (in.Content == "" || windowsDigest(in.Content) == a.SHA256)
+		}) {
+			return false
+		}
+	}
+	return true
+}
+
+func (f WindowsDesignFacts) verifyResult(flow WindowsDesignFlow, e WindowsRoleEvidence, a Artifact, status string) ([]WindowsCodexSearch, error) {
+	t := e.Task
+	if err := f.checkInvocation(flow, t, status); err != nil {
+		return nil, err
+	}
+	n, inv, out := f.Run.Nodes[t.NodeID], t.Invocation, t.Outputs
+	contract := inv.Agent.ArtifactOutputs[0]
+	var gate GateResult
+	if t.Status != RunnerTaskSuccess || t.ExitCode == nil || *t.ExitCode != 0 || t.Error != "" || out == nil ||
+		t.StartedAt == nil || t.CompletedAt == nil || t.CompletedAt.Before(*t.StartedAt) ||
+		len(out.Files) != 2 || len(out.FileErrors)+len(out.TooLarge) != 0 || out.RecoveryState != "" ||
+		n.GateResult == nil || !n.GateResult.MatchesWindowsCodexResult(t.Result) ||
+		json.Unmarshal([]byte(out.Files[inv.GateResultPath]), &gate) != nil || !gate.MatchesWindowsCodexResult(t.Result) ||
+		a.ID == "" || a.Stale || a.RunID != t.RunID || a.NodeID != t.NodeID || a.Attempt != inv.NodeAttempt ||
+		a.Name != contract.Name || a.Path != contract.Path || a.MediaType != contract.MediaType || a.RepositoryDir != "" ||
+		a.Content == "" || len(a.Content) > MaxInlineRunnerArtifactBytes || int64(len(a.Content)) != a.Size ||
+		windowsDigest(a.Content) != a.SHA256 || out.Files[a.Path] != a.Content || !slices.Contains(out.FreshOutputFiles, a.Path) {
+		return nil, errDesignEvidence
+	}
+	return e.completion(a)
+}
+
+func (e WindowsRoleEvidence) completion(a Artifact) ([]WindowsCodexSearch, error) {
+	role := e.Task.Invocation.WindowsRole
+	var completed bool
+	var exitSeq int64
+	var searches []WindowsCodexSearch
+	for _, record := range e.Events {
+		if record.Type != "observation" {
+			continue
+		}
+		var event struct {
+			Name, Category, Phase, RunID, NodeID, Level string
+			Attributes                                  struct {
+				ExitCode                                                     *int
+				OutputIncomplete                                             bool
+				Role, RoleSHA256, SchemaSHA256, ArtifactSHA256, GateDecision string
+				WebSearch                                                    []WindowsCodexSearch
+			}
+		}
+		if json.Unmarshal([]byte(record.Data), &event) != nil {
+			return nil, errDesignEvidence
+		}
+		if event.Name != "agent.completed" && event.Name != "process.finished" {
+			continue
+		}
+		v := event.Attributes
+		if completed || record.Seq <= exitSeq || event.Phase != "finish" || event.Level == "error" ||
+			event.RunID != "" && event.RunID != a.RunID || event.NodeID != "" && event.NodeID != a.NodeID {
+			return nil, errDesignEvidence
+		}
+		if event.Name == "process.finished" {
+			if exitSeq != 0 || event.Category != "process" || v.ExitCode == nil || *v.ExitCode != 0 || v.OutputIncomplete {
+				return nil, errDesignEvidence
+			}
+			exitSeq = record.Seq
+			continue
+		}
+		if exitSeq == 0 || event.Category != "lifecycle" || v.Role != role.Key || v.RoleSHA256 != role.SHA256 ||
+			v.SchemaSHA256 != windowsDigest(role.Schema) || v.ArtifactSHA256 != a.SHA256 || v.GateDecision != "pass" {
+			return nil, errDesignEvidence
+		}
+		completed, searches = true, v.WebSearch
+	}
+	if !completed {
+		return nil, errDesignEvidence
+	}
+	return searches, nil
+}

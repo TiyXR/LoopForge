@@ -769,6 +769,9 @@ func publicRunnerRepository(repository RunnerRepository) RunnerRepository {
 // credentials are included only when the runtime selects personal credentials
 // and are scrubbed from durable storage when the task finishes.
 type RunnerInvocation struct {
+	// NodeAttempt is the workflow attempt. RunnerTask.Attempt counts leases.
+	NodeAttempt     int                     `json:"nodeAttempt,omitempty"`
+	WindowsRole     *WindowsCodexRole       `json:"windowsRole,omitempty"`
 	WindowsCodex    *WindowsCodexSelection  `json:"windowsCodex,omitempty"`
 	ArchivedFiles   []WorkspaceArtifactFile `json:"archivedFiles,omitempty"`
 	RunID           string                  `json:"runId,omitempty"`

@@ -23,13 +23,29 @@ type WindowsCodexRole struct {
 
 var errWindowsRole = errors.New("Windows Codex 角色、规则、输入或产物契约未冻结或已变化")
 
+var windowsRoleArtifacts = map[string]string{
+	"requirements": "requirement", "design": "design", "development": "change", "review": "review", "test": "test-report",
+}
+
+// WindowsRoleKey resolves the contract independently of deployment-specific
+// role IDs, display names and workflow node IDs.
+func WindowsRoleKey(agent AgentDefinition) string {
+	if len(agent.ArtifactOutputs) == 1 {
+		for key, name := range windowsRoleArtifacts {
+			if agent.ArtifactOutputs[0] == (ArtifactContract{Name: name, Path: name + ".json", Required: true, MediaType: "application/json"}) {
+				return key
+			}
+		}
+	}
+	return ""
+}
+
 // FreezeWindowsCodexRole consumes the engine's resolved bundle, including
 // workflow-wide rules. It does not authorize dispatch or a workspace.
 func FreezeWindowsCodexRole(t RunnerTask, key, ruleVersion, schema string) (WindowsCodexRole, error) {
 	var none WindowsCodexRole
 	inv := t.Invocation
-	name := map[string]string{"requirements": "requirement", "design": "design", "development": "change", "review": "review", "test": "test-report"}[key]
-	if name == "" || inv == nil || inv.WindowsCodex == nil || inv.InvocationID == "" ||
+	if key == "" || inv == nil || inv.WindowsCodex == nil || inv.InvocationID == "" ||
 		t.ID == "" || t.RunID == "" || t.NodeID == "" || t.RunID != inv.RunID || t.NodeID != inv.NodeID ||
 		strings.TrimSpace(t.Prompt) == "" || inv.ResumeSessionID != "" || t.Action != "" || t.Command != "" || len(t.Args) != 0 ||
 		!SafeWorkspaceRelPath(inv.GateResultPath) || !strings.HasPrefix(inv.GateResultPath, ".agentflow/gate-results/") ||
@@ -44,7 +60,7 @@ func FreezeWindowsCodexRole(t RunnerTask, key, ruleVersion, schema string) (Wind
 		ex.ID != "codex" || ex.Kind != "codex" || ex.Protocol != "jsonl" || ex.Binary != "" || len(ex.Args) != 0 ||
 		a.ExecutorID != ex.ID || !s.validModel() || a.Model != s.Model || a.Effort != s.Effort || ex.Model != s.Model || ex.Effort != s.Effort ||
 		a.Loop.Enabled || a.PlatformMCP || a.KnowledgeBase || len(a.Hooks)+len(a.Skills)+len(a.MCPServers)+len(a.Verification)+len(a.Interventions) != 0 ||
-		len(a.ArtifactOutputs) != 1 || a.ArtifactOutputs[0] != (ArtifactContract{Name: name, Path: name + ".json", Required: true, MediaType: "application/json"}) {
+		WindowsRoleKey(a) != key {
 		return none, errWindowsRole
 	}
 	if _, err := hex.DecodeString(ruleVersion); err != nil || len(ruleVersion) != 40 || !strings.Contains(a.Prompt, ruleVersion) {
@@ -85,7 +101,11 @@ func FreezeWindowsCodexRole(t RunnerTask, key, ruleVersion, schema string) (Wind
 	role := WindowsCodexRole{Key: key, RuleVersion: ruleVersion, Schema: schema}
 	// Bind only execution inputs. Editable display names and raw timestamps
 	// do not enter the instructions or their fingerprint.
-	raw, err := json.Marshal([]any{role, t.ID, t.RunID, inv.InvocationID, s, a.Prompt, a.Rules, rules, a.ArtifactOutputs, t.Prompt})
+	inputs := inv.Inputs
+	if len(inputs) == 0 {
+		inputs = nil // Empty inputs are omitted on the wire.
+	}
+	raw, err := json.Marshal([]any{role, t.ID, t.RunID, inv.InvocationID, inv.NodeAttempt, inputs, s, a.Prompt, a.Rules, rules, a.ArtifactOutputs, t.Prompt})
 	if err != nil {
 		return none, errWindowsRole
 	}
