@@ -43,7 +43,21 @@ func TestWindowsRoleCandidate(t *testing.T) {
 			f.Review.Task.Invocation.WindowsCandidateSHA = strings.Repeat("b", 40)
 		}},
 		{"missing command", func(f *domain.WindowsDesignFacts) { f.Test.Task.Outputs.WindowsTest = nil }},
-		{"failing test", func(f *domain.WindowsDesignFacts) { f.Test.Task.Outputs.WindowsTest.ExitCode = 19 }},
+		{"failing test", func(f *domain.WindowsDesignFacts) { *f.Test.Task.Outputs.WindowsTest.ExitCode = 19 }},
+		{"absent exit", func(f *domain.WindowsDesignFacts) { f.Test.Task.Outputs.WindowsTest.ExitCode = nil }},
+		{"previous task", func(f *domain.WindowsDesignFacts) { f.Test.Task.Outputs.WindowsTest.TaskID = "old" }},
+		{"previous checkout", func(f *domain.WindowsDesignFacts) {
+			f.Test.Task.Outputs.WindowsTest.CandidateSHA = strings.Repeat("2", 40)
+		}},
+		{"other configuration", func(f *domain.WindowsDesignFacts) {
+			f.Test.Task.Outputs.WindowsTest.ConfigurationDigest = queueDigest("other")
+		}},
+		{"missing stdout link", func(f *domain.WindowsDesignFacts) {
+			for i := range f.Test.Events {
+				e := &f.Test.Events[i]
+				e.Data = strings.ReplaceAll(e.Data, queueDigest(queueStdout), "other")
+			}
+		}},
 		{"different output", func(f *domain.WindowsDesignFacts) {
 			out := f.Test.Task.Outputs.WindowsTest
 			out.Stdout = strings.ReplaceAll(out.Stdout, "2", "3")

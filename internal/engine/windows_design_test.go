@@ -27,6 +27,9 @@ type windowsDesignCase struct {
 }
 
 func designCase(t *testing.T, requirement, design string) *windowsDesignCase {
+	return designCaseWithConfig(t, requirement, design, "")
+}
+func designCaseWithConfig(t *testing.T, requirement, design, config string) *windowsDesignCase {
 	t.Helper()
 	wf := domain.WorkflowDefinition{ID: "flow", Version: 1, Revision: 7, PublishedRevision: 7, Status: "published", ProjectID: "project", SandboxProfileID: "profile"}
 	machine := domain.WindowsCodexSelection{Model: "gpt-6.3-astra", Effort: "high", RunnerVersion: domain.RunnerVersionWindowsRoles, ProjectID: wf.ProjectID, WorkflowID: wf.ID, WorkflowRevision: wf.Revision, OwnerUserID: 42, RunnerID: "runner",
@@ -49,6 +52,9 @@ func designCase(t *testing.T, requirement, design string) *windowsDesignCase {
 		f.Run.Nodes[node.ID] = &domain.NodeRun{NodeID: node.ID, Status: "pending"}
 	}
 	wf.Nodes[0].NodePrompt = `{"taskBranch":"codex/reader","ruleId":"policy","ruleSha256":"ebe111ba53d67de7be56fd0e74251e45639ddf189387a62c161e5f4751f93c16",` + designTestGoal + `,` + designTestScope + `}`
+	if config != "" {
+		wf.Nodes[0].NodePrompt = strings.Replace(wf.Nodes[0].NodePrompt, "{", fmt.Sprintf(`{"configuration":%q,`, config), 1)
+	}
 	wf.Nodes[1].DefaultTarget = "n3"
 	wf.Nodes[3].JoinRule = "none_failed_min_one_success"
 	wf.Edges = []domain.WorkflowEdge{
@@ -142,10 +148,14 @@ func TestWindowsDesignNativeRouting(t *testing.T) {
 	for _, value := range []string{"implement", "reuse", "configure"} {
 		t.Run(value, func(t *testing.T) {
 			raw := strings.Replace(designTestOutput, `"implement"`, `"`+value+`"`, 1)
-			if value == "reuse" {
+			if value != "implement" {
 				raw = strings.Replace(raw, `["core/reader.go"]`, "[]", 1)
 			}
-			f := designCase(t, designTestRequirement, raw)
+			config := ""
+			if value == "configure" {
+				config = "tab"
+			}
+			f := designCaseWithConfig(t, designTestRequirement, raw, config)
 			node := f.Run.Nodes["n1"]
 			node.Status = "running"
 			artifact := f.Run.Artifacts[1]
@@ -219,5 +229,22 @@ func TestWindowsDesignRoleRoundTrip(t *testing.T) {
 	inv.Inputs[1].ArtifactID = "different-attempt"
 	if inv.WindowsRole.Check(dev) == nil {
 		t.Fatal("artifact ID was not frozen")
+	}
+}
+
+func TestWindowsDesignConfigurationScope(t *testing.T) {
+	for _, c := range []struct {
+		decision, config string
+		files            bool
+	}{{"configure", "", false}, {"reuse", "tab", false}, {"configure", "tab", true}} {
+		raw := strings.Replace(designTestOutput, `"implement"`, `"`+c.decision+`"`, 1)
+		if !c.files {
+			raw = strings.Replace(raw, `["core/reader.go"]`, "[]", 1)
+		}
+		f := designCaseWithConfig(t, designTestRequirement, raw, c.config)
+		f.Run.Nodes["n1"].Status = "running"
+		if _, err := f.CheckDesignResult(f.Run.Artifacts[1]); err == nil {
+			t.Fatal("accepted inconsistent configuration before routing")
+		}
 	}
 }

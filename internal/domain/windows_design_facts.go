@@ -242,7 +242,7 @@ func (e WindowsRoleEvidence) completion(a Artifact) ([]WindowsCodexSearch, error
 			Name, Category, Phase, RunID, NodeID, Level string
 			Timestamp                                   time.Time
 			Attributes                                  struct {
-				WindowsStage                                                 string
+				WindowsStage, TestSHA256                                     string
 				PID                                                          int
 				ExitCode                                                     *int
 				OutputIncomplete                                             bool
@@ -274,6 +274,9 @@ func (e WindowsRoleEvidence) completion(a Artifact) ([]WindowsCodexSearch, error
 			} else {
 				if event.Name != "process.finished" || event.Phase != "finish" || v.PID != pid || v.ExitCode == nil || *v.ExitCode != 0 || v.OutputIncomplete || event.Timestamp.Before(started) {
 					return nil, errDesignEvidence
+				}
+				if v.WindowsStage == "test" && (e.Task.Outputs.WindowsTest == nil || v.TestSHA256 == "" || v.TestSHA256 != e.Task.Outputs.WindowsTest.SHA256) {
+					return nil, errWindowsTest
 				}
 				ended = event.Timestamp
 			}

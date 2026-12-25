@@ -23,17 +23,20 @@ type WindowsCandidate struct {
 // WindowsTestExecution is the bounded result of the local, owner-selected
 // entry point. It is independent of the test agent's interpretation.
 type WindowsTestExecution struct {
-	Command  string `json:"command"`
-	Stdout   string `json:"stdout"`
-	SHA256   string `json:"sha256"`
-	ExitCode int    `json:"exitCode"`
+	TaskID              string `json:"taskId"`
+	CandidateSHA        string `json:"candidateSha"`
+	ConfigurationDigest string `json:"configurationDigest,omitempty"`
+	Command             string `json:"command"`
+	Stdout              string `json:"stdout"`
+	SHA256              string `json:"sha256"`
+	ExitCode            *int   `json:"exitCode"`
 }
 
 type windowsTestCase struct{ AcceptanceID, Expected, Actual, Status string }
 
 func (t WindowsTestExecution) passedCases(ids []string) ([]windowsTestCase, error) {
 	var result struct{ Cases []windowsTestCase }
-	if t.ExitCode != 0 || t.Command != "python -I -S -B test-entry" || len(t.Stdout) > MaxInlineRunnerArtifactBytes ||
+	if t.ExitCode == nil || *t.ExitCode != 0 || t.Command != "python -I -S -B test-entry" || len(t.Stdout) > MaxInlineRunnerArtifactBytes ||
 		windowsDigest(t.Stdout) != t.SHA256 || len(ids) == 0 || !decodeWindowsDocument(t.Stdout, &result) || len(result.Cases) != len(ids) {
 		return nil, errWindowsTest
 	}

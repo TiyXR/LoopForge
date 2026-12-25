@@ -53,13 +53,20 @@ func checkWindowsTest(b WindowsDesignBrief, t RunnerTask, raw string) error {
 		return errWindowsTest
 	}
 	ran := t.Outputs.WindowsTest
+	config := ""
+	if b.Configuration != "" {
+		config = windowsDigest(b.Configuration)
+	}
+	if ran.TaskID != t.ID || ran.CandidateSHA != t.Invocation.WindowsCandidateSHA || ran.ConfigurationDigest != config {
+		return errWindowsTest
+	}
 	cases, err := ran.passedCases(b.AcceptanceIDs)
 	if err != nil || len(cases) != len(result.Cases) {
 		return errWindowsTest
 	}
 	var seen []string
 	for _, c := range result.Cases {
-		if c.ExitCode == nil || *c.ExitCode != ran.ExitCode || c.CommandOrJob != ran.Command ||
+		if c.ExitCode == nil || *c.ExitCode != *ran.ExitCode || c.CommandOrJob != ran.Command ||
 			string(c.Counterexample) != "null" || !slices.Contains(cases, c.windowsTestCase) {
 			return errWindowsTest
 		}

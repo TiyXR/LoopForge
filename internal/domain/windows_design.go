@@ -150,7 +150,7 @@ func (b WindowsDesignBrief) valid() bool {
 	_, ruleErr := hex.DecodeString(b.RuleVersion)
 	_, digestErr := hex.DecodeString(b.RuleSHA256)
 	if len(b.RuleSHA256) != 64 || digestErr != nil || !nonblank(b.RuleID, b.RequirementID, b.Repository, b.Service, b.Goal) || b.Revision < 1 ||
-		!strings.HasPrefix(b.TaskBranch, "codex/") || !ValidNewWorkBranchName(b.TaskBranch) || b.Repository != strings.TrimSpace(b.Repository) ||
+		b.Configuration != "" && strings.TrimSpace(b.Configuration) == "" || !strings.HasPrefix(b.TaskBranch, "codex/") || !ValidNewWorkBranchName(b.TaskBranch) || b.Repository != strings.TrimSpace(b.Repository) ||
 		len(b.BaselineSHA) != 40 || shaErr != nil || len(b.RuleVersion) != 40 || ruleErr != nil ||
 		len(b.AcceptanceIDs) == 0 || !uniqueList(b.AcceptanceIDs) || !uniqueList(b.AllowedFiles) ||
 		!uniqueList(b.Dependencies) || !uniqueList(b.RemoveDependencies) {

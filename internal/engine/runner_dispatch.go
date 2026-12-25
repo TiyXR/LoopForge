@@ -372,6 +372,9 @@ func (e *Engine) dispatchRunnerTask(ctx context.Context, runnerID string, run do
 	if err := e.repo.QueueRunnerTaskAtLease(task, e.instanceID, generation); err != nil {
 		return "", err
 	}
+	if roles && sink != nil && len(invocation.Inputs) > 0 {
+		sink(domain.TelemetryEvent{Category: "artifact", Name: "artifact.inputs.resolved", Phase: "finish", Message: fmt.Sprintf("已为本次 Windows 角色任务选择 %d 个上游产物", len(invocation.Inputs)), Attributes: map[string]any{"taskId": task.ID, "inputs": invocation.Inputs}})
+	}
 	e.notifyRunnerDispatch(ex.Kind)
 	if sink != nil {
 		sink(domain.TelemetryEvent{

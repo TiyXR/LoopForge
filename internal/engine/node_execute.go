@@ -813,7 +813,9 @@ func (e *Engine) executeNode(ctx context.Context, runID string, wf domain.Workfl
 	if runnerFound && runner.SupportsReportedOutputs() {
 		var inputs []domain.RunnerInputFile
 		var staleInputs []string
-		artifactContext, inputs, staleInputs = runnerArtifactInputs(wf, node, current, runner.SupportsArtifactTransfer())
+		if s := current.ExecutionContext.WindowsCodex; s == nil || s.RoleSetSHA256 == "" {
+			artifactContext, inputs, staleInputs = runnerArtifactInputs(wf, node, current, runner.SupportsArtifactTransfer())
+		}
 		issueAssetCtx, issueAssetFiles := runnerIssueAssetInputs(issueAssets, runner.SupportsArtifactTransfer())
 		artifactContext = joinArtifactContexts(artifactContext, issueAssetCtx)
 		inputs = append(inputs, issueAssetFiles...)

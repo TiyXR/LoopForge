@@ -160,7 +160,11 @@ func (q *windowsQueue) complete(node, body string) {
 	}
 	for i, stage := range stages {
 		emit("process", "process.started", "start", map[string]any{"windowsStage": stage, "pid": i + 21})
-		emit("process", "process.finished", "finish", map[string]any{"windowsStage": stage, "pid": i + 21, "exitCode": 0})
+		finish := map[string]any{"windowsStage": stage, "pid": i + 21, "exitCode": 0}
+		if stage == "test" {
+			finish["testSHA256"] = queueDigest(queueStdout)
+		}
+		emit("process", "process.finished", "finish", finish)
 	}
 	role := inv.WindowsRole
 	attrs := map[string]any{"role": role.Key, "roleSHA256": role.SHA256, "schemaSHA256": queueDigest(role.Schema), "artifactSHA256": art.SHA256, "gateDecision": "pass"}
@@ -178,7 +182,7 @@ func (q *windowsQueue) complete(node, body string) {
 	case "change":
 		outputs.WindowsCandidate = &domain.WindowsCandidate{TaskID: task.ID, Branch: inv.WindowsCodex.TaskBranch, BaselineSHA: inv.WindowsCodex.BaselineSHA, ParentSHA: inv.WindowsCandidateSHA, SHA: queueCandidate, TreeSHA: strings.Repeat("d", 40), Files: []string{"reader.go"}, ArtifactSHA256: art.SHA256}
 	case "test-report":
-		outputs.WindowsTest = &domain.WindowsTestExecution{Command: "python -I -S -B test-entry", Stdout: queueStdout, SHA256: queueDigest(queueStdout)}
+		outputs.WindowsTest = &domain.WindowsTestExecution{TaskID: task.ID, CandidateSHA: inv.WindowsCandidateSHA, ExitCode: new(int), Command: "python -I -S -B test-entry", Stdout: queueStdout, SHA256: queueDigest(queueStdout)}
 	}
 	q.check(q.CompleteRunnerTask(task.ID, "pc", domain.RunnerTaskSuccess, new(int), "ready", "", nil, outputs, now))
 	n := q.run.Nodes[node]
@@ -248,6 +252,11 @@ func TestWindowsRoleQueueRechecks(t *testing.T) {
 		"rule-priority": func(q *windowsQueue) {
 			q.rule.Priority++
 			q.check(q.PutRule(q.rule))
+		},
+		"same-id-repository-change": func(q *windowsQueue) {
+			r, _ := q.Repository("repo")
+			r.CloneURL = "https://example.invalid/other.git"
+			q.check(q.PutRepository(r))
 		},
 		"repository-moved": func(q *windowsQueue) {
 			q.check(q.PutProject(domain.Project{ID: "elsewhere", Name: "Elsewhere", OwnerID: 1}))

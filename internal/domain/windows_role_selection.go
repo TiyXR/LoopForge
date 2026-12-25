@@ -102,8 +102,10 @@ func (f WindowsDesignFacts) roleSelection(flow WindowsDesignFlow, machine Window
 	// Use the published nodes, never a Run's incremented retry limits. Stable
 	// role order also makes the summary independent of the designer layout.
 	ordered := [...]string{flow.Requirements, flow.Design, flow.Development, flow.Review, flow.Test}
+	// Bind the registered target without serializing its address or local path into the run.
+	target := PublicRepository(repo)
 	inputs := []any{wf.ID, wf.ProjectID, wf.Version, wf.Revision, wf.SandboxProfileID, wf.Nodes, wf.Edges,
-		defaultBranch, common.ID, common.Priority, common.Content}
+		defaultBranch, target.Provider, target.GongfengProjectID, target.CloneURL, target.WebURL, target.LocalPath, common.ID, common.Priority, common.Content}
 	for i, id := range ordered {
 		idx := slices.IndexFunc(wf.Nodes, func(n WorkflowNode) bool { return n.ID == id })
 		n := wf.Nodes[idx]

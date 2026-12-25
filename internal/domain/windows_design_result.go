@@ -117,7 +117,7 @@ func (f WindowsDesignFacts) checkResult(flow WindowsDesignFlow, a Artifact, stat
 			return none, errDesignScope
 		}
 	case "configure", "reuse":
-		if len(d.Dependencies)+len(d.RemoveDependencies) != 0 || d.Decision == "reuse" && len(d.AllowedFiles) != 0 {
+		if len(d.Dependencies)+len(d.RemoveDependencies)+len(d.AllowedFiles) != 0 || (d.Decision == "configure") != (b.Configuration != "") {
 			return none, errDesignScope
 		}
 	default:

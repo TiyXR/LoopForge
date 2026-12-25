@@ -164,6 +164,19 @@ func TestWindowsRolesStartRefusals(t *testing.T) {
 	if _, err := f.e.StartWithRepositories(t.Context(), wf.ID, "", nil, domain.TelemetryContext{ProjectID: wf.ProjectID, ResponsibleUserID: f.user.ID, WindowsCodex: &s}); err == nil {
 		t.Fatal("a background dispatch used the owner's selection")
 	}
+	source, _ := f.s.Repository(s.RepositoryID)
+	changed := source
+	changed.CloneURL = "https://example.invalid/different.git"
+	if err := f.s.PutRepository(changed); err != nil {
+		t.Fatal(err)
+	}
+	reject("repository retargeted", f)
+	if err := f.s.PutRepository(source); err != nil {
+		t.Fatal(err)
+	}
+	if windowsRolePreflight(t, f, wf) != s {
+		t.Fatal("registration restoration changed selection")
+	}
 	member := f
 	member.user, _ = f.s.User(602)
 	reject("other member", member)

@@ -82,8 +82,7 @@ func (f WindowsDesignFacts) roleInput(flow WindowsDesignFlow, id string) (Window
 		in.Artifacts = append(in.Artifacts, change)
 	} else {
 		dev := f.Run.Nodes[flow.Development]
-		if dev == nil || dev.Status != "skipped" || f.Development.Task.ID != "" || f.PreviousCandidateSHA != "" ||
-			(d.Decision == "configure") != (flow.Brief.Configuration != "") {
+		if dev == nil || dev.Status != "skipped" || f.Development.Task.ID != "" || f.PreviousCandidateSHA != "" {
 			return none, errWindowsCandidate
 		}
 	}
