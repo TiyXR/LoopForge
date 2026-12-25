@@ -218,6 +218,18 @@ func cursorCatalogModels() []executorModelInfo {
 // signed-in editor's model lists substituted where available.
 func (h *catalogHandlers) executorModels(c *gin.Context) {
 	c.Header("Cache-Control", "private, no-store")
+	projectID := strings.TrimSpace(c.Query("projectId"))
+	if id := strings.TrimSpace(c.Query("runnerId")); id != "" {
+		if r, ok := h.repo.Runner(id); ok && r.IsWindows() {
+			user, signedIn := h.requestUser(c.Request, true)
+			if !signedIn || projectID == "" || !h.repo.CanUseRunner(r, projectID, user.ID) {
+				c.JSON(http.StatusForbidden, gin.H{"error": "请使用本人共享到当前项目的 Windows 机器"})
+				return
+			}
+			c.JSON(http.StatusOK, windowsExecutorModels(r))
+			return
+		}
+	}
 	if c.Query("builtin") == "1" {
 		c.JSON(http.StatusOK, executorModelCatalogs("", loadAssistantModels("", "")))
 		return
@@ -234,7 +246,6 @@ func (h *catalogHandlers) executorModels(c *gin.Context) {
 	// A project SOP runs on the caller's project default machine, so the
 	// picker resolves credentials against the same machine.
 	// Without a default machine the run goes to the cloud pool, if any.
-	projectID := strings.TrimSpace(c.Query("projectId"))
 	hasCredential := engine.ExecutorCredentials(h.repo, user.ID, projectID)
 	if h.engine != nil {
 		hasCredential = h.engine.ExecutorCredentials(user.ID, projectID)
@@ -293,4 +304,19 @@ func (h *catalogHandlers) executorModels(c *gin.Context) {
 		}
 	}
 	c.JSON(http.StatusOK, catalogs)
+}
+
+// No defaults, personal credentials, built-in catalogs or editable options.
+func windowsExecutorModels(r domain.Runner) map[string]executorModelCatalog {
+	catalog := r.WindowsCatalog()
+	out := executorModelCatalog{Source: "windows_login", Models: []executorModelInfo{}, Efforts: []executorEffortOption{}}
+	out.Configured = catalog.Valid()
+	out.RunnerDisabled = !out.Configured
+	if out.Configured {
+		for _, m := range catalog.Models {
+			out.Models = append(out.Models, executorModelInfo{ID: m.ID, Name: m.ID,
+				Family: assistantModelFamily(m.ID, "codex"), Efforts: effortOptions(*m.DiscoveredReasoningEfforts)})
+		}
+	}
+	return map[string]executorModelCatalog{"codex": out}
 }

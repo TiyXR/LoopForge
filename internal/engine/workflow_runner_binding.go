@@ -71,28 +71,29 @@ func (e *Engine) walkWorkflowGraph(wf domain.WorkflowDefinition, projectID strin
 	return visit(wf, 0)
 }
 
-// nodeRunnerBinding returns the machine a step binds. A node override takes
-// precedence over its role; bindings only count inside their own project.
-func nodeRunnerBinding(wf domain.WorkflowDefinition, node domain.WorkflowNode, projectID string, view graphView) string {
-	var runnerID string
-	if wf.ProjectID == projectID {
-		runnerID = strings.TrimSpace(node.ExecutionRunnerID)
-	}
-	if runnerID == "" && node.Type == "agent" {
-		if role, ok := view.roles(wf, node.AgentID); ok && role.ProjectID == projectID {
-			runnerID = strings.TrimSpace(role.ExecutionRunnerID)
-		}
-	}
-	return runnerID
-}
-
-// The parent and any nested LOOPs share one checkout, so all bindings in the
-// graph must agree.
-func (e *Engine) workflowRunnerBinding(wf domain.WorkflowDefinition, projectID string) (workflowRunnerBinding, error) {
+// A requirement can override a step and a step can override a role, but a
+// Windows machine binds a local identity. Never move it onto another runner.
+func (e *Engine) workflowRunnerBinding(wf domain.WorkflowDefinition, projectID, issueRunner string) (workflowRunnerBinding, error) {
 	view := e.storedGraph()
 	var binding workflowRunnerBinding
 	err := e.walkWorkflowGraph(wf, projectID, view, func(wf domain.WorkflowDefinition, node domain.WorkflowNode) error {
-		runnerID := nodeRunnerBinding(wf, node, projectID, view)
+		var stepID, roleID string
+		if wf.ProjectID == projectID {
+			stepID = strings.TrimSpace(node.ExecutionRunnerID)
+		}
+		if node.Type == "agent" {
+			if role, ok := view.roles(wf, node.AgentID); ok && role.ProjectID == projectID {
+				roleID = strings.TrimSpace(role.ExecutionRunnerID)
+			}
+		}
+		runnerID := cmp.Or(issueRunner, stepID, roleID)
+		for _, id := range []string{stepID, roleID} {
+			if id != "" && id != runnerID {
+				if original, ok := e.repo.Runner(id); ok && original.IsWindows() {
+					return apperr.New(apperr.Conflict, "Windows 角色或节点绑定的本机登录不可由其他执行机器覆盖")
+				}
+			}
+		}
 		if runnerID == "" {
 			return nil
 		}
@@ -128,7 +129,7 @@ func (e *Engine) ValidateWorkflowRunnerBinding(wf domain.WorkflowDefinition) err
 	if attached, err := domain.AttachPreviewBuild(wf); err == nil {
 		wf = attached
 	}
-	binding, err := e.workflowRunnerBinding(wf, projectID)
+	binding, err := e.workflowRunnerBinding(wf, projectID, "")
 	if err != nil || binding.runnerID == "" {
 		return err
 	}
@@ -187,7 +188,16 @@ func (e *Engine) ValidateRoleRunnerBinding(role domain.AgentDefinition) error {
 		return nil
 	}
 	runner, ok := e.repo.Runner(strings.TrimSpace(role.ExecutionRunnerID))
-	if !ok || len(runner.Runtimes) == 0 {
+	if !ok || !runner.IsWindows() && len(runner.Runtimes) == 0 {
+		return nil
+	}
+	if runner.IsWindows() {
+		catalog := runner.WindowsCatalog()
+		if role.ExecutorID != "codex" || role.Shared || !catalog.Matches(domain.WindowsCodexSelection{
+			Identity: catalog.Identity, CLIVersion: catalog.Version, Model: role.Model, Effort: role.Effort,
+		}) {
+			return apperr.New(apperr.Conflict, "Windows 角色必须为项目私有，并明确指定本机实测的 Codex 模型和推理等级")
+		}
 		return nil
 	}
 	node := domain.WorkflowNode{Type: "agent", AgentID: role.ID}
@@ -210,10 +220,13 @@ func (e *Engine) applyWorkflowRunnerBinding(wf domain.WorkflowDefinition, execut
 		return nil
 	}
 	runnerID, source := strings.TrimSpace(execution.IssueRunnerID), "需求指定的执行机器"
+	binding, err := e.workflowRunnerBinding(wf, projectID, runnerID)
+	if err != nil {
+		return err
+	}
 	if runnerID == "" {
-		binding, err := e.workflowRunnerBinding(wf, projectID)
-		if err != nil || binding.runnerID == "" {
-			return err
+		if binding.runnerID == "" {
+			return nil
 		}
 		runnerID, source = binding.runnerID, "「"+binding.step+"」绑定的执行机器"
 	}

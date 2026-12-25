@@ -11,6 +11,7 @@ import (
 	"unsafe"
 
 	"agentflow/internal/domain"
+	"agentflow/internal/runtime"
 	"golang.org/x/sys/windows"
 )
 
@@ -22,9 +23,17 @@ func TestWindowsCodexRuntimeLifecycle(t *testing.T) {
 		t.Skip("requires local Windows MXC verification")
 	}
 	t.Setenv("AGENTFLOW_SESSION_SECRET", "synthetic-session-for-runner-test")
+	t.Setenv("CODEX_HOME", t.TempDir())
 	server, store, engine := newDaemonTestServer(t)
 	user, _ := store.User(1)
 	root := filepath.Join(t.TempDir(), "原生 任务")
+	file := filepath.Join(root, domain.WindowsCodexMaterialPath)
+	if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, []byte("synthetic"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	d, err := New(Config{ServerURL: server.URL, Name: "runtime", BootstrapToken: windowsBindCode(t, server, user), DefaultWorkspaceRoot: root, StatePath: filepath.Join(root, "state.json")})
 	if err != nil {
 		t.Fatal(err)
@@ -42,6 +51,7 @@ func TestWindowsCodexRuntimeLifecycle(t *testing.T) {
 	d.runtimes[0].WindowsIdentity = domain.WindowsCodexIdentity{AccountAlias: "111111111111111111111111", WorkspaceAlias: "222222222222222222222222"}
 	d.runtimes[0].Status = domain.RuntimeStatusOnline
 	d.runtimes[0].Capabilities = []string{domain.RuntimeCapabilityWindowsCodex}
+	verified := d.runtimes[0]
 	controlDone := make(chan struct{})
 	go func() { defer close(controlDone); d.controlLoop(ctx) }()
 	defer func() { cancel(); <-controlDone }()
@@ -49,6 +59,9 @@ func TestWindowsCodexRuntimeLifecycle(t *testing.T) {
 
 	for _, mode := range []string{"read", "locked", "cancel"} {
 		t.Run(mode, func(t *testing.T) {
+			d.mu.Lock()
+			d.runtimes[0] = verified
+			d.mu.Unlock()
 			task := boundWindowsTask(d.runnerID(), mode)
 			if err := store.PutRun(domain.Run{ID: task.RunID, Status: "running", Nodes: map[string]*domain.NodeRun{task.NodeID: {NodeID: task.NodeID, Status: "running"}}}); err != nil {
 				t.Fatal(err)
@@ -131,7 +144,7 @@ func TestWindowsCodexRuntimeLifecycle(t *testing.T) {
 			}
 			switch mode {
 			case "read":
-				if exit != 0 || final.Status != domain.RunnerTaskFailed || final.Error != domain.WindowsCodexUnavailable {
+				if exit != 0 || final.Status != domain.RunnerTaskFailed || !strings.Contains(final.Error, "ChatGPT") {
 					t.Fatalf("probe must stop before login; status=%s exit=%d", final.Status, exit)
 				}
 			case "locked":
@@ -175,15 +188,20 @@ func boundWindowsTask(runnerID, runID string) domain.RunnerTask {
 	const gate = ".agentflow/gate-results/read/attempt-1.json"
 	selected := &domain.WindowsCodexSelection{RunnerID: runnerID, OwnerUserID: 1, ProjectID: "fixture", NodeID: "read", AgentID: "reader", AgentVersion: 1, CLIVersion: "0.179.0", Model: "synthetic", Effort: "high", GateResultPath: gate}
 	selected.Identity = domain.WindowsCodexIdentity{AccountAlias: "111111111111111111111111", WorkspaceAlias: "222222222222222222222222"}
+	const prompt = "Read 材料 A/库存.txt and call submit_gate_result"
+	selected.MaterialPath, selected.MaterialSHA256 = domain.WindowsCodexMaterialPath, runtime.WorkspaceContentSHA("synthetic")
+	selected.RunnerVersion, selected.AuthMode = domain.RunnerVersionWindowsCodex, domain.RuntimeAuthLocal
+	selected.WorkflowID, selected.WorkflowRevision, selected.SandboxProfileID = "wf", 1, "native"
+	selected.AgentPromptHash = domain.ContentHash(prompt)
 	until := time.Now().Add(time.Minute)
 	return domain.RunnerTask{
-		ID: "rt-" + runID, RunnerID: runnerID, RunID: runID, NodeID: "read", Provider: "codex", Prompt: "synthetic fixture",
+		ID: "rt-" + runID, RunnerID: runnerID, RunID: runID, NodeID: "read", Provider: "codex", Prompt: prompt,
 		Workspace: "runs/" + runID + "/workspace", Status: domain.RunnerTaskLeased, LeaseOwner: runnerID, LeaseUntil: &until, Attempt: 1, MaxAttempts: 1,
-		Sandbox: &domain.RunnerSandboxSpec{Profile: domain.SandboxProfile{ID: "native", Driver: domain.SandboxDriverNative}},
+		Sandbox: &domain.RunnerSandboxSpec{Profile: domain.SandboxProfile{ID: "native", ProjectID: "fixture", Driver: domain.SandboxDriverNative}},
 		Invocation: &domain.RunnerInvocation{
 			WindowsCodex: selected, RunID: runID, NodeID: "read", InvocationID: "invocation", CredentialSource: domain.RuntimeAuthLocal,
 			Executor:       domain.ExecutorDefinition{ID: "codex", Kind: "codex", Protocol: "jsonl", Model: selected.Model, Effort: selected.Effort},
-			Agent:          domain.AgentDefinition{ID: "reader", Version: 1, ExecutorID: "codex", Model: selected.Model, Effort: selected.Effort},
+			Agent:          domain.AgentDefinition{ID: "reader", Version: 1, ProjectID: "fixture", ExecutionRunnerID: runnerID, Prompt: prompt, ExecutorID: "codex", Model: selected.Model, Effort: selected.Effort},
 			DisableBrowser: true, ReportOutputs: true, GateResultPath: gate, OutputFiles: []string{gate},
 		},
 	}

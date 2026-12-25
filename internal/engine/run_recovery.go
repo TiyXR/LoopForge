@@ -419,6 +419,15 @@ func (e *Engine) claimResumption(run domain.Run) (context.Context, bool) {
 	// A runner renews its own lease. Even a parked node with no previous
 	// owner can still have a remote process stopping in its workspace.
 	waiting, err := e.stopInterruptedRunnerTasks(run)
+	if s := run.ExecutionContext.WindowsCodex; !waiting && err == nil && s != nil {
+		// A worker's first lease of an API-created run also enters here.
+		// Only an untouched pending node can start for the first time.
+		n := run.Nodes[s.NodeID]
+		if n == nil || n.Status != "pending" || n.Attempt != 0 || !n.StartedAt.IsZero() {
+			e.settleOrphan(runID, "Windows 只读运行中断，禁止自动补跑，请先核对原任务")
+			waiting = true
+		}
+	}
 	if err != nil {
 		log.Printf("stop interrupted runner tasks for %s: %v", runID, err)
 	}

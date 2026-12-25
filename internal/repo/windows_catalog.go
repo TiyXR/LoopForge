@@ -80,7 +80,7 @@ func (r *RunnersRepo) FinishWindowsCatalogProbe(id string, ownerID int64, revisi
 		if revision == "" || revision != inv.Probe || runner.OwnerUserID != ownerID || !runner.CanProbeWindowsCodex() {
 			return ErrRunnerNotFound
 		}
-		if !catalog.Valid() || inv.WindowsCatalogReady() && inv.WindowsIdentity != catalog.Identity {
+		if !catalog.Valid() || inv.WindowsCodexReady() && inv.WindowsIdentity != catalog.Identity {
 			catalog = domain.WindowsCodexCatalog{}
 			rejected = true
 		}
@@ -115,7 +115,7 @@ func reconcileWindowsInventory(row runnerRow, next []domain.RunnerRuntime, value
 			if _, heartbeat := values["last_seen_at"]; heartbeat {
 				next[0].Status = domain.RuntimeStatusDisabled
 			}
-		} else if old.WindowsCatalogReady() && rt.WindowsCatalogReady() && old.WindowsIdentity == rt.WindowsIdentity && old.WindowsCodexReady() == rt.WindowsCodexReady() ||
+		} else if old.WindowsCodexReady() && rt.WindowsCodexReady() && old.WindowsIdentity == rt.WindowsIdentity ||
 			old.Status == domain.RuntimeStatusOffline && old.Probe != "" {
 			delete(values, "runtimes")
 			return

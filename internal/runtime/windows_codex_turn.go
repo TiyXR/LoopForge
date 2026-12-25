@@ -14,7 +14,7 @@ import (
 // Only fixed errors may cross the runner connection, never native paths,
 // grant/issuer diagnostics or CLI output.
 func WindowsCodexError(err error) string {
-	for _, known := range []error{errWindowsLogin, errWindowsProvider, errWindowsIdentity, errWindowsModels, errWindowsEvents, errWindowsRerouted, errWindowsRead, errWindowsGate, errWindowsUsage, errWindowsModel, errWindowsMaterial} {
+	for _, known := range []error{errWindowsLogin, errWindowsProvider, errWindowsIdentity, errWindowsModels, ErrWindowsEventDelivery, errWindowsEvents, errWindowsRerouted, errWindowsRead, errWindowsGate, errWindowsUsage, errWindowsModel, errWindowsMaterial} {
 		if errors.Is(err, known) || err != nil && err.Error() == known.Error() {
 			return known.Error()
 		}
@@ -22,16 +22,46 @@ func WindowsCodexError(err error) string {
 	return "Windows Codex CLI 或 MXC 只读沙箱检查失败"
 }
 
-func (s *WindowsCodex) material() (string, error) {
-	path := s.selection.MaterialPath
-	if !domain.SafeWorkspaceRelPath(path) || !filepath.IsLocal(path) || s.selection.MaterialSHA256 == "" {
+// Stage just the approved material. The source and the private login
+// directory are outside the one-shot MXC workspace.
+func (s *WindowsCodex) stageMaterial(base string, selection domain.WindowsCodexSelection) error {
+	s.selection = selection
+	text, err := windowsMaterial(base, selection)
+	if err != nil {
+		return err
+	}
+	rel := filepath.FromSlash(selection.MaterialPath)
+	if err := os.Mkdir(filepath.Join(s.workspace, filepath.Dir(rel)), 0700); err != nil {
+		return errWindowsMaterial
+	}
+	if digest, err := WriteWorkspaceFile(s.workspace, rel, text, "missing"); err != nil || digest != selection.MaterialSHA256 {
+		return errWindowsMaterial
+	}
+	return nil
+}
+
+func windowsMaterial(base string, selection domain.WindowsCodexSelection) (string, error) {
+	if !selection.ValidMaterial() {
 		return "", errWindowsMaterial
 	}
-	raw, err := readWorkspaceFile(s.workspace, filepath.Join(s.workspace, filepath.FromSlash(path)))
-	if err != nil || strings.TrimSpace(string(raw)) == "" || WorkspaceContentSHA(string(raw)) != s.selection.MaterialSHA256 {
+	root, rel, err := openWorkspacePath(base, filepath.Join(base, filepath.FromSlash(selection.MaterialPath)))
+	if err != nil {
+		return "", errWindowsMaterial
+	}
+	defer root.Close()
+	info, err := root.Stat(rel)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > 1<<20 {
+		return "", errWindowsMaterial
+	}
+	raw, err := root.ReadFile(rel)
+	if err != nil || strings.TrimSpace(string(raw)) == "" || WorkspaceContentSHA(string(raw)) != selection.MaterialSHA256 {
 		return "", errWindowsMaterial
 	}
 	return string(raw), nil
+}
+
+func (s *WindowsCodex) material() (string, error) {
+	return windowsMaterial(s.workspace, s.selection)
 }
 
 // This is deliberately a managed-only path. Do not fall back to copying

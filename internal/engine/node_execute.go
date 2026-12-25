@@ -1045,6 +1045,11 @@ func (e *Engine) executeNode(ctx context.Context, runID string, wf domain.Workfl
 			}
 		}
 		agent = applyReplayAgent(e.repo, agent, current)
+		if s := current.ExecutionContext.WindowsCodex; s != nil {
+			if err = s.CheckRole(agent); err != nil {
+				break
+			}
+		}
 		if wf.Generic || (wf.ID == BaselineAlignWorkflowID && agent.ID == BaselineAlignAgentID) {
 			agent = agent.LocalizedTemplateRole(locale.Language(current.ExecutionContext.Language))
 		}
@@ -1100,40 +1105,47 @@ func (e *Engine) executeNode(ctx context.Context, runID string, wf domain.Workfl
 				}
 			}
 			invocationID := fmt.Sprintf("%s-%d-%d", nodeControlKey(current, node.ID), attempt, invocationSeq)
-			rendered := applyPromptPlaceholders(e.repo, wf, effectiveNode, &agent, current)
-			hadCatalog := strings.Contains(rendered, "{{artifacts}}")
-			prompt := strings.ReplaceAll(rendered, "{{artifacts}}", artifactContext)
-			if !hadCatalog && artifactContext != "" {
-				prompt += "\n\n# Upstream artifacts\n\n" + artifactContext
-			}
-			if repositoryPreview == nil {
-				prompt = appendArtifactContract(prompt, effectiveNode, current.RepositoryContexts())
-			}
-			if feedback != "" && feedback != gateMissingRetryMarker {
-				template := agent.Loop.FeedbackPrompt
-				if template == "" {
-					template = lang.Text("上一轮未通过 Agent 门禁。请根据以下反馈在同一工作区内修正，只重做失败部分：\n{{feedback}}",
-						"The previous attempt failed a gate. Use the feedback to fix the failed part in the same workspace:\n{{feedback}}")
+			var prompt string
+			if current.ExecutionContext.WindowsCodex != nil {
+				// Only the reviewed role goes to Codex. The built-in Gate is
+				// still mounted and its file verified as for any agent.
+				prompt = agent.Prompt
+			} else {
+				rendered := applyPromptPlaceholders(e.repo, wf, effectiveNode, &agent, current)
+				hadCatalog := strings.Contains(rendered, "{{artifacts}}")
+				prompt = strings.ReplaceAll(rendered, "{{artifacts}}", artifactContext)
+				if !hadCatalog && artifactContext != "" {
+					prompt += "\n\n# Upstream artifacts\n\n" + artifactContext
 				}
-				prompt += "\n\n" + strings.ReplaceAll(template, "{{feedback}}", feedback)
-			}
-			if resumeSessionID != "" {
-				prompt = lang.Text("请从刚才中断的位置继续执行。", "Resume from where you stopped. Use English for progress and results.")
-				if resumeFeedback != "" {
-					prompt += lang.Text("\n\n操作员补充了以下信息，请结合它继续：\n\n", "\n\nContinue using the operator’s additional information:\n\n") + resumeFeedback
+				if repositoryPreview == nil {
+					prompt = appendArtifactContract(prompt, effectiveNode, current.RepositoryContexts())
 				}
-			}
-			if requiresSubmit {
-				prompt = appendSubmitGateInstruction(lang, prompt, node.RejectTo, feedback == gateMissingRetryMarker)
-				if labels := routeLabels(wf, node.ID); len(labels) > 0 {
-					prompt += fmt.Sprintf(lang.Text("\n\n本节点负责选择下游分支。提交 pass 或 human 时，可在 route 中提交一个或多个路由标签，可选值：%s。human 的 route 会在人工批准后生效；如果打回上游则会丢弃并重新计算。",
-						"\n\nThis node selects the downstream path. With pass or human, use one or more labels in route. Allowed labels: %s. A human route takes effect after approval. Rework discards it and recalculates the route."), strings.Join(labels, ", "))
+				if feedback != "" && feedback != gateMissingRetryMarker {
+					template := agent.Loop.FeedbackPrompt
+					if template == "" {
+						template = lang.Text("上一轮未通过 Agent 门禁。请根据以下反馈在同一工作区内修正，只重做失败部分：\n{{feedback}}",
+							"The previous attempt failed a gate. Use the feedback to fix the failed part in the same workspace:\n{{feedback}}")
+					}
+					prompt += "\n\n" + strings.ReplaceAll(template, "{{feedback}}", feedback)
 				}
+				if resumeSessionID != "" {
+					prompt = lang.Text("请从刚才中断的位置继续执行。", "Resume from where you stopped. Use English for progress and results.")
+					if resumeFeedback != "" {
+						prompt += lang.Text("\n\n操作员补充了以下信息，请结合它继续：\n\n", "\n\nContinue using the operator’s additional information:\n\n") + resumeFeedback
+					}
+				}
+				if requiresSubmit {
+					prompt = appendSubmitGateInstruction(lang, prompt, node.RejectTo, feedback == gateMissingRetryMarker)
+					if labels := routeLabels(wf, node.ID); len(labels) > 0 {
+						prompt += fmt.Sprintf(lang.Text("\n\n本节点负责选择下游分支。提交 pass 或 human 时，可在 route 中提交一个或多个路由标签，可选值：%s。human 的 route 会在人工批准后生效；如果打回上游则会丢弃并重新计算。",
+							"\n\nThis node selects the downstream path. With pass or human, use one or more labels in route. Allowed labels: %s. A human route takes effect after approval. Rework discards it and recalculates the route."), strings.Join(labels, ", "))
+					}
+				}
+				if repositoryFallback != "" {
+					prompt = runtime.GitPreparationFallbackPrompt(lang, current.RepositoryContexts(), repositoryFallback) + prompt
+				}
+				prompt += projectCredentialNote
 			}
-			if repositoryFallback != "" {
-				prompt = runtime.GitPreparationFallbackPrompt(lang, current.RepositoryContexts(), repositoryFallback) + prompt
-			}
-			prompt += projectCredentialNote
 			if current.ExecutionContext.SharedScheduleID != "" {
 				version, assetErr := e.repo.SharedScheduleVersion(current.ExecutionContext.SharedScheduleID, current.ExecutionContext.SharedScheduleVersion)
 				if assetErr != nil {
@@ -1266,20 +1278,26 @@ func (e *Engine) executeNode(ctx context.Context, runID string, wf domain.Workfl
 			}
 		}
 		output, err = runOnce(loopFeedback)
-		if e.dropLostCLISession(lang, runID, node.ID, output, err) {
+		oneShot := current.ExecutionContext.WindowsCodex != nil
+		if !oneShot && e.dropLostCLISession(lang, runID, node.ID, output, err) {
 			output, err = runOnce("")
 		}
 		if errors.Is(err, preview.ErrNoFrontendRepositories) {
 			e.completeSkippedPreviewBuild(runID, node, executionGeneration, executionAttempt, current, err.Error())
 			return
 		}
-		if err != nil && strings.Contains(err.Error(), "without a terminal result") {
+		if !oneShot && err != nil && strings.Contains(err.Error(), "without a terminal result") {
 			e.observe(runID, node.ID, domain.TelemetryEvent{Category: "orchestration", Name: "agent.loop", Phase: "finish", Message: lang.Text("执行器未返回 result，按工作区产物继续门禁，不再重跑 Agent", "The executor returned no result. Continuing verification using workspace artifacts."), Attributes: map[string]any{"iteration": iteration}})
 			err = nil
 		}
 		var submitted *domain.GateResult
 		if err == nil && requiresSubmit {
 			submitted, err = readGateResultFrom(outputs, submitPath)
+			if oneShot && (err != nil || submitted == nil || !submitted.MatchesWindowsCodexResult(output)) {
+				err = domain.WithRunRecovery(errors.New("Windows Codex 缺少与单行结果一致的有效 Gate，本次运行已停止"), domain.RunRecoveryMissingResult)
+				failedAction = "fail"
+				break
+			}
 			if err != nil || submitted == nil {
 				firstProblem := lang.Text("未调用 submit_gate_result", "The agent did not call submit_gate_result")
 				if err != nil {
@@ -1482,7 +1500,7 @@ func (e *Engine) executeNode(ctx context.Context, runID string, wf domain.Workfl
 			}
 			return
 		}
-		if isArtifactHandoffFailure(err) {
+		if current.ExecutionContext.WindowsCodex != nil || isArtifactHandoffFailure(err) {
 			failNode(err, false)
 			return
 		}

@@ -616,11 +616,16 @@ func (r *RunsRepo) IdleSandboxRunIDs(terminalBefore, waitingBefore time.Time) []
 	return ids
 }
 
-// TerminalWorkspaceCleanupRuns returns every successful and cancelled run for
-// immediate cleanup or cleanup reconciliation.
+// A failed Windows one-shot run cannot be retried or restored. Reuse this
+// predicate when claiming cleanup and when reconciling after a restart.
+func (r *RunsRepo) terminalWorkspaceQuery() *gorm.DB {
+	return r.DB.Model(&runRow{}).Where("(status IN ? OR (status = ? AND "+r.sqlExecutionContextJSONText("windowsCodex.runnerId")+" IS NOT NULL))", []string{"succeeded", "cancelled"}, "failed")
+}
+
+// TerminalWorkspaceCleanupRuns returns runs eligible for immediate cleanup.
 func (r *RunsRepo) TerminalWorkspaceCleanupRuns() []domain.Run {
 	var rows []runRow
-	err := r.DB.Where("status IN ?", []string{"succeeded", "cancelled"}).Find(&rows).Error
+	err := r.terminalWorkspaceQuery().Find(&rows).Error
 	if err != nil {
 		return nil
 	}
@@ -686,9 +691,9 @@ func (r *RunsRepo) RunsAwaitingBuiltPreview() []string {
 // reusing a directory while a local deletion or durable Runner cleanup is in
 // flight.
 func (r *RunsRepo) ClaimRunWorkspaceCleanup(runID string, now time.Time) (bool, error) {
-	result := r.DB.Model(&runRow{}).
-		Where("id = ? AND status IN ? AND workspace_cleaned_at IS NULL AND (workspace_cleanup_not_before IS NULL OR workspace_cleanup_not_before <= ?)",
-			runID, []string{"succeeded", "cancelled"}, now).
+	result := r.terminalWorkspaceQuery().
+		Where("id = ? AND workspace_cleaned_at IS NULL AND (workspace_cleanup_not_before IS NULL OR workspace_cleanup_not_before <= ?)",
+			runID, now).
 		Updates(map[string]any{"workspace_cleaned_at": now, "sandbox_id": ""})
 	return result.RowsAffected == 1, result.Error
 }
@@ -1525,6 +1530,18 @@ func (r *RunsRepo) QueueRunnerTaskAtLease(task domain.RunnerTask, instanceID str
 			current.OwnerInstanceID != instanceID || current.Generation != generation ||
 			current.LeaseUntil == nil || !current.LeaseUntil.After(time.Now().UTC()) {
 			return ErrRunLeaseLost
+		}
+		// Serialize one-shot dispatches on the existing run lock. Expired
+		// leases and already settled tasks also count as a previous attempt.
+		if task.Invocation != nil && task.Invocation.WindowsCodex != nil {
+			var count int64
+			if err := tx.Model(&runnerTaskRow{}).Where("runner_id = ?", task.RunnerID).
+				Where(r.sqlJSONText("$.runId")+" = ?", "$.runId", task.RunID).Count(&count).Error; err != nil {
+				return err
+			}
+			if count != 0 {
+				return errors.New("Windows 只读任务已派发，请先核对原任务状态")
+			}
 		}
 		return r.runners.putRunnerTask(tx, task)
 	})

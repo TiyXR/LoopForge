@@ -3,6 +3,7 @@ package runtime
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -36,21 +37,37 @@ func TestWindowsCodexTurnEvidence(t *testing.T) {
 	if result, err := proof.result(); err != nil || result != "item|4" || proof.usage.TotalTokens != 53 || proof.usage.ReasoningTokens != 2 || proof.thread != thread {
 		t.Fatalf("missing result or usage: %v", err)
 	}
+	const warning = `{"type":"item.completed","item":{"type":"error","severity":"warning","message":"private config warning"}}`
+	if _, err := run(warning, started, turn, warning, read, gate, answer, end).result(); err != nil {
+		t.Fatal(err)
+	}
 	for name, events := range map[string][]string{
-		"missing-read":     {started, turn, gate, answer, end},
-		"other-path":       {started, turn, strings.ReplaceAll(read, "内容.txt", "other.txt"), gate, answer, end},
-		"other-read":       {started, turn, strings.ReplaceAll(read, "test material", "other material"), gate, answer, end},
-		"nonzero-read":     {started, turn, strings.ReplaceAll(read, "\"exit_code\":0", "\"exit_code\":1"), gate, answer, end},
-		"different-result": {started, turn, read, gate, strings.ReplaceAll(answer, "item|4", "item|5"), end},
-		"missing-gate":     {started, turn, read, answer, end},
-		"duplicate-gate":   {started, turn, read, gate, gate, answer, end},
-		"other-server":     {started, turn, read, strings.ReplaceAll(gate, "agentflow-gate", "other"), answer, end},
-		"missing-usage":    {started, turn, read, gate, answer, `{"type":"turn.completed"}`},
-		"failed":           {started, turn, read, gate, answer, `{"type":"turn.failed","error":{"message":"private"}}`},
-		"raw-error":        {started, turn, read, `{"type":"error","message":"private"}`, gate, answer, end},
-		"repeated-end":     {started, turn, read, gate, answer, end, end},
-		"second-thread":    {started, turn, read, started, gate, answer, end},
-		"missing-end":      {started, turn, read, gate, answer},
+		"unknown-item":       {started, turn, `{"type":"item.completed","item":{"type":"other"}}`, read, gate, answer, end},
+		"unknown-severity":   {started, turn, strings.Replace(warning, "warning", "unknown", 1), read, gate, answer, end},
+		"warn-rerouted":      {started, turn, strings.Replace(warning, "private config warning", "model rerouted: private", 1), read, gate, answer, end},
+		"missing-read":       {started, turn, gate, answer, end},
+		"other-path":         {started, turn, strings.ReplaceAll(read, "内容.txt", "other.txt"), gate, answer, end},
+		"backup":             {started, turn, strings.ReplaceAll(read, "内容.txt", "内容.txt.bak"), gate, answer, end},
+		"different-folder":   {started, turn, strings.ReplaceAll(read, "材料 A", "old/材料 A"), gate, answer, end},
+		"two-paths":          {started, turn, strings.ReplaceAll(read, "内容.txt", "内容.txt' '材料 A/内容.txt"), gate, answer, end},
+		"two-commands":       {started, turn, read, read, gate, answer, end},
+		"unrelated-command":  {started, turn, strings.ReplaceAll(read, "内容.txt", "other.txt"), read, gate, answer, end},
+		"gate-before-read":   {started, turn, gate, read, answer, end},
+		"answer-before-gate": {started, turn, read, answer, gate, end},
+		"two-answers":        {started, turn, read, gate, answer, answer, end},
+		"extra-space":        {started, turn, read, gate, strings.ReplaceAll(answer, "item|4", " item|4"), end},
+		"other-read":         {started, turn, strings.ReplaceAll(read, "test material", "other material"), gate, answer, end},
+		"nonzero-read":       {started, turn, strings.ReplaceAll(read, "\"exit_code\":0", "\"exit_code\":1"), gate, answer, end},
+		"different-result":   {started, turn, read, gate, strings.ReplaceAll(answer, "item|4", "item|5"), end},
+		"missing-gate":       {started, turn, read, answer, end},
+		"duplicate-gate":     {started, turn, read, gate, gate, answer, end},
+		"other-server":       {started, turn, read, strings.ReplaceAll(gate, "agentflow-gate", "other"), answer, end},
+		"missing-usage":      {started, turn, read, gate, answer, `{"type":"turn.completed"}`},
+		"failed":             {started, turn, read, gate, answer, `{"type":"turn.failed","error":{"message":"private"}}`},
+		"raw-error":          {started, turn, read, `{"type":"error","message":"private"}`, gate, answer, end},
+		"repeated-end":       {started, turn, read, gate, answer, end, end},
+		"second-thread":      {started, turn, read, started, gate, answer, end},
+		"missing-end":        {started, turn, read, gate, answer},
 	} {
 		t.Run(name, func(t *testing.T) {
 			if line, err := run(events...).result(); err == nil || line != "" {
@@ -95,11 +112,21 @@ func TestWindowsCodexMaterialVersion(t *testing.T) {
 		t.Fatal("empty selection accepted")
 	}
 	const material = "synthetic\n"
-	s.selection.MaterialPath = "输入 数据.txt"
+	s.selection.MaterialPath = domain.WindowsCodexMaterialPath
 	s.selection.MaterialSHA256 = WorkspaceContentSHA(material)
-	path := filepath.Join(s.workspace, s.selection.MaterialPath)
+	base := t.TempDir()
+	path := filepath.Join(base, s.selection.MaterialPath)
+	if err := os.Mkdir(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(path, []byte(material), 0600); err != nil {
 		t.Fatal(err)
+	}
+	if err := s.stageMaterial(base, s.selection); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.stageMaterial(base, s.selection); err == nil {
+		t.Fatal("stale material reused")
 	}
 	if _, err := s.material(); err != nil {
 		t.Fatal(err)
@@ -107,7 +134,33 @@ func TestWindowsCodexMaterialVersion(t *testing.T) {
 	if err := os.WriteFile(path, []byte("replacement"), 0600); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := windowsMaterial(base, s.selection); err == nil {
+		t.Fatal("changed source material accepted")
+	}
+	if err := os.WriteFile(filepath.Join(s.workspace, s.selection.MaterialPath), []byte("replacement"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := s.material(); err == nil {
 		t.Fatal("input replacement accepted")
+	}
+}
+
+func TestWindowsCodexFixedPrompt(t *testing.T) {
+	const prompt = "fixed fixture " + domain.WindowsCodexMaterialPath + " submit_gate_result"
+	const mutable = "private name model_reasoning_effort"
+	s := &WindowsCodex{id: "test", binary: "codex.exe", workspace: t.TempDir(), lock: &os.File{}, home: HostAgentCLIHome(t.TempDir())}
+	task := domain.RunnerTask{ID: s.id, Prompt: prompt, Invocation: &domain.RunnerInvocation{
+		InvocationID: "test", RunID: "run", NodeID: "read", GateResultPath: ".agentflow/gate-results/model_reasoning_effort/attempt-1.json", WindowsCodex: &domain.WindowsCodexSelection{},
+		Agent:    domain.AgentDefinition{ID: "reader", Name: mutable, Prompt: prompt},
+		Executor: domain.ExecutorDefinition{ID: "codex", Kind: "codex", Protocol: "jsonl", Model: "synthetic", Effort: "high"},
+	}}
+	cmd, err := s.Prepare(NewExecutorRunner(), task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input, err := io.ReadAll(cmd.Stdin)
+	args := strings.Join(cmd.Argv, " ")
+	if err != nil || string(input) != prompt || strings.Contains(args, mutable) || strings.Contains(args, prompt) || !strings.Contains(args, `developer_instructions=""`) || !strings.Contains(args, `model_reasoning_effort="high"`) || !strings.Contains(args, "agentflow-gate") || task.Invocation.Agent.Name != mutable {
+		t.Fatalf("fixed prompt or effort changed: %s", args)
 	}
 }

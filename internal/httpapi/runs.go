@@ -168,17 +168,23 @@ func (h *runsHandlers) runs(c *gin.Context) {
 	}
 	if r.Method == http.MethodPost {
 		var req struct {
-			WorkflowID    string                     `json:"workflowId"`
-			Input         string                     `json:"input"`
-			ProjectID     string                     `json:"projectId"`
-			RepositoryID  *string                    `json:"repositoryId,omitempty"`
-			KnowledgeRefs *[]domain.KnowledgeRef     `json:"knowledgeRefs,omitempty"`
-			Draft         *domain.WorkflowDefinition `json:"draft,omitempty"`
+			WorkflowID     string                        `json:"workflowId"`
+			Input          string                        `json:"input"`
+			ProjectID      string                        `json:"projectId"`
+			RepositoryID   *string                       `json:"repositoryId,omitempty"`
+			KnowledgeRefs  *[]domain.KnowledgeRef        `json:"knowledgeRefs,omitempty"`
+			Draft          *domain.WorkflowDefinition    `json:"draft,omitempty"`
+			MaterialSHA256 string                        `json:"materialSHA256,omitempty"`
+			WindowsCodex   *domain.WindowsCodexSelection `json:"windowsCodex,omitempty"`
 		}
 		if !decode(c, &req) {
 			return
 		}
 		preflight := c.FullPath() == "/api/runs/preflight"
+		if preflight && req.WindowsCodex != nil || !preflight && req.MaterialSHA256 != "" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "请先预检材料摘要，再提交完整的 Windows 运行选择"})
+			return
+		}
 		if req.Draft != nil && !preflight {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "请先保存草稿再发起运行"})
 			return
@@ -249,6 +255,10 @@ func (h *runsHandlers) runs(c *gin.Context) {
 			repositories = []domain.RepositoryContext{repositoryRunContext(repoDef)}
 		}
 		executionContext.KnowledgeRefs = runKnowledgeRefs
+		executionContext.WindowsCodex = req.WindowsCodex
+		if preflight && req.MaterialSHA256 != "" {
+			executionContext.WindowsCodex = &domain.WindowsCodexSelection{MaterialSHA256: strings.ToLower(strings.TrimSpace(req.MaterialSHA256))}
+		}
 		if scopedWorkflow {
 			executionContext.SharedScheduleID, executionContext.SharedScheduleVersion = scope.Version.ID, scope.Version.Version
 		}
@@ -265,6 +275,13 @@ func (h *runsHandlers) runs(c *gin.Context) {
 			}
 			if err != nil {
 				check.Blocker = err.Error()
+			} else if check.WindowsCodex != nil {
+				switch {
+				case req.Input != "":
+					check.Blocker = "Windows 只读任务不接受追加输入"
+				case !check.WindowsCodex.ValidMaterial():
+					check.Blocker = "请核对预置文件并填写 64 位 SHA-256"
+				}
 			}
 			c.Header("Cache-Control", "private, no-store")
 			c.JSON(http.StatusOK, check)

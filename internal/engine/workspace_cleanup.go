@@ -288,7 +288,7 @@ func (e *Engine) cleanupWorkspace(run domain.Run, now time.Time) {
 		e.cleanupCancelledRunBranches(run)
 	}
 	message := ""
-	if idleSOPStatus(run) {
+	if idleSOPStatus(run) && run.ExecutionContext.WindowsCodex == nil {
 		message = "工作区已达到空闲时限，已归档回收并释放运行名额"
 	}
 	e.releaseCleanedRunAdmission(run, message)
@@ -715,6 +715,7 @@ func runContainerIdle(run domain.Run, now time.Time) bool {
 func (e *Engine) settleOrphan(runID, reason string) {
 	e.stopRunScheduler(runID)
 	status := orphanSettleStatus(reason)
+	var oneShot bool
 	e.updateRun(runID, func(r *domain.Run) {
 		now := time.Now().UTC()
 		for _, nr := range r.Nodes {
@@ -728,9 +729,10 @@ func (e *Engine) settleOrphan(runID, reason string) {
 			}
 		}
 		r.Status = status
+		oneShot = r.ExecutionContext.WindowsCodex != nil
 		e.event(r, "", "run."+status, reason)
 	})
-	if status == "cancelled" {
+	if status == "cancelled" || oneShot {
 		e.cleanupRunWorkspace(runID)
 	}
 }

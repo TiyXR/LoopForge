@@ -22,7 +22,6 @@ func windowsTestCatalog() domain.WindowsCodexCatalog {
 func TestWindowsCodexRefuseExecutionCapability(t *testing.T) {
 	f, wf, headers := windowsCodexFixture(t, false)
 	rt := windowsTestCatalog().Runtime("codex.exe")
-	rt.Capabilities = []string{domain.RuntimeCapabilityWindowsCodex}
 	runtimes := []domain.RunnerRuntime{rt}
 	bind := cvBRequest(t, f, "POST", "/api/runners/bind-codes", map[string]any{}, true)
 	var issued struct{ Code string }
@@ -37,8 +36,13 @@ func TestWindowsCodexRefuseExecutionCapability(t *testing.T) {
 	}
 	rec := requestWithHeaders(t, f.h, "POST", "/api/runners/heartbeat", domain.RunnerHeartbeat{Version: domain.RunnerVersionWindowsCodex, Runtimes: runtimes}, headers)
 	r, _ := f.s.Runner(wf.Nodes[0].ExecutionRunnerID)
-	if rec.Code != 409 || r.WindowsCodexReady() || len(r.LoginModels) != 0 {
+	if rec.Code != 200 || r.WindowsCodexReady() || len(r.LoginModels) != 0 {
 		t.Fatal("heartbeat enabled execution")
+	}
+	rt.Capabilities = []string{"windows_codex_catalog_v1"}
+	rec = requestWithHeaders(t, f.h, "POST", "/api/runners/heartbeat", domain.RunnerHeartbeat{Version: domain.RunnerVersionWindowsCodex, Runtimes: []domain.RunnerRuntime{rt}}, headers)
+	if rec.Code != 409 {
+		t.Fatal("legacy discovery accepted")
 	}
 	r.ID = "new-binding"
 	r.Runtimes = []domain.RunnerRuntime{windowsTestCatalog().Runtime("codex.exe")}
@@ -104,9 +108,9 @@ func TestWindowsCodexOwnerCatalogSocket(t *testing.T) {
 		t.Fatalf("discovery failed or used saved models: %d", rec.Code)
 	}
 	runner, _ := f.s.Runner(id)
-	if !runner.Runtimes[0].WindowsCatalogReady() || runner.Runtimes[0].WindowsIdentity != c.Identity || len(runner.LoginModels["codex"]) != 1 || runner.LoginModels["codex"][0].ID != "live" ||
-		runner.WindowsCodexReady() || runner.SupportsProvider("codex") {
-		t.Fatal("incorrect catalog or prematurely enabled LOOP dispatch")
+	if !runner.Runtimes[0].WindowsCodexReady() || runner.Runtimes[0].WindowsIdentity != c.Identity || len(runner.LoginModels["codex"]) != 1 || runner.LoginModels["codex"][0].ID != "live" ||
+		!runner.WindowsCodexReady() || !runner.SupportsProvider("codex") {
+		t.Fatal("incorrect catalog or unavailable verified runner")
 	}
 	if r := runnerViewForUser(runner, 602); r.LoginModels != nil || r.Runtimes[0].WindowsIdentity.Valid() {
 		t.Fatal("non-owner received account metadata")
@@ -119,7 +123,7 @@ func TestWindowsCodexOwnerCatalogSocket(t *testing.T) {
 		t.Fatal("private error leaked or stale fallback used")
 	}
 	runner, _ = f.s.Runner(id)
-	if runner.Runtimes[0].WindowsCatalogReady() || len(runner.LoginModels) != 0 {
+	if runner.Runtimes[0].WindowsCodexReady() || len(runner.LoginModels) != 0 {
 		t.Fatal("failed discovery kept stale credentials")
 	}
 	if rec = probe(success); rec.Code != 200 {
@@ -131,7 +135,7 @@ func TestWindowsCodexOwnerCatalogSocket(t *testing.T) {
 		t.Fatal("workspace switched silently")
 	}
 	runner, _ = f.s.Runner(id)
-	if runner.Runtimes[0].WindowsCatalogReady() || len(runner.LoginModels) != 0 {
+	if runner.Runtimes[0].WindowsCodexReady() || len(runner.LoginModels) != 0 {
 		t.Fatal("stale login after workspace switch")
 	}
 }
@@ -162,7 +166,7 @@ func TestWindowsCodexStaleCatalogResponse(t *testing.T) {
 	}
 	beat(c.Runtime("codex.exe"))
 	r, _ := f.s.Runner(id)
-	if r.Runtimes[0].WindowsCatalogReady() || len(r.LoginModels) != 0 {
+	if r.Runtimes[0].WindowsCodexReady() || len(r.LoginModels) != 0 {
 		t.Fatal("delayed heartbeat revived a revoked catalog")
 	}
 	begin("current")
@@ -172,7 +176,7 @@ func TestWindowsCodexStaleCatalogResponse(t *testing.T) {
 	}
 	beat(c.Runtime("codex.exe"))
 	r, _ = f.s.Runner(id)
-	if !r.Runtimes[0].WindowsCatalogReady() || len(r.LoginModels) != 1 {
+	if !r.Runtimes[0].WindowsCodexReady() || len(r.LoginModels) != 1 {
 		t.Fatal("ordinary heartbeat dropped a valid catalog")
 	}
 	for _, disconnection := range []string{"timeout", "disconnect"} {
@@ -191,7 +195,7 @@ func TestWindowsCodexStaleCatalogResponse(t *testing.T) {
 			t.Fatal("delayed probe restored offline catalog")
 		}
 		r, _ = f.s.Runner(id)
-		if r.Runtimes[0].WindowsCatalogReady() || len(r.LoginModels) != 0 {
+		if r.Runtimes[0].WindowsCodexReady() || len(r.LoginModels) != 0 {
 			t.Fatal("reconnected machine did not require a fresh probe")
 		}
 		begin("reconnected")

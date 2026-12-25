@@ -94,6 +94,8 @@ type ProviderCredential struct {
 }
 
 type InvocationOptions struct {
+	// A reviewed Windows task sends its role prompt verbatim on stdin.
+	fixedCodexPrompt      bool
 	Language              string
 	LocalizeBuiltinAssets bool
 	RunID                 string

@@ -16,19 +16,20 @@ import (
 )
 
 type SOPRunPreflight struct {
-	WorkflowID        string                   `json:"workflowId"`
-	ResponsibleUser   string                   `json:"responsibleUser,omitempty"`
-	Steps             []SOPPreflightStep       `json:"steps,omitempty"`
-	Edges             []SOPPreflightEdge       `json:"edges,omitempty"`
-	Target            string                   `json:"target,omitempty"`
-	Machine           string                   `json:"machine,omitempty"`
-	Sandbox           string                   `json:"sandbox,omitempty"`
-	AutoSandbox       bool                     `json:"autoSandbox,omitempty"`
-	Executors         []SOPExecutorRequirement `json:"executors,omitempty"`
-	Repositories      []string                 `json:"repositories"`
-	RequirementChecks []SOPRequirementCheck    `json:"requirementChecks,omitempty"`
-	Warnings          []string                 `json:"warnings,omitempty"`
-	Blocker           string                   `json:"blocker,omitempty"`
+	WindowsCodex      *domain.WindowsCodexSelection `json:"windowsCodex,omitempty"`
+	WorkflowID        string                        `json:"workflowId"`
+	ResponsibleUser   string                        `json:"responsibleUser,omitempty"`
+	Steps             []SOPPreflightStep            `json:"steps,omitempty"`
+	Edges             []SOPPreflightEdge            `json:"edges,omitempty"`
+	Target            string                        `json:"target,omitempty"`
+	Machine           string                        `json:"machine,omitempty"`
+	Sandbox           string                        `json:"sandbox,omitempty"`
+	AutoSandbox       bool                          `json:"autoSandbox,omitempty"`
+	Executors         []SOPExecutorRequirement      `json:"executors,omitempty"`
+	Repositories      []string                      `json:"repositories"`
+	RequirementChecks []SOPRequirementCheck         `json:"requirementChecks,omitempty"`
+	Warnings          []string                      `json:"warnings,omitempty"`
+	Blocker           string                        `json:"blocker,omitempty"`
 }
 
 type SOPPreflightStep struct {
@@ -171,9 +172,10 @@ func (e *Engine) PreflightSOPDefinition(ctx context.Context, wf domain.WorkflowD
 		return out, err
 	}
 	autoAssign := e.selectSOPExecutionTarget(&ec, true)
-	if err := e.selectWindowsCodex(wf, &ec, repositories); err != nil {
+	if err := e.selectWindowsCodex(wf, &ec, repositories, true); err != nil {
 		return out, err
 	}
+	out.WindowsCodex = ec.WindowsCodex
 	if _, err := e.ResolveRunProjectCredentialEnv(ctx, domain.Run{WorkflowSnapshot: wf, ExecutionContext: ec}); err != nil {
 		return out, err
 	}

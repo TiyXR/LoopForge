@@ -10,13 +10,14 @@ import (
 )
 
 var (
-	errWindowsEvents   = errors.New("Windows Codex 未收到唯一有效的回合终态")
-	errWindowsRerouted = errors.New("Windows Codex 模型已改道，拒绝继续")
-	errWindowsRead     = errors.New("Windows Codex 未证实成功读取本轮材料")
-	errWindowsGate     = errors.New("Windows Codex 内置 Gate 提交缺失、重复或与结果不一致")
-	errWindowsUsage    = errors.New("Windows Codex 缺少同线程的实际模型或推理等级证据（BLOCKED）")
-	errWindowsModel    = errors.New("Windows Codex 实际模型或推理等级与选择不符")
-	errWindowsMaterial = errors.New("Windows Codex 输入材料未冻结或已发生变化")
+	ErrWindowsEventDelivery = errors.New("Windows Codex 事件未完整送达，无法核验本次调用")
+	errWindowsEvents        = errors.New("Windows Codex 未收到唯一有效的回合终态")
+	errWindowsRerouted      = errors.New("Windows Codex 模型已改道，拒绝继续")
+	errWindowsRead          = errors.New("Windows Codex 未证实成功读取本轮材料")
+	errWindowsGate          = errors.New("Windows Codex 内置 Gate 提交缺失、重复或与结果不一致")
+	errWindowsUsage         = errors.New("Windows Codex 缺少同线程的实际模型或推理等级证据（BLOCKED）")
+	errWindowsModel         = errors.New("Windows Codex 实际模型或推理等级与选择不符")
+	errWindowsMaterial      = errors.New("Windows Codex 输入材料未冻结或已发生变化")
 )
 
 // Never forward the CLI transcript. The observer is local and has no
@@ -26,6 +27,7 @@ type windowsTurn struct {
 	sink                         EventSink
 	material, path, thread, gate string
 	started, finished, read      bool
+	commandStarted, answered     bool
 	usage                        domain.TokenUsage
 	failure                      error
 }
@@ -47,7 +49,20 @@ func (t *windowsTurn) emit(e domain.TelemetryEvent) {
 }
 
 func normalizedMaterial(s string) string {
-	return strings.TrimRight(strings.ReplaceAll(s, "\r\n", "\n"), "\r\n")
+	return strings.TrimSuffix(strings.ReplaceAll(s, "\r\n", "\n"), "\n")
+}
+
+// Require a complete relative path operand. Substrings such as
+// backup/<file> or <file>.bak are not read evidence. MXC enforces access.
+func (t *windowsTurn) matchesMaterial(command string) bool {
+	if t.path == "" {
+		return false
+	}
+	before, after, found := strings.Cut(normalizedWindowsPath(command), t.path)
+	before = strings.TrimSuffix(before, "./")
+	return found && !strings.Contains(after, t.path) &&
+		(before == "" || strings.ContainsAny(before[len(before)-1:], " \t'\"(")) &&
+		(after == "" || strings.ContainsAny(after[:1], " \t'\")"))
 }
 
 func (t *windowsTurn) observe(e domain.TelemetryEvent) {
@@ -69,12 +84,12 @@ func (t *windowsTurn) observe(e domain.TelemetryEvent) {
 		Thread string `json:"thread_id"`
 		Usage  map[string]any
 		Item   struct {
-			Type, Status, Server, Tool, Message, Phase, Command string
-			Exit                                                *int   `json:"exit_code"`
-			Output                                              string `json:"aggregated_output"`
-			Result                                              *struct{}
-			Error                                               *struct{}
-			Arguments                                           struct{ Decision, Reason string }
+			Type, Status, Server, Tool, Message, Severity, Phase, Command, Text string
+			Exit                                                                *int   `json:"exit_code"`
+			Output                                                              string `json:"aggregated_output"`
+			Result                                                              *struct{}
+			Error                                                               *struct{}
+			Arguments                                                           struct{ Decision, Reason string }
 		}
 	}
 	if json.Unmarshal([]byte(e.Message), &event) != nil || t.finished {
@@ -98,36 +113,63 @@ func (t *windowsTurn) observe(e domain.TelemetryEvent) {
 		}
 		t.started = true
 	case "item.started", "item.updated", "item.completed":
+		// Config warnings may precede thread startup. In 0.179.0 only
+		// explicit warnings have this severity. A reroute always fails.
+		if item.Type == "error" && event.Type == "item.completed" {
+			if strings.HasPrefix(item.Message, "model rerouted:") {
+				t.failure = errWindowsRerouted
+			} else if item.Severity != "warning" {
+				t.failure = errWindowsEvents
+			}
+			return
+		}
 		if !t.started {
 			t.failure = errWindowsEvents
 			return
+		}
+		switch item.Type {
+		case "command_execution", "mcp_tool_call", "agent_message", "reasoning":
+		default:
+			t.failure = errWindowsEvents
+			return
+		}
+		if event.Type == "item.started" && item.Type == "command_execution" {
+			if t.commandStarted || t.read || t.gate != "" {
+				t.failure = errWindowsRead
+			}
+			t.commandStarted = true
 		}
 		if event.Type != "item.completed" {
 			return
 		}
 		switch item.Type {
 		case "command_execution":
-			if !t.read && item.Status == "completed" && item.Exit != nil && *item.Exit == 0 && t.path != "" && strings.Contains(normalizedWindowsPath(item.Command), t.path) && normalizedMaterial(item.Output) == normalizedMaterial(t.material) {
-				t.read = true
-				t.emit(domain.TelemetryEvent{Category: "tool", Name: "codex.material.read", Phase: "finish", Attributes: map[string]any{"sha256": WorkspaceContentSHA(t.material), "pathMatched": true, "exitCode": 0}})
+			if t.read || item.Status != "completed" || item.Exit == nil || *item.Exit != 0 || !t.matchesMaterial(item.Command) ||
+				normalizedMaterial(item.Output) != normalizedMaterial(t.material) {
+				t.failure = errWindowsRead
+				return
 			}
+			t.read = true
+			t.emit(domain.TelemetryEvent{Category: "tool", Name: "codex.material.read", Phase: "finish", Attributes: map[string]any{"sha256": WorkspaceContentSHA(t.material), "pathMatched": true, "exitCode": 0}})
 		case "mcp_tool_call":
+			if !t.read {
+				t.failure = errWindowsRead
+				return
+			}
 			if t.gate != "" || item.Server != gateMCPServerID || item.Tool != "submit_gate_result" || item.Status != "completed" || item.Result == nil || item.Error != nil || item.Arguments.Decision != "pass" || strings.TrimSpace(item.Arguments.Reason) == "" {
 				t.failure = errWindowsGate
 				return
 			}
-			t.gate = strings.TrimSpace(item.Arguments.Reason)
+			t.gate = item.Arguments.Reason
 		case "agent_message":
-			if item.Phase == "" || item.Phase == "final_answer" {
+			if item.Phase == "" && t.gate != "" || item.Phase == "final_answer" {
+				if t.answered || t.gate == "" || strings.TrimRight(item.Text, "\r\n") != t.gate {
+					t.failure = errWindowsGate
+					return
+				}
+				t.answered = true
 				t.observer.Handle(e)
 			}
-		case "error":
-			t.failure = errWindowsEvents
-			if strings.HasPrefix(item.Message, "model rerouted:") {
-				t.failure = errWindowsRerouted
-			}
-		case "file_change", "web_search", "collab_tool_call", "sub_agent_activity":
-			t.failure = errWindowsEvents
 		}
 	case "turn.completed":
 		if !t.started {
@@ -156,7 +198,7 @@ func (t *windowsTurn) result() (string, error) {
 		return "", errWindowsRead
 	}
 	line := t.observer.VisibleOutput()
-	if line == "" || len(line) > 4000 || strings.ContainsAny(line, "\r\n\x00") || line != t.gate {
+	if !t.answered || line == "" || len(line) > 4000 || strings.ContainsAny(line, "\r\n\x00") || line != t.gate {
 		return "", errWindowsGate
 	}
 	return line, nil

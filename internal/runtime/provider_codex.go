@@ -39,7 +39,7 @@ func (codexProvider) Prepare(in providerInvocation) (CommandSpec, error) {
 	argv = dropCodexResumeArgs(argv)
 	// exec options must precede the `resume` subcommand, so the effort config
 	// override is appended here rather than after the resume session ID.
-	if effort := strings.TrimSpace(in.Executor.Effort); effort != "" && !codexHasReasoningEffort(argv) {
+	if effort := strings.TrimSpace(in.Executor.Effort); effort != "" && (in.Options.fixedCodexPrompt || !codexHasReasoningEffort(argv)) {
 		argv = append(argv, "-c", "model_reasoning_effort="+strconv.Quote(effort))
 	}
 	argv = WithCodexContextWindow(argv, in.Options.CodexContextWindow)

@@ -1,7 +1,12 @@
 package runner
 
 import (
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
+
+	"agentflow/internal/domain"
 	"path/filepath"
 	"testing"
 )
@@ -37,5 +42,25 @@ func TestWindowsCodexGateOutput(t *testing.T) {
 	out := windowsGateOutput(work, path, "item|4")
 	if out == nil || len(out.Files) != 1 || out.Files[path] != valid {
 		t.Fatal("valid Gate missing")
+	}
+}
+
+func TestWindowsCodexEventDelivery(t *testing.T) {
+	for _, retrySucceeds := range []bool{false, true} {
+		var payloads []string
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			payloads = append(payloads, string(body))
+			if len(payloads) == 1 || !retrySucceeds {
+				w.WriteHeader(http.StatusBadGateway)
+			}
+		}))
+		b := newEventBatcher(domain.RunnerTask{ID: "fixture"}, NewClient(server.URL))
+		b.addLine("stdout", "fixture")
+		ok := b.flushFinal(true)
+		server.Close()
+		if ok != retrySucceeds || len(payloads) != 2 || payloads[0] != payloads[1] || payloads[0] == "" {
+			t.Fatalf("final delivery: %v, %v", ok, payloads)
+		}
 	}
 }

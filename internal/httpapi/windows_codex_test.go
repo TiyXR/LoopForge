@@ -4,13 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
 	"agentflow/internal/domain"
 	"agentflow/internal/engine"
-	"agentflow/internal/repo"
 )
+
+const windowsTestBrief = "Read 材料 A/库存.txt once. Call submit_gate_result and return its reason."
 
 func windowsCodexFixture(t *testing.T, verified bool) (cvBHTTPFixture, domain.WorkflowDefinition, map[string]string) {
 	t.Helper()
@@ -39,24 +41,19 @@ func windowsCodexFixture(t *testing.T, verified bool) (cvBHTTPFixture, domain.Wo
 		}
 	}
 	if verified {
-		// Only the test database receives this synthetic LOOP capability.
-		// Registration and heartbeat must refuse it before material freeze.
-		runner, _ := f.s.Runner(bound.RunnerID)
-		rt := windowsTestCatalog().Runtime("codex.exe")
-		rt.Capabilities = []string{domain.RuntimeCapabilityWindowsCodex}
-		runner.Runtimes = []domain.RunnerRuntime{rt}
-		check(f.s.PutRunner(runner))
+		check(f.s.BeginWindowsCatalogProbe(bound.RunnerID, f.user.ID, "fixture"))
+		check(f.s.FinishWindowsCatalogProbe(bound.RunnerID, f.user.ID, "fixture", windowsTestCatalog()))
 	}
 	project := domain.Project{ID: "personal-windows", OwnerID: f.user.ID, Members: []domain.ProjectMember{{UserID: 602, Role: domain.ProjectRoleMember}}}
 	check(f.s.PutUser(domain.User{ID: 602, LoginName: "other-member"}))
 	check(f.s.PutProject(project))
 	check(f.s.SetRunnerSharedProjects(bound.RunnerID, f.user.ID, []string{project.ID}))
-	role := domain.AgentDefinition{ID: "windows-review", ProjectID: project.ID, Name: "Review", ExecutorID: "codex", Model: "synthetic", Effort: "high", Prompt: "{{input}}"}
+	role := domain.AgentDefinition{ID: "windows-review", Version: 1, ProjectID: project.ID, Name: "Review", ExecutionRunnerID: bound.RunnerID, ExecutorID: "codex", Model: "live", Effort: "high", Prompt: windowsTestBrief}
 	check(f.s.PutAgent(role))
-	check(f.s.SetRunnerLoginModels(bound.RunnerID, f.user.ID, "codex", []domain.CLIModel{{ID: role.Model, DiscoveredReasoningEfforts: &[]string{role.Effort}}}))
+	check(f.s.PutSandbox(domain.SandboxProfile{ID: "native-read", Name: "Native", Driver: "native", ProjectID: project.ID}))
 	wf := domain.WorkflowDefinition{
-		ID: "single-node", ProjectID: project.ID, Name: "Single node", Status: "published", SandboxProfileID: repo.TestNativeSandboxID,
-		Nodes: []domain.WorkflowNode{{ID: "review", Name: "Review", Type: "agent", AgentID: role.ID, ExecutionRunnerID: bound.RunnerID, MaxAttempts: 1}},
+		ID: "single-node", ProjectID: project.ID, Name: "Single node", Status: "published", SandboxProfileID: "native-read",
+		Nodes: []domain.WorkflowNode{{ID: "review", Name: "Review", Type: "agent", AgentID: role.ID, ExecutionRunnerID: bound.RunnerID, MaxAttempts: 1, OnFailure: "fail"}},
 	}
 	check(f.s.PutWorkflow(wf))
 	wf, _ = f.s.Workflow(wf.ID)
@@ -65,27 +62,33 @@ func windowsCodexFixture(t *testing.T, verified bool) (cvBHTTPFixture, domain.Wo
 
 // Exercise the real workflow defaults, frozen run, dispatch, queue and HTTP
 // lease. No daemon is running. Stop the synthetic task before Start.
-func TestWindowsCodexManualDispatch(t *testing.T) {
-	f, wf, headers := windowsCodexFixture(t, true)
-	f.e.ConfigureExecution("test", "test", 30*time.Second, true)
-	request := map[string]string{"projectId": wf.ProjectID, "workflowId": wf.ID, "input": "synthetic local fixture"}
+func claimWindowsTestRun(t *testing.T, f cvBHTTPFixture, wf domain.WorkflowDefinition, headers map[string]string, worker bool) (domain.Run, domain.RunnerTask) {
+	t.Helper()
+	f.e.ConfigureExecution("test", "test", 30*time.Second, !worker)
+	request := map[string]any{"projectId": wf.ProjectID, "workflowId": wf.ID, "materialSHA256": strings.Repeat("a", 64)}
 	pre := cvBRequest(t, f, http.MethodPost, "/api/runs/preflight", request, true)
 	var check engine.SOPRunPreflight
-	if pre.Code != http.StatusOK || json.Unmarshal(pre.Body.Bytes(), &check) != nil || check.Blocker != "" {
+	if pre.Code != http.StatusOK || json.Unmarshal(pre.Body.Bytes(), &check) != nil || check.Blocker != "" || check.WindowsCodex == nil {
 		t.Fatalf("preflight %d %s", pre.Code, pre.Body.String())
 	}
+	delete(request, "materialSHA256")
+	request["windowsCodex"] = check.WindowsCodex
 	created := cvBRequest(t, f, http.MethodPost, "/api/runs", request, true)
 	var run domain.Run
 	if created.Code != http.StatusCreated || json.Unmarshal(created.Body.Bytes(), &run) != nil || run.ID == "" {
 		t.Fatalf("start %d %s", created.Code, created.Body.String())
 	}
-	defer func() {
+	if worker {
+		f.e.ConfigureExecution("worker", "test", 30*time.Second, true)
+		f.e.ResumeInterruptedRuns()
+	}
+	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if err := f.e.Drain(ctx); err != nil {
 			t.Error(err)
 		}
-	}()
+	})
 	machine := wf.Nodes[0].ExecutionRunnerID
 	for deadline := time.Now().Add(5 * time.Second); ; {
 		available, err := f.s.RunnerTaskAvailable(machine, []string{"codex"})
@@ -112,8 +115,18 @@ func TestWindowsCodexManualDispatch(t *testing.T) {
 	if err := runner.CheckWindowsCodexDispatch(result.Task); err != nil {
 		t.Fatal(err)
 	}
-	checkWindowsCodexQueue(t, f, runner, result.Task, headers)
-	if err := f.s.CompleteRunnerTask(result.Task.ID, machine, domain.RunnerTaskFailed, nil, "", "synthetic stop", nil, nil, time.Now().UTC()); err != nil {
+	if result.Task.Prompt != windowsTestBrief || *result.Task.Invocation.WindowsCodex != *check.WindowsCodex {
+		t.Fatal("unexpected prompt or selection changed after preflight")
+	}
+	return run, result.Task
+}
+
+func TestWindowsCodexManualDispatch(t *testing.T) {
+	f, wf, headers := windowsCodexFixture(t, true)
+	run, task := claimWindowsTestRun(t, f, wf, headers, false)
+	runner, _ := f.s.Runner(task.RunnerID)
+	checkWindowsCodexQueue(t, f, runner, task, headers)
+	if err := f.s.CompleteRunnerTask(task.ID, task.RunnerID, domain.RunnerTaskFailed, nil, "", "synthetic stop", nil, nil, time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
 	stopped := waitRunStatus(t, f.s, run.ID, "failed")
@@ -253,6 +266,7 @@ func TestWindowsCodexUnverified(t *testing.T) {
 		t.Fatal("generic work did not reach the original queue")
 	}
 	for _, bad := range []domain.RunnerHeartbeat{
+		{Version: "0.13.9", Runtimes: []domain.RunnerRuntime{windowsTestCatalog().Runtime("codex.exe")}},
 		{Version: domain.RunnerVersionDockerExit},
 		{Version: runner.RunnerVersion, NativeSandboxAvailable: true},
 		{Version: runner.RunnerVersion, Runtimes: []domain.RunnerRuntime{{Provider: "terminal"}}},

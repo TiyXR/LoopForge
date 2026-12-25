@@ -168,6 +168,11 @@ func materializeInvocationForDriver(workspace, invocationID string, ex domain.Ex
 			"  root: `"+item.root+"`")
 	}
 	content := []byte(strings.Join(lines, "\n") + "\n")
+	if options.fixedCodexPrompt {
+		// The built-in Gate stays configured below, without generic
+		// skill, role or tool instructions in the model's context.
+		content = nil
+	}
 	agentSystemPath := filepath.Join(configRoot, "agent-system.md")
 	if err := os.WriteFile(agentSystemPath, content, 0o600); err != nil {
 		return compiled, err
@@ -206,7 +211,7 @@ func materializeInvocationForDriver(workspace, invocationID string, ex domain.Ex
 		mergedMCP = append(mergedMCP, *options.BrowserMCP)
 	}
 	compiled.HasMCP = len(mergedMCP) > 0
-	if hint := mcpUsageHint(ex.Kind, mergedMCP, lang); hint != "" {
+	if hint := mcpUsageHint(ex.Kind, mergedMCP, lang); !options.fixedCodexPrompt && hint != "" {
 		content = append(content, []byte("\n"+hint+browserUsageHint(mergedMCP, lang))...)
 		if err := os.WriteFile(agentSystemPath, content, 0o600); err != nil {
 			return compiled, err

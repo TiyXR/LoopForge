@@ -185,8 +185,11 @@ func (e *Engine) startWorkflowDefinitionSeeded(ctx context.Context, wf domain.Wo
 		}
 	}
 	autoAssign := e.selectSOPExecutionTarget(&executionContext, !workspace)
-	if err := e.selectWindowsCodex(wf, &executionContext, repositories); err != nil {
+	if err := e.selectWindowsCodex(wf, &executionContext, repositories, false); err != nil {
 		return domain.Run{}, err
+	}
+	if executionContext.WindowsCodex != nil && input != "" {
+		return domain.Run{}, apperr.New(apperr.Conflict, "Windows 只读任务仅使用已确认的角色说明，不接受追加输入")
 	}
 	if len(wf.ProjectCredentialIDs) > 0 {
 		if _, err := e.ResolveRunProjectCredentialEnv(context.Background(), domain.Run{WorkflowSnapshot: wf, ExecutionContext: executionContext}); err != nil {
@@ -267,7 +270,7 @@ func (e *Engine) startWorkflowDefinitionSeeded(ctx context.Context, wf domain.Wo
 	wf.SandboxSnapshot = sandbox
 	wf.RoutingRoleFingerprints = captureRoutingRoleFingerprints(e.repo, wf)
 	var canaryNames []string
-	if !workspace {
+	if !workspace && executionContext.WindowsCodex == nil {
 		executionContext.EvolutionCanaryIDs, canaryNames = e.assignEvolutionCanaries(id, wf, executionContext)
 	}
 	r := domain.Run{

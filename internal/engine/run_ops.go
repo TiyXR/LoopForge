@@ -117,7 +117,11 @@ func (e *Engine) Pause(runID string) error {
 	// A pause that lands after the run settled at an ordinary human gate has
 	// nothing to interrupt: the gate already stops the run at a human decision.
 	// Rejecting it keeps the stale flag from blocking the decision itself.
-	if current, ok := e.repo.RunState(runID); ok && current.Status == "waiting" && parkedAtOrdinaryGate(current) {
+	current, ok := e.repo.RunState(runID)
+	if err := CheckRunReactivation(current); err != nil {
+		return err
+	}
+	if ok && current.Status == "waiting" && parkedAtOrdinaryGate(current) {
 		return fmt.Errorf("%s", locale.Language(current.ExecutionContext.Language).Text("运行正在等待人工确认，无需暂停", "The run is already waiting for human approval and does not need to be paused."))
 	}
 	r, err := e.repo.RequestRunPause(runID)
@@ -157,6 +161,9 @@ func (e *Engine) Approve(runID, nodeID, humanContext string, expected ...NodeExp
 	r, ok := e.repo.RunState(runID)
 	if !ok {
 		return fmt.Errorf("run not found")
+	}
+	if err := CheckRunReactivation(r); err != nil {
+		return err
 	}
 	lang := locale.Language(r.ExecutionContext.Language)
 	if e.executes() && e.workspaceBlocked(r) {
@@ -246,6 +253,9 @@ func (e *Engine) pass(runID, nodeID, humanContext string, expected ...NodeExpect
 	if !ok {
 		return fmt.Errorf("run not found")
 	}
+	if err := CheckRunReactivation(r); err != nil {
+		return err
+	}
 	lang := locale.Language(r.ExecutionContext.Language)
 	if e.executes() && e.workspaceBlocked(r) {
 		return fmt.Errorf(lang.Text("run %s 的工作区绑定在 %s:%s，请在绑定实例上通过该节点（或清理该 run 的 workspace 绑定后重试）", "Run %s has its workspace bound to %s:%s. Pass the step on that instance, or clear its workspace binding and retry."), runID, r.WorkspaceHost, r.WorkspaceRoot)
@@ -329,6 +339,9 @@ func (e *Engine) Reject(runID string, req domain.RejectRequest, expected ...Node
 	r, ok := e.repo.RunState(runID)
 	if !ok {
 		return fmt.Errorf("run not found")
+	}
+	if err := CheckRunReactivation(r); err != nil {
+		return err
 	}
 	if e.executes() && e.workspaceBlocked(r) {
 		return fmt.Errorf("run %s 的工作区绑定在 %s:%s，请在绑定实例上打回（或清理该 run 的 workspace 绑定后重试）", runID, r.WorkspaceHost, r.WorkspaceRoot)
@@ -940,6 +953,9 @@ func (e *Engine) RefreshRunSOP(runID string) error {
 	if !ok {
 		return fmt.Errorf("run not found")
 	}
+	if err := CheckRunReactivation(r); err != nil {
+		return err
+	}
 	if r.Status == "running" || r.HasActiveNode() || (r.Status != "waiting" && !domain.TerminalRunStatus(r.Status)) {
 		return fmt.Errorf("only a stopped run can update its LOOP")
 	}
@@ -1176,6 +1192,9 @@ func (e *Engine) DeclineRetry(runID, nodeID string, expected ...NodeExpectation)
 	r, ok := e.repo.RunState(runID)
 	if !ok {
 		return fmt.Errorf("run not found")
+	}
+	if err := CheckRunReactivation(r); err != nil {
+		return err
 	}
 	if err := checkNodeExpectation(r, expected); err != nil {
 		return err

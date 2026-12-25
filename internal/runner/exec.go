@@ -134,7 +134,10 @@ func (d *Daemon) executeSandboxProcess(ctx context.Context, task domain.RunnerTa
 				err = errors.New("无法确认 Docker 任务已退出，请在执行机器核实后重试")
 			}
 			batcher.finalizeProtocol(err == nil)
-			batcher.flush(context.Background())
+			if !batcher.flushFinal(windowsCodex && err == nil) {
+				err = flowruntime.ErrWindowsEventDelivery
+				completed.output = ""
+			}
 			result := execResult{result: batcher.taskResult(completed.output), dockerExit: completed.dockerExit}
 			if result.dockerExit == domain.RunnerDockerExitUnconfirmed {
 				result.status, result.errMsg = domain.RunnerTaskFailed, err.Error()
@@ -292,14 +295,19 @@ func (b *eventBatcher) protocolProcessError(err error, stoppedAfterDrain bool) e
 	return err
 }
 
-func (b *eventBatcher) flush(ctx context.Context) {
+func (b *eventBatcher) flushFinal(requireEvidence bool) bool {
+	// Retry only the unacknowledged batch with its original sequence.
+	return b.flush(context.Background()) || !requireEvidence || b.flush(context.Background())
+}
+
+func (b *eventBatcher) flush(ctx context.Context) bool {
 	b.mu.Lock()
 	pending := b.buf
 	b.buf = nil
 	b.size = 0
 	b.mu.Unlock()
 	if len(pending) == 0 {
-		return
+		return true
 	}
 	if err := b.client.SendEvents(ctx, b.taskID, pending); err != nil {
 		// Re-queue for the next batch; seq keys make the retry idempotent.
@@ -310,7 +318,9 @@ func (b *eventBatcher) flush(ctx context.Context) {
 			b.size += len(ev.Data)
 		}
 		b.mu.Unlock()
+		return false
 	}
+	return true
 }
 
 func (b *eventBatcher) result() string {

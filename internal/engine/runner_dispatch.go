@@ -375,6 +375,9 @@ func (e *Engine) dispatchRunnerTask(ctx context.Context, runnerID string, run do
 	}
 	switch final.Status {
 	case domain.RunnerTaskSuccess:
+		if selection != nil && (final.ExitCode == nil || *final.ExitCode != 0 || final.Error != "") {
+			return "", errors.New("Windows Codex 未确认正常退出，本次运行已停止")
+		}
 		if invocation.RepositoryPreview != nil {
 			switch {
 			case final.Outputs != nil && final.Outputs.RepositoryPreview == domain.PreviewSkipped:

@@ -281,7 +281,7 @@ func runnerViewForUser(runner domain.Runner, userID int64) domain.Runner {
 	runner = domain.PublicRunner(runner)
 	if userID > 0 && runner.OwnerUserID == userID {
 		if runner.IsWindows() {
-			if !runner.CanProbeWindowsCodex() || !runner.Runtimes[0].WindowsCatalogReady() {
+			if !runner.CanProbeWindowsCodex() || !runner.Runtimes[0].WindowsCodexReady() {
 				runner.LoginModels = nil
 			}
 			return runner
@@ -916,7 +916,7 @@ func (h *runnersHandlers) runnerRegister(c *gin.Context) {
 			c.JSON(http.StatusForbidden, gin.H{"error": "请使用本人的一次性绑定码注册 Windows 个人执行机器"})
 			return
 		}
-		if runner.Arch != "amd64" || !validWindowsReport(runner.RunnerVersion, input.Runtimes, input.NativeSandboxAvailable) {
+		if runner.Arch != "amd64" || len(input.Runtimes) == 1 && input.Runtimes[0].WindowsCodexReady() || !validWindowsReport(runner.RunnerVersion, input.Runtimes, input.NativeSandboxAvailable) {
 			c.JSON(http.StatusConflict, gin.H{"error": "不支持该 Windows 执行机版本或能力声明"})
 			return
 		}
@@ -965,9 +965,8 @@ func (h *runnersHandlers) runnerRegister(c *gin.Context) {
 	c.JSON(http.StatusOK, response)
 }
 
-// Discovery can report an offline Codex installation without promising
-// execution. There is no frozen material source yet, so even a daemon
-// claiming the LOOP capability may only register after dropping it.
+// Only a verified owner probe may enable execution. A heartbeat can keep
+// that inventory current or revoke it. Registration starts unverified.
 func validWindowsReport(version string, runtimes []domain.RunnerRuntime, native bool) bool {
 	if version != domain.RunnerVersionWindowsCodex || native || len(runtimes) > 1 {
 		return false
@@ -976,7 +975,7 @@ func validWindowsReport(version string, runtimes []domain.RunnerRuntime, native 
 		return true
 	}
 	rt := runtimes[0]
-	return strings.EqualFold(rt.BinaryPath, "codex.exe") && (rt.WindowsCatalogReady() && rt.Capabilities[0] == domain.RuntimeCapabilityWindowsCatalog || rt.Provider == "codex" && rt.Status == domain.RuntimeStatusOffline &&
+	return strings.EqualFold(rt.BinaryPath, "codex.exe") && (rt.WindowsCodexReady() || rt.Provider == "codex" && rt.Status == domain.RuntimeStatusOffline &&
 		rt.AuthMode == domain.RuntimeAuthLocal && len(rt.Capabilities) == 0 && rt.WindowsIdentity == (domain.WindowsCodexIdentity{}) && rt.Version == "")
 }
 

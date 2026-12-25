@@ -1,6 +1,7 @@
 package domain
 
 import (
+	"encoding/hex"
 	"errors"
 	"slices"
 	"strings"
@@ -9,8 +10,9 @@ import (
 // This capability describes one verified, read-only Codex LOOP. It never
 // means that Windows can run arbitrary native or Docker sandbox commands.
 const (
-	RunnerVersionWindowsCodex     = "0.13.9"
+	RunnerVersionWindowsCodex     = "0.13.10"
 	RuntimeCapabilityWindowsCodex = "windows_codex_loop_v1"
+	WindowsCodexMaterialPath      = "材料 A/库存.txt"
 	WindowsCodexUnavailable       = "Windows 个人机器的 Codex 只读沙箱与本机账号登录尚未验证，不能执行任务"
 	WindowsWorkspaceUnavailable   = "Windows 个人机器不支持工作区操作、对话或维护"
 )
@@ -31,25 +33,44 @@ func (r Runner) WindowsCodexReady() bool {
 }
 
 func (rt RunnerRuntime) WindowsCodexReady() bool {
-	return rt.WindowsCatalogReady() && rt.Capabilities[0] == RuntimeCapabilityWindowsCodex
+	return rt.Provider == "codex" && rt.Status == RuntimeStatusOnline && rt.AuthMode == RuntimeAuthLocal &&
+		rt.WindowsIdentity.Valid() && rt.Version == WindowsCodexVersion && len(rt.Capabilities) == 1 &&
+		rt.Capabilities[0] == RuntimeCapabilityWindowsCodex
 }
 
 // WindowsCodexSelection is frozen in the Run and carried by its invocation.
 // The account catalog stays on the machine record. No credentials travel.
 type WindowsCodexSelection struct {
-	MaterialPath   string               `json:"materialPath,omitempty"`
-	MaterialSHA256 string               `json:"materialSHA256,omitempty"`
-	Identity       WindowsCodexIdentity `json:"identity"`
-	GateResultPath string               `json:"gateResultPath"`
-	RunnerID       string               `json:"runnerId"`
-	OwnerUserID    int64                `json:"ownerUserId"`
-	ProjectID      string               `json:"projectId"`
-	NodeID         string               `json:"nodeId"`
-	AgentID        string               `json:"agentId"`
-	AgentVersion   int                  `json:"agentVersion"`
-	CLIVersion     string               `json:"cliVersion"`
-	Model          string               `json:"model"`
-	Effort         string               `json:"effort"`
+	WorkflowID       string               `json:"workflowId"`
+	WorkflowRevision int                  `json:"workflowRevision"`
+	RunnerVersion    string               `json:"runnerVersion"`
+	SandboxProfileID string               `json:"sandboxProfileId"`
+	AuthMode         string               `json:"authMode"`
+	AgentPromptHash  string               `json:"agentPromptHash"`
+	MaterialPath     string               `json:"materialPath,omitempty"`
+	MaterialSHA256   string               `json:"materialSHA256,omitempty"`
+	Identity         WindowsCodexIdentity `json:"identity"`
+	GateResultPath   string               `json:"gateResultPath"`
+	RunnerID         string               `json:"runnerId"`
+	OwnerUserID      int64                `json:"ownerUserId"`
+	ProjectID        string               `json:"projectId"`
+	NodeID           string               `json:"nodeId"`
+	AgentID          string               `json:"agentId"`
+	AgentVersion     int                  `json:"agentVersion"`
+	CLIVersion       string               `json:"cliVersion"`
+	Model            string               `json:"model"`
+	Effort           string               `json:"effort"`
+}
+
+func (s WindowsCodexSelection) ValidMaterial() bool {
+	_, err := hex.DecodeString(s.MaterialSHA256)
+	return s.MaterialPath == WindowsCodexMaterialPath && len(s.MaterialSHA256) == 64 && err == nil
+}
+
+func (g GateResult) MatchesWindowsCodexResult(line string) bool {
+	return g.Decision == "pass" && strings.TrimSpace(g.Reason) != "" && g.Reason == line &&
+		len(line) <= 4000 && !strings.ContainsAny(line, "\r\n\x00") &&
+		len(g.Route)+len(g.Findings) == 0 && g.ActionRequired == "" && g.Summary == ""
 }
 
 func (s WindowsCodexSelection) validModel() bool {
@@ -57,30 +78,39 @@ func (s WindowsCodexSelection) validModel() bool {
 		!strings.HasPrefix(s.Model, "-") && slices.Contains(ExecutorEffortLevels["codex"], s.Effort)
 }
 
+func (r Runner) WindowsCatalog() WindowsCodexCatalog {
+	if !r.WindowsCodexReady() {
+		return WindowsCodexCatalog{}
+	}
+	return WindowsCodexCatalog{Identity: r.Runtimes[0].WindowsIdentity, Version: r.Runtimes[0].Version, Models: r.LoginModels["codex"]}
+}
+
 func (r Runner) CheckWindowsCodexSelection(s *WindowsCodexSelection) error {
 	if !r.WindowsCodexReady() {
 		return errors.New(WindowsCodexUnavailable)
 	}
 	if s == nil || s.RunnerID != r.ID || s.OwnerUserID != r.OwnerUserID || !r.SharedWithProject(s.ProjectID) ||
-		s.CLIVersion != r.Runtimes[0].Version {
+		s.RunnerVersion != r.RunnerVersion || s.CLIVersion != r.Runtimes[0].Version || s.AuthMode != RuntimeAuthLocal {
 		return errors.New("Windows 执行机器、机主、项目授权或 Codex 版本已变化，请重新检查")
 	}
 	if s.Identity != r.Runtimes[0].WindowsIdentity {
 		return errors.New("Windows Codex 登录账号或工作区已变化，请重新选择")
 	}
-	catalog := WindowsCodexCatalog{Identity: r.Runtimes[0].WindowsIdentity, Version: r.Runtimes[0].Version, Models: r.LoginModels["codex"]}
-	if catalog.Matches(*s) {
+	if r.WindowsCatalog().Matches(*s) {
 		return nil
 	}
 	return errors.New("请选择该机器本机登录已发现的 Codex 模型和推理等级")
 }
 
 func (s WindowsCodexSelection) CheckRole(role AgentDefinition) error {
-	if role.ExecutorID != "codex" || role.ID != s.AgentID || role.Version != s.AgentVersion ||
+	if role.ProjectID != s.ProjectID || role.Shared || role.ExecutionRunnerID != s.RunnerID ||
+		role.ExecutorID != "codex" || role.ID != s.AgentID || role.Version < 1 || role.Version != s.AgentVersion ||
+		!strings.Contains(role.Prompt, WindowsCodexMaterialPath) || !strings.Contains(role.Prompt, "submit_gate_result") ||
+		strings.Contains(role.Prompt, "{{") || ContentHash(role.Prompt) != s.AgentPromptHash ||
 		role.Model != s.Model || role.Effort != s.Effort || role.PlatformMCP || role.KnowledgeBase ||
 		len(role.Hooks)+len(role.Rules)+len(role.Skills)+len(role.MCPServers)+len(role.ArtifactOutputs)+
 			len(role.Verification)+len(role.Interventions) != 0 || role.Loop.Enabled {
-		return errors.New("Windows 仅支持固定模型的 Codex 角色和内置 Gate，不支持额外资产、脚本或循环")
+		return errors.New("请使用本项目同机的固定 Codex 角色，说明中指定材料 A/库存.txt 和 submit_gate_result，关闭变量、附加资产和循环")
 	}
 	return nil
 }
@@ -93,7 +123,7 @@ func (p SandboxProfile) WindowsCodexProfile() bool {
 // CheckWindowsCodexTask runs before leasing or preparing files. The daemon
 // calls it again with its own inventory and saved machine ID.
 func (t RunnerTask) CheckWindowsCodexTask(runnerID string, runtimes []RunnerRuntime) error {
-	if len(runtimes) != 1 || !runtimes[0].WindowsCodexReady() {
+	if t.Action != RunnerTaskActionCleanupRun && (len(runtimes) != 1 || !runtimes[0].WindowsCodexReady()) {
 		return errors.New(WindowsCodexUnavailable)
 	}
 	if runnerID == "" || t.RunnerID != runnerID || t.Provider != "codex" || t.RunID == "" ||
@@ -102,8 +132,10 @@ func (t RunnerTask) CheckWindowsCodexTask(runnerID string, runtimes []RunnerRunt
 		len(t.ProjectCredentialIDs)+len(t.ProjectCredentialEnv) != 0 || t.GitSSHKnownHosts != nil || t.PreviewArchive != nil {
 		return errors.New("Windows 仅接受显式绑定本机、使用只读配置的 Codex LOOP 任务")
 	}
-	if t.Action == RunnerTaskActionCleanupRun && t.ID == "rt-cleanup-"+t.RunID && t.Invocation == nil &&
-		t.NodeID == "" && t.Workspace == "runs/"+t.RunID {
+	if t.Action == RunnerTaskActionCleanupRun {
+		if t.ID != "rt-cleanup-"+t.RunID || t.Invocation != nil || t.NodeID != "" || t.Workspace != "runs/"+t.RunID || t.Prompt != "" {
+			return errors.New("Windows 清理任务与运行工作区不一致")
+		}
 		return nil
 	}
 	inv := t.Invocation
@@ -116,6 +148,11 @@ func (t RunnerTask) CheckWindowsCodexTask(runnerID string, runtimes []RunnerRunt
 		return errors.New("Windows 仅接受使用本机登录、含内置 Gate 的全新单节点 Codex 调用")
 	}
 	s, ex := inv.WindowsCodex, inv.Executor
+	if !s.ValidMaterial() || s.WorkflowID == "" || s.WorkflowRevision < 1 || s.RunnerVersion != RunnerVersionWindowsCodex ||
+		s.AuthMode != RuntimeAuthLocal || s.SandboxProfileID != t.Sandbox.Profile.ID || t.Sandbox.Profile.ProjectID != s.ProjectID ||
+		t.Sandbox.Profile.Shared || t.Prompt != inv.Agent.Prompt {
+		return errors.New("Windows 只读任务的材料、流程、沙箱、登录或角色说明未冻结")
+	}
 	if s.RunnerID != runnerID || s.OwnerUserID <= 0 || s.ProjectID == "" || s.NodeID != t.NodeID ||
 		s.Identity != runtimes[0].WindowsIdentity || s.CLIVersion != runtimes[0].Version || !s.validModel() || ex.Kind != "codex" || ex.ID != "codex" ||
 		ex.Binary != "" || len(ex.Args) != 0 || ex.Protocol != "jsonl" || ex.Model != s.Model || ex.Effort != s.Effort {
@@ -140,7 +177,9 @@ func (t RunnerTask) CheckWindowsCodexTask(runnerID string, runtimes []RunnerRunt
 }
 
 func (r Runner) CheckWindowsCodexDispatch(t RunnerTask) error {
-	if !r.WindowsCodexReady() {
+	// Keep an exact cleanup queued across a lost login. The queue still
+	// requires a verified owner probe before leasing any task.
+	if t.Action != RunnerTaskActionCleanupRun && !r.WindowsCodexReady() {
 		return errors.New(WindowsCodexUnavailable)
 	}
 	if err := t.CheckWindowsCodexTask(r.ID, r.Runtimes); err != nil {

@@ -313,6 +313,11 @@ func (e *Engine) requeueInterruptedNode(runID, nodeID string, attempt, generatio
 		if nr.Status != "running" && nr.Status != "pending_input" {
 			return
 		}
+		if r.ExecutionContext.WindowsCodex != nil {
+			nr.Status, nr.Error, nr.FinishedAt = "failed", "Windows 只读任务中断，请核对原任务状态", time.Now().UTC()
+			e.event(r, nodeID, "node.failed", nr.Error)
+			return
+		}
 		resetNodeForResume(r, nr, "沙箱执行中断，等待恢复")
 		r.Status = "running"
 		e.event(r, nodeID, "node.interrupted", "执行中断，节点已挂起等待恢复")
@@ -413,6 +418,7 @@ func (e *Engine) finishAtReason(id string, generation int, status, msg string, r
 	e.stopRunScheduler(id)
 	var settledStatus string
 	var delivered *domain.Run
+	var failedOneShot bool
 	var deliveredAt time.Time
 	if !e.updateRunSettling(id, func(r *domain.Run) {
 		settledStatus, delivered = "", nil
@@ -445,6 +451,7 @@ func (e *Engine) finishAtReason(id string, generation int, status, msg string, r
 			e.cancelRunningNodes(r)
 		}
 		r.Status, settledStatus = finalStatus, finalStatus
+		failedOneShot = finalStatus == "failed" && r.ExecutionContext.WindowsCodex != nil
 		e.event(r, "", "run."+finalStatus, finalMessage)
 		// A child LOOP shares the parent's issue; only the top-level run delivers it.
 		// Evolution replays never deliver.
@@ -459,10 +466,8 @@ func (e *Engine) finishAtReason(id string, generation int, status, msg string, r
 	if delivered != nil {
 		_ = e.repo.MarkIssueDeliveredFromSOPMRs(delivered.ExecutionContext.IssueID, e.deliveryMRsFromRun(*delivered), deliveredAt)
 	}
-	// Failed runs can be retried in the same workspace. Successful and
-	// cancelled runs release their workspace immediately to keep control-plane
-	// and low-capacity Runner disks bounded.
-	if settledStatus == "succeeded" || settledStatus == "cancelled" {
+	// Retain a failed workspace only when the run can still be retried.
+	if settledStatus == "succeeded" || settledStatus == "cancelled" || failedOneShot {
 		e.observe(id, "", domain.TelemetryEvent{Category: "sandbox", Name: "sandbox.closed", Phase: "finish", Message: "run sandbox released"})
 		if settledStatus == "succeeded" && e.preview != nil {
 			if current, ok := e.repo.RunState(id); ok && e.preview.BeginFinalization(current) {

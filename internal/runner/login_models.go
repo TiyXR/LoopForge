@@ -28,7 +28,7 @@ func (d *Daemon) windowsCodexModels(ctx context.Context) domain.RunnerWorkspaceR
 	if len(d.runtimes) != 1 || d.runtimes[0].BinaryPath != old.BinaryPath {
 		return domain.RunnerWorkspaceResponse{Status: http.StatusConflict, Error: domain.WindowsCodexUnavailable}
 	}
-	if err != nil || ctx.Err() != nil || old.WindowsCatalogReady() && old.WindowsIdentity != catalog.Identity {
+	if err != nil || ctx.Err() != nil || old.WindowsCodexReady() && old.WindowsIdentity != catalog.Identity {
 		d.runtimes[0] = domain.WindowsCodexCatalog{}.Runtime(old.BinaryPath)
 		if err != nil {
 			return domain.RunnerWorkspaceResponse{Status: http.StatusBadGateway, Error: runtime.WindowsCodexError(err)}

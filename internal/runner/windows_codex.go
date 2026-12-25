@@ -3,7 +3,6 @@ package runner
 import (
 	"context"
 	"encoding/json"
-	"strings"
 
 	"agentflow/internal/domain"
 	"agentflow/internal/runtime"
@@ -19,6 +18,7 @@ func (d *Daemon) executeWindowsCodex(ctx context.Context, task domain.RunnerTask
 	defer d.windowsCodexMu.Unlock()
 	sandbox, err := runtime.OpenWindowsCodex(ctx, d.taskWorkspaceBase(task), d.runnerID(), d.currentRuntimes(), task)
 	if err != nil {
+		result.errMsg = runtime.WindowsCodexError(err)
 		return result
 	}
 	defer func() {
@@ -36,7 +36,7 @@ func (d *Daemon) executeWindowsCodex(ctx context.Context, task domain.RunnerTask
 		return result
 	}
 	result = d.executeSandboxProcess(ctx, task, sandbox, cmd)
-	if task.Invocation.WindowsCodex.MaterialSHA256 != "" && result.status != domain.RunnerTaskSuccess {
+	if result.status != domain.RunnerTaskSuccess {
 		// A failed verification must not leave a claimable stale catalog.
 		d.mu.Lock()
 		if len(d.runtimes) == 1 {
@@ -64,8 +64,7 @@ func windowsGateOutput(workspace, path, line string) *domain.RunnerTaskOutputs {
 	files, large := readOutputFiles(workspace, []string{path})
 	var gate domain.GateResult
 	if len(files) != 1 || len(large) != 0 || json.Unmarshal([]byte(files[path]), &gate) != nil ||
-		gate.Decision != "pass" || strings.TrimSpace(gate.Reason) == "" || gate.Reason != line || len(line) > 4000 || strings.ContainsAny(line, "\r\n\x00") ||
-		len(gate.Route)+len(gate.Findings) != 0 || gate.ActionRequired != "" || gate.Summary != "" {
+		!gate.MatchesWindowsCodexResult(line) {
 		return nil
 	}
 	raw, err := json.Marshal(gate)

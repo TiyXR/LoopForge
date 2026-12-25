@@ -426,7 +426,7 @@ func (d *Daemon) refreshRuntimes(ctx context.Context) {
 		}
 	}
 	d.mu.Lock()
-	if windowsRunner && len(runtimes) == 1 && len(d.runtimes) == 1 && d.runtimes[0].WindowsCatalogReady() &&
+	if windowsRunner && len(runtimes) == 1 && len(d.runtimes) == 1 && d.runtimes[0].WindowsCodexReady() &&
 		strings.EqualFold(runtimes[0].BinaryPath, d.runtimes[0].BinaryPath) && runtime.WindowsCodexLoginCurrent(d.runtimes[0].WindowsIdentity) {
 		runtimes[0] = d.runtimes[0]
 	}

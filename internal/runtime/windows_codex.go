@@ -93,6 +93,9 @@ func OpenWindowsCodex(ctx context.Context, base, runnerID string, inventory []do
 	if err := s.open(dir); err != nil {
 		return nil, errors.Join(err, s.Close(ctx))
 	}
+	if err := s.stageMaterial(base, *task.Invocation.WindowsCodex); err != nil {
+		return nil, errors.Join(err, s.Close(ctx))
+	}
 	return s, nil
 }
 
@@ -101,13 +104,10 @@ func (s *WindowsCodex) open(dir AgentCLIHome) error {
 	if err != nil {
 		return err
 	}
-	// Single-attempt runs may contain staged material, but must never
-	// inherit another run's configuration, Gate or local CLI state.
-	for _, name := range []string{".codex", ".agentflow"} {
-		if _, err := root.Lstat(name); !os.IsNotExist(err) {
-			root.Close()
-			return errors.New("Windows Codex 需要全新工作区")
-		}
+	// A fresh one-shot workspace must not inherit files from another run.
+	if entries, err := os.ReadDir(dir.Path()); err != nil || len(entries) != 0 {
+		root.Close()
+		return errors.New("Windows Codex 需要全新工作区")
 	}
 	if err := root.Close(); err != nil {
 		return err
@@ -132,9 +132,16 @@ func (s *WindowsCodex) Prepare(r *ExecutorRunner, task domain.RunnerTask) (Comma
 	if s.lock == nil || task.ID != s.id || inv == nil || inv.WindowsCodex == nil || inv.Executor.Kind != "codex" || len(inv.Executor.Args) != 0 || inv.Executor.Binary != "" {
 		return CommandSpec{}, errors.ErrUnsupported
 	}
+	if task.Prompt == "" || len(task.Prompt) > maxArgvPromptBytes || task.Prompt != inv.Agent.Prompt {
+		return CommandSpec{}, errors.ErrUnsupported
+	}
+	// Names are editable independently of the role version. Keep display
+	// metadata out of developer_instructions and effort option detection.
+	agent := inv.Agent
+	agent.Name = "Codex"
 	remote, err := r.PrepareRemote(s.workspace, RemoteInvocation{
-		InvocationID: inv.InvocationID, Executor: inv.Executor, Agent: inv.Agent, Assets: inv.Assets, Prompt: task.Prompt,
-		Driver: domain.SandboxDriverNative, Options: InvocationOptions{
+		InvocationID: inv.InvocationID, Executor: inv.Executor, Agent: agent, Assets: inv.Assets, Prompt: task.Prompt,
+		Driver: domain.SandboxDriverNative, Options: InvocationOptions{fixedCodexPrompt: true,
 			RunID: inv.RunID, NodeID: inv.NodeID, Language: inv.Language, GateResultPath: inv.GateResultPath, DisableBrowser: true, RunnerLogin: true,
 		},
 	})
@@ -142,7 +149,7 @@ func (s *WindowsCodex) Prepare(r *ExecutorRunner, task domain.RunnerTask) (Comma
 		return CommandSpec{}, err
 	}
 	cmd := remote.Command
-	if cmd.Provider != "codex" || len(cmd.Argv) < 2 || cmd.Argv[0] != "" || cmd.HookOutput != "" {
+	if cmd.Provider != "codex" || len(cmd.Argv) < 2 || cmd.Argv[0] != "" || cmd.HookOutput != "" || cmd.Argv[len(cmd.Argv)-1] != task.Prompt {
 		return CommandSpec{}, errors.ErrUnsupported
 	}
 	args := []string{s.binary, "exec", "--json", "--skip-git-repo-check"}

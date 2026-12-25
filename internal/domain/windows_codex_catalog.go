@@ -8,9 +8,6 @@ import (
 
 const WindowsCodexVersion = "0.179.0"
 
-// A live login catalog proves discovery only. It cannot lease a LOOP.
-const RuntimeCapabilityWindowsCatalog = "windows_codex_catalog_v1"
-
 // Only opaque aliases cross the machine boundary. They identify the same
 // login across probes without carrying a user ID, email or workspace name.
 type WindowsCodexIdentity struct {
@@ -69,7 +66,7 @@ func (c WindowsCodexCatalog) Runtime(binary string) RunnerRuntime {
 	rt := RunnerRuntime{Provider: "codex", AuthMode: RuntimeAuthLocal, BinaryPath: binary, Status: RuntimeStatusOffline}
 	if c.Valid() {
 		rt.Status, rt.Version, rt.WindowsIdentity = RuntimeStatusOnline, c.Version, c.Identity
-		rt.Capabilities = []string{RuntimeCapabilityWindowsCatalog}
+		rt.Capabilities = []string{RuntimeCapabilityWindowsCodex}
 	}
 	return rt
 }
@@ -83,10 +80,4 @@ func (r Runner) CanProbeWindowsCodex() bool {
 		r.Status == RunnerStatusOnline && r.OwnerUserID > 0 && len(r.Runtimes) == 1 &&
 		r.Runtimes[0].Provider == "codex" && r.Runtimes[0].AuthMode == RuntimeAuthLocal &&
 		r.Runtimes[0].Status != RuntimeStatusDisabled
-}
-
-func (rt RunnerRuntime) WindowsCatalogReady() bool {
-	return rt.Provider == "codex" && rt.Status == RuntimeStatusOnline && rt.AuthMode == RuntimeAuthLocal &&
-		rt.WindowsIdentity.Valid() && rt.Version == WindowsCodexVersion && len(rt.Capabilities) == 1 &&
-		(rt.Capabilities[0] == RuntimeCapabilityWindowsCatalog || rt.Capabilities[0] == RuntimeCapabilityWindowsCodex)
 }
