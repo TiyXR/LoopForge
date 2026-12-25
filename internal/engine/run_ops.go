@@ -5,6 +5,7 @@ import (
 	"agentflow/internal/locale"
 	"agentflow/internal/repo"
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 	"sort"
@@ -546,8 +547,17 @@ func (e *Engine) retryContext(ctx context.Context, runID, nodeID, reason, humanC
 	}
 	windows := len(expected) == 1 && expected[0].WindowsCodex != nil
 	if windows {
-		if err := e.checkWindowsRetry(r, nodeID, reason, humanContext, keepChildRunID, expected); err != nil {
+		correction, err := e.checkWindowsRetry(r, nodeID, reason, humanContext, keepChildRunID, expected)
+		if err != nil {
 			return err
+		}
+		if correction != nil {
+			body, err := json.Marshal(correction)
+			if err != nil {
+				return err
+			}
+			e.event(&r, nodeID, domain.WindowsCorrectionEvent, string(body))
+			reason = correction.Feedback()
 		}
 	} else if err := CheckRunReactivation(r); err != nil {
 		return err

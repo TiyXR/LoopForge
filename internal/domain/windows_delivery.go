@@ -30,6 +30,9 @@ func (f WindowsDesignFacts) roleInput(flow WindowsDesignFlow, id string) (Window
 			in.Prompt = node.NodePrompt
 		}
 	}
+	if !f.checkedFeedback(id, flow.Brief) {
+		return none, errDesignScope
+	}
 	if n.Attempt > 1 {
 		in.Feedback = strings.TrimSpace(n.Feedback)
 		if len(in.Feedback) > 4000 || strings.ContainsRune(in.Feedback, 0) {

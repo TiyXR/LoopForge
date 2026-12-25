@@ -359,7 +359,10 @@ func (h *runsHandlers) run(c *gin.Context) {
 				c.JSON(404, map[string]string{"error": "run not found"})
 				return
 			}
-			c.JSON(200, publicRun(v, false, locale.Request(c.Request)))
+			c.JSON(200, struct {
+				domain.Run
+				Focus *windowsFocusView `json:"windowsFocus,omitempty"`
+			}{publicRun(v, false, locale.Request(c.Request)), h.focusView(c, v)})
 			return
 		}
 		if err := h.engine.DeleteRun(id); err != nil {

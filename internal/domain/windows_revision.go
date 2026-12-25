@@ -70,7 +70,19 @@ func CheckWindowsRestart(current WindowsDesignBrief, prior []WindowsRunHistory) 
 	if len(prior) > 0 {
 		last := prior[len(prior)-1]
 		if last.Run.Status == "failed" && last.Brief.Revision == current.Revision {
-			return errors.New("请先核对上次失败的原因与处理依据")
+			// Repeating a failed goal belongs on its original retry path.
+			// A reviewed rebaseline or changed design scope requires a
+			// newly cited source and the full, fresh approval path.
+			old := last.Brief
+			changed := old.BaselineSHA != current.BaselineSHA || !sameWindowsSet(old.AllowedFiles, current.AllowedFiles) || !sameWindowsSet(old.Dependencies, current.Dependencies) || !sameWindowsSet(old.RemoveDependencies, current.RemoveDependencies) || old.Configuration != current.Configuration
+			if changed && old.Focus != nil && current.Focus != nil {
+				for _, ref := range current.Focus.References {
+					if !slices.Contains(old.Focus.References, ref) {
+						return nil
+					}
+				}
+			}
+			return errors.New("同一修订应定向重做。重新选择基线或设计范围时须增加本次核验依据并重新预检")
 		}
 	}
 	return nil

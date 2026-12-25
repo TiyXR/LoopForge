@@ -10,7 +10,7 @@ import (
 
 // Only the workbench's authenticated owner can reopen a confirmed attempt.
 // Non-Windows and single-node calls still use the ordinary activation guard.
-func (e *Engine) checkWindowsRetry(r domain.Run, id, reason, human, child string, expected []NodeExpectation) error {
+func (e *Engine) checkWindowsRetry(r domain.Run, id, reason, human, child string, expected []NodeExpectation) (*domain.WindowsCorrection, error) {
 	conflict := func() error {
 		return apperr.New(apperr.Conflict, "请由机主核对失败节点、候选和原任务退出状态，刷新后再指定重做范围")
 	}
@@ -21,20 +21,36 @@ func (e *Engine) checkWindowsRetry(r domain.Run, id, reason, human, child string
 		checkNodeExpectation(r, expected) != nil || r.Status != "failed" || r.HasActiveNode() ||
 		r.CancelRequested || r.PauseRequested || !r.WorkspaceCleanedAt.IsZero() || strings.TrimSpace(reason) == "" ||
 		len(reason) > 4000 || strings.ContainsRune(reason, 0) {
-		return conflict()
+		return nil, conflict()
 	}
 	m, ok := e.repo.Runner(s.RunnerID)
 	if !ok || m.CheckWindowsCodexSelection(s) != nil || !e.repo.CanUseRunner(m, s.ProjectID, s.OwnerUserID) {
-		return conflict()
+		return nil, conflict()
 	}
 	f, err := e.repo.WindowsDesignFacts(r.ID)
 	if err != nil || f.Run.Revision != r.Revision {
-		return conflict()
+		return nil, conflict()
 	}
 	if err = f.CheckRetry(id); err != nil {
-		return apperr.New(apperr.Conflict, err.Error())
+		return nil, apperr.New(apperr.Conflict, err.Error())
 	}
-	return nil
+	if b, ok := domain.WindowsRunBrief(r); !ok {
+		return nil, conflict()
+	} else if b.Focus == nil {
+		return nil, nil
+	}
+	prior, err := e.repo.WindowsPredecessors(r.ID)
+	if err != nil {
+		return nil, conflict()
+	}
+	correction, err := f.Correct(id, reason, prior)
+	if err != nil {
+		return nil, apperr.New(apperr.Conflict, err.Error())
+	}
+	if correction == nil {
+		return nil, conflict()
+	}
+	return correction, nil
 }
 
 // The existing manual retry raises just the target's attempt limit by one.
