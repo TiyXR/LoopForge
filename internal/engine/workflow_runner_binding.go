@@ -81,6 +81,15 @@ func (e *Engine) workflowRunnerBinding(wf domain.WorkflowDefinition, projectID, 
 		if node.Type == "agent" {
 			if role, ok := view.roles(wf, node.AgentID); ok {
 				roleID = strings.TrimSpace(role.ExecutionRunnerID)
+				// A role with an imported Windows contract cannot inherit a
+				// project default or silently move to another execution path.
+				if role.WindowsOutputSchema != "" {
+					runner, ok := e.repo.Runner(roleID)
+					if !ok || !runner.IsWindows() || runner.RunnerVersion != domain.RunnerVersionWindowsRoles ||
+						role.Shared || role.ProjectID != projectID || stepID != roleID || issueRunner != "" {
+						return apperr.New(apperr.Conflict, "Windows 多角色流程必须在本项目显式绑定同一台支持该协议的机器")
+					}
+				}
 				if role.ProjectID != projectID || role.Shared {
 					if roleID != "" {
 						if original, ok := e.repo.Runner(roleID); ok && original.IsWindows() {

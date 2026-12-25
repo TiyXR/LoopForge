@@ -100,11 +100,18 @@ func (e *Engine) PreflightSOPRun(ctx context.Context, workflowID string, reposit
 	if !ok {
 		return SOPRunPreflight{WorkflowID: workflowID}, errors.New(locale.FromContext(ctx).Text("LOOP 不存在", "LOOP not found."))
 	}
-	return e.PreflightSOPDefinition(ctx, wf, repositories, ec)
+	return e.preflightSOP(ctx, wf, repositories, ec)
 }
 
 // PreflightSOPDefinition evaluates a caller-authorized in-memory draft without saving it.
 func (e *Engine) PreflightSOPDefinition(ctx context.Context, wf domain.WorkflowDefinition, repositories []domain.RepositoryContext, ec domain.TelemetryContext) (SOPRunPreflight, error) {
+	// A draft may copy the stored status and revision. Only a definition
+	// read through PreflightSOPRun can confirm a published role selection.
+	wf.PublishedRevision = 0
+	return e.preflightSOP(ctx, wf, repositories, ec)
+}
+
+func (e *Engine) preflightSOP(ctx context.Context, wf domain.WorkflowDefinition, repositories []domain.RepositoryContext, ec domain.TelemetryContext) (SOPRunPreflight, error) {
 	lang := locale.FromContext(ctx)
 	out := SOPRunPreflight{WorkflowID: wf.ID}
 	if user, ok := e.repo.User(ec.ResponsibleUserID); ok {
@@ -175,9 +182,12 @@ func (e *Engine) PreflightSOPDefinition(ctx context.Context, wf domain.WorkflowD
 	if err := e.selectWindowsCodex(wf, &ec, repositories, true); err != nil {
 		return out, err
 	}
-	out.WindowsCodex = ec.WindowsCodex
-	if _, err := e.ResolveRunProjectCredentialEnv(ctx, domain.Run{WorkflowSnapshot: wf, ExecutionContext: ec}); err != nil {
-		return out, err
+	roles := ec.WindowsCodex != nil && ec.WindowsCodex.RoleSetSHA256 != ""
+	if !roles {
+		out.WindowsCodex = ec.WindowsCodex
+		if _, err := e.ResolveRunProjectCredentialEnv(ctx, domain.Run{WorkflowSnapshot: wf, ExecutionContext: ec}); err != nil {
+			return out, err
+		}
 	}
 	var profile domain.SandboxProfile
 	var candidates []autoAssignCandidate
@@ -236,6 +246,17 @@ func (e *Engine) PreflightSOPDefinition(ctx context.Context, wf domain.WorkflowD
 	}
 	if err := e.requireRunnerSandboxVersion(ec.ExecutionRunnerID, profile); err != nil {
 		return out, err
+	}
+	if roles {
+		// No user defaults, API credentials or repository probes. The exact
+		// executor and its owner-verified model were checked above.
+		out.WindowsCodex = ec.WindowsCodex
+		ex := SOPExecutorRequirement{Kind: "codex", Name: "Codex", Configured: true, CredentialSource: domain.RuntimeAuthLocal}
+		out.Executors = []SOPExecutorRequirement{ex}
+		for i, n := range wf.Nodes {
+			out.Steps[i].Role, out.Steps[i].Executor = n.AgentID, &ex
+		}
+		return out, nil
 	}
 	if err := e.requireProjectCredentialRunner(wf, ec.ExecutionRunnerID); err != nil {
 		return out, err

@@ -279,8 +279,11 @@ func (h *runsHandlers) runs(c *gin.Context) {
 			} else if check.WindowsCodex != nil {
 				switch {
 				case req.Input != "":
-					check.Blocker = "Windows 只读任务不接受追加输入"
-				case !check.WindowsCodex.ValidMaterial():
+					check.Blocker = "Windows 任务不接受追加输入"
+					if check.WindowsCodex.RoleSetSHA256 != "" {
+						check.WindowsCodex = nil
+					}
+				case check.WindowsCodex.RoleSetSHA256 == "" && !check.WindowsCodex.ValidMaterial():
 					check.Blocker = "请核对预置文件并填写 64 位 SHA-256"
 				}
 			}

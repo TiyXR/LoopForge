@@ -53,6 +53,9 @@ func FreezeWindowsCodexRole(t RunnerTask, key, ruleVersion, schema string) (Wind
 		return none, errWindowsRole
 	}
 	s, a, ex := inv.WindowsCodex, inv.Agent, inv.Executor
+	if s.RoleSetSHA256 != "" && a.WindowsOutputSchema != schema {
+		return none, errWindowsRole
+	}
 	if s.MaterialPath != "" || s.MaterialSHA256 != "" || s.NodeID != t.NodeID || s.GateResultPath != inv.GateResultPath ||
 		s.CLIVersion != WindowsCodexVersion || s.AuthMode != RuntimeAuthLocal || t.RunnerID != s.RunnerID ||
 		s.ProjectID == "" || s.ProjectID != a.ProjectID || a.Shared || s.RunnerID == "" || a.ExecutionRunnerID != s.RunnerID ||

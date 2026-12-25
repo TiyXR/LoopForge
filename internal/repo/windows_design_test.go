@@ -40,10 +40,12 @@ func newWindowsQueue(t *testing.T) *windowsQueue {
 	t.Helper()
 	q := &windowsQueue{Store: newTestRunner(t), t: t}
 	q.check(q.PutProject(domain.Project{ID: "proj", Name: "Example", OwnerID: 1}))
+	repository := domain.Repository{ID: "repo", Name: "Example", ProjectID: "proj", DefaultBranch: "main"}
+	q.check(q.PutRepository(repository))
 	q.profile = domain.SandboxProfile{ID: "box", Name: "Project native", Driver: domain.SandboxDriverNative, ProjectID: "proj"}
 	q.check(q.PutSandbox(q.profile))
 	c := domain.WindowsCodexCatalog{Identity: domain.WindowsCodexIdentity{AccountAlias: strings.Repeat("2", 24), WorkspaceAlias: strings.Repeat("3", 24)},
-		Version: domain.WindowsCodexVersion, Models: []domain.CLIModel{{ID: "live", DiscoveredReasoningEfforts: &[]string{"high"}}}}
+		Version: domain.WindowsCodexVersion, Models: []domain.CLIModel{{ID: "gpt-6.3-astra", DiscoveredReasoningEfforts: &[]string{"high"}}}}
 	q.check(q.RegisterRunner(domain.Runner{ID: "pc", OwnerUserID: 1, OS: "windows", Arch: "amd64", Status: domain.RunnerStatusOnline,
 		RunnerVersion: domain.RunnerVersionWindowsRoles, Runtimes: []domain.RunnerRuntime{domain.WindowsCodexCatalog{}.Runtime("codex.exe")}}, false))
 	q.check(q.BeginWindowsCatalogProbe("pc", 1, "owner"))
@@ -54,15 +56,18 @@ func newWindowsQueue(t *testing.T) *windowsQueue {
 	q.check(q.PutRule(q.rule))
 	wf := domain.WorkflowDefinition{ID: "roles", Name: "Roles", ProjectID: "proj", SandboxProfileID: q.profile.ID, Status: "draft"}
 	nodes := make(map[string]*domain.NodeRun)
+	agents := make(map[string]domain.AgentDefinition)
 	for _, name := range []string{"requirement", "design", "change", "review", "test-report"} {
 		a := domain.AgentDefinition{ID: "role-" + name, Name: name, ProjectID: "proj", Version: 1, ExecutionRunnerID: "pc", ExecutorID: "codex",
-			Prompt: name + " " + queueRuleVersion, Model: "live", Effort: "high", Rules: []string{q.rule.ID},
+			Prompt: name + " " + queueRuleVersion, Model: c.Models[0].ID, Effort: "high", Rules: []string{q.rule.ID},
 			ArtifactOutputs: []domain.ArtifactContract{{Name: name, Path: name + ".json", Required: true, MediaType: "application/json"}}}
+		a.WindowsOutputSchema = TestWindowsOutputSchema(domain.WindowsRoleKey(a))
 		q.check(q.PutAgent(a))
-		wf.Nodes = append(wf.Nodes, domain.WorkflowNode{ID: name, Name: name, Type: "agent", AgentID: a.ID, ExecutionRunnerID: "pc", MaxAttempts: 1})
+		agents[a.ID] = a
+		wf.Nodes = append(wf.Nodes, domain.WorkflowNode{ID: name, Name: name, Type: "agent", AgentID: a.ID, ExecutionRunnerID: "pc", MaxAttempts: 1, OnFailure: "fail"})
 		nodes[name] = &domain.NodeRun{NodeID: name, Status: "pending"}
 	}
-	wf.Nodes[0].NodePrompt = `{"ruleId":"common","ruleSha256":"` + queueDigest(q.rule.Content) + `",` + queueGoal + `,` + queueScope + `}`
+	wf.Nodes[0].NodePrompt = `{"taskBranch":"codex/reader","ruleId":"common","ruleSha256":"` + queueDigest(q.rule.Content) + `",` + queueGoal + `,` + queueScope + `}`
 	wf.Nodes[1].DefaultTarget, wf.Nodes[3].JoinRule = "review", "none_failed_min_one_success"
 	wf.Edges = []domain.WorkflowEdge{
 		{Source: "requirement", Target: "design"},
@@ -71,10 +76,12 @@ func newWindowsQueue(t *testing.T) *windowsQueue {
 	q.check(q.PutWorkflow(wf))
 	wf, err := q.PublishWorkflow(wf.ID)
 	q.check(err)
-	sel := &domain.WindowsCodexSelection{WorkflowID: wf.ID, WorkflowRevision: wf.Revision, RunnerVersion: q.machine.RunnerVersion, SandboxProfileID: q.profile.ID, AuthMode: domain.RuntimeAuthLocal,
-		Identity: c.Identity, RunnerID: "pc", OwnerUserID: 1, ProjectID: "proj", CLIVersion: c.Version, Model: "live", Effort: "high"}
+	facts := domain.WindowsDesignFacts{Workflow: wf, Agents: agents, Rules: []domain.RuleDefinition{q.rule}, Repository: repository}
+	sel, err := facts.FreezeRoleSelection(domain.WindowsCodexSelection{RunnerVersion: q.machine.RunnerVersion, AuthMode: domain.RuntimeAuthLocal,
+		Identity: c.Identity, RunnerID: "pc", OwnerUserID: 1, CLIVersion: c.Version})
+	q.check(err)
 	q.run = domain.Run{ID: "work", WorkflowID: wf.ID, WorkflowSnapshot: wf, Nodes: nodes, Status: "running", ExecutionContext: domain.TelemetryContext{ProjectID: "proj", ResponsibleUserID: 1,
-		ExecutionRunnerID: "pc", WorkflowRunnerPinned: true, WindowsCodex: sel}}
+		ExecutionRunnerID: "pc", ExecutionMode: domain.ExecutionModeRunner, WorkflowRunnerPinned: true, WindowsCodex: &sel}}
 	q.check(q.PutRun(q.run))
 	q.check(q.TryAcquireRunLease(q.run.ID, "engine", 0, time.Minute))
 	q.run.Generation = 1
@@ -106,7 +113,7 @@ func (q *windowsQueue) next(node string) domain.RunnerTask {
 }
 
 func (q *windowsQueue) freeze(task domain.RunnerTask) {
-	role, err := domain.FreezeWindowsCodexRole(task, domain.WindowsRoleKey(task.Invocation.Agent), queueRuleVersion, `{"type":"object"}`)
+	role, err := domain.FreezeWindowsCodexRole(task, domain.WindowsRoleKey(task.Invocation.Agent), queueRuleVersion, task.Invocation.Agent.WindowsOutputSchema)
 	q.check(err)
 	task.Invocation.WindowsRole = &role
 }
@@ -210,6 +217,38 @@ func (q *windowsQueue) rejectClaim(task domain.RunnerTask) {
 
 func TestWindowsRoleQueueRechecks(t *testing.T) {
 	for name, change := range map[string]func(*windowsQueue){
+		"later-review-role": func(q *windowsQueue) {
+			a, _ := q.Agent("role-review")
+			a.Prompt += " changed"
+			q.check(q.PutAgent(a))
+		},
+		"later-test-schema": func(q *windowsQueue) {
+			a, _ := q.Agent("role-test-report")
+			a.WindowsOutputSchema += " "
+			q.check(q.PutAgent(a))
+		},
+		"rule-priority": func(q *windowsQueue) {
+			q.rule.Priority++
+			q.check(q.PutRule(q.rule))
+		},
+		"repository-moved": func(q *windowsQueue) {
+			q.check(q.PutProject(domain.Project{ID: "elsewhere", Name: "Elsewhere", OwnerID: 1}))
+			r, _ := q.Repository("repo")
+			r.ProjectID = "elsewhere"
+			q.check(q.PutRepository(r))
+		},
+		"run-repository-injected": func(q *windowsQueue) {
+			q.run.Repository.RepositoryID = "repo"
+			q.check(q.PutRun(q.run))
+		},
+		"legacy-unfrozen-selection": func(q *windowsQueue) {
+			q.run.ExecutionContext.WindowsCodex.RoleSetSHA256 = ""
+			q.check(q.PutRun(q.run))
+		},
+		"shared-sandbox": func(q *windowsQueue) {
+			q.profile.Shared = true
+			q.check(q.PutSandbox(q.profile))
+		},
 		"agent-edited": func(q *windowsQueue) {
 			a, _ := q.Agent("role-change")
 			a.Prompt += " updated"

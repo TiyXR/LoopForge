@@ -52,33 +52,48 @@ func (rt RunnerRuntime) WindowsCodexReadyFor(version string) bool {
 		rt.WindowsIdentity.Valid() && rt.Version == WindowsCodexVersion
 }
 
+type WindowsRoleSummary struct {
+	Key          string `json:"key"`
+	NodeID       string `json:"nodeId"`
+	AgentID      string `json:"agentId"`
+	AgentVersion int    `json:"agentVersion"`
+}
+
 // WindowsCodexSelection is frozen in the Run and carried by its invocation.
 // The account catalog stays on the machine record. No credentials travel.
 type WindowsCodexSelection struct {
-	WorkflowID       string               `json:"workflowId"`
-	WorkflowRevision int                  `json:"workflowRevision"`
-	RunnerVersion    string               `json:"runnerVersion"`
-	SandboxProfileID string               `json:"sandboxProfileId"`
-	AuthMode         string               `json:"authMode"`
-	AgentPromptHash  string               `json:"agentPromptHash"`
-	MaterialPath     string               `json:"materialPath,omitempty"`
-	MaterialSHA256   string               `json:"materialSHA256,omitempty"`
-	Identity         WindowsCodexIdentity `json:"identity"`
-	GateResultPath   string               `json:"gateResultPath"`
-	RunnerID         string               `json:"runnerId"`
-	OwnerUserID      int64                `json:"ownerUserId"`
-	ProjectID        string               `json:"projectId"`
-	NodeID           string               `json:"nodeId"`
-	AgentID          string               `json:"agentId"`
-	AgentVersion     int                  `json:"agentVersion"`
-	CLIVersion       string               `json:"cliVersion"`
-	Model            string               `json:"model"`
-	Effort           string               `json:"effort"`
+	WorkflowID       string                `json:"workflowId"`
+	WorkflowRevision int                   `json:"workflowRevision"`
+	RunnerVersion    string                `json:"runnerVersion"`
+	SandboxProfileID string                `json:"sandboxProfileId"`
+	AuthMode         string                `json:"authMode"`
+	AgentPromptHash  string                `json:"agentPromptHash"`
+	MaterialPath     string                `json:"materialPath,omitempty"`
+	MaterialSHA256   string                `json:"materialSHA256,omitempty"`
+	RoleSetSHA256    string                `json:"roleSetSHA256,omitempty"`
+	Roles            [5]WindowsRoleSummary `json:"roles,omitzero"`
+	RepositoryID     string                `json:"repositoryId,omitempty"`
+	TaskBranch       string                `json:"taskBranch,omitempty"`
+	Service          string                `json:"service,omitempty"`
+	BaselineSHA      string                `json:"baselineSha,omitempty"`
+	Identity         WindowsCodexIdentity  `json:"identity"`
+	GateResultPath   string                `json:"gateResultPath"`
+	RunnerID         string                `json:"runnerId"`
+	OwnerUserID      int64                 `json:"ownerUserId"`
+	ProjectID        string                `json:"projectId"`
+	NodeID           string                `json:"nodeId"`
+	AgentID          string                `json:"agentId"`
+	AgentVersion     int                   `json:"agentVersion"`
+	CLIVersion       string                `json:"cliVersion"`
+	Model            string                `json:"model"`
+	Effort           string                `json:"effort"`
 }
 
 func (s WindowsCodexSelection) ValidMaterial() bool {
 	_, err := hex.DecodeString(s.MaterialSHA256)
-	return s.MaterialPath == WindowsCodexMaterialPath && len(s.MaterialSHA256) == 64 && err == nil
+	return s.MaterialPath == WindowsCodexMaterialPath && len(s.MaterialSHA256) == 64 && err == nil &&
+		s.RoleSetSHA256 == "" && s.Roles == [5]WindowsRoleSummary{} && s.RepositoryID == "" &&
+		s.TaskBranch == "" && s.Service == "" && s.BaselineSHA == ""
 }
 
 func (g GateResult) MatchesWindowsCodexResult(line string) bool {
@@ -117,7 +132,7 @@ func (r Runner) CheckWindowsCodexSelection(s *WindowsCodexSelection) error {
 }
 
 func (s WindowsCodexSelection) CheckRole(role AgentDefinition) error {
-	if role.ProjectID != s.ProjectID || role.Shared || role.ExecutionRunnerID != s.RunnerID ||
+	if role.WindowsOutputSchema != "" || role.ProjectID != s.ProjectID || role.Shared || role.ExecutionRunnerID != s.RunnerID ||
 		role.ExecutorID != "codex" || role.ID != s.AgentID || role.Version < 1 || role.Version != s.AgentVersion ||
 		!strings.Contains(role.Prompt, WindowsCodexMaterialPath) || !strings.Contains(role.Prompt, "submit_gate_result") ||
 		strings.Contains(role.Prompt, "{{") || ContentHash(role.Prompt) != s.AgentPromptHash ||

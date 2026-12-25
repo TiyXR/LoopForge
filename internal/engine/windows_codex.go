@@ -37,6 +37,25 @@ func (e *Engine) selectWindowsCodex(wf domain.WorkflowDefinition, ec *domain.Tel
 		wf.ProjectID == "" || wf.ProjectID != ec.ProjectID || wf.Generic || wf.Shared {
 		return apperr.New(apperr.Conflict, "Windows 个人执行机器仅允许机主在本项目手动启动已指定机器的 LOOP")
 	}
+	if !r.WindowsCodexReady() {
+		return apperr.New(apperr.Conflict, domain.WindowsCodexUnavailable)
+	}
+	if r.RunnerVersion == domain.RunnerVersionWindowsRoles && len(wf.Nodes) > 1 {
+		if len(repositories) != 0 || ec.ExecutionMode != domain.ExecutionModeRunner ||
+			ec.TaskID != "" || ec.ClarificationInput != nil || len(ec.EvolutionCanaryIDs) != 0 ||
+			ec.KnowledgeRefs != nil && len(*ec.KnowledgeRefs) != 0 || preview && requested != nil {
+			return apperr.New(apperr.Conflict, "Windows 多角色流程只使用已发布简报指定的本地仓库，不接受材料或外部输入")
+		}
+		selection, err := e.windowsRoleSelection(wf, r)
+		if err != nil {
+			return apperr.New(apperr.Conflict, err.Error())
+		}
+		if !preview && (requested == nil || *requested != selection) {
+			return apperr.New(apperr.Conflict, "Windows 机器、账号、流程、角色、规则或仓库未确认或已变化，请重新预检")
+		}
+		ec.WindowsCodex = &selection
+		return nil
+	}
 	if len(wf.Nodes) != 1 || wf.Nodes[0].Type != "agent" || strings.TrimSpace(wf.Nodes[0].ExecutionRunnerID) != r.ID ||
 		len(wf.Edges) != 0 || wf.AutoSelectSandbox || wf.BrowserVerification || wf.Preview != nil ||
 		len(repositories)+len(wf.ProjectCredentialIDs)+len(wf.Requirements) != 0 || ec.KnowledgeRefs != nil && len(*ec.KnowledgeRefs) != 0 {
@@ -47,9 +66,6 @@ func (e *Engine) selectWindowsCodex(wf domain.WorkflowDefinition, ec *domain.Tel
 		n.TaskPrompt != "" || n.NodePrompt != "" || n.RejectTo != "" || n.OnFailure != "fail" ||
 		n.ExecutionScope == domain.ExecutionScopeRepositories || n.ExecutorID != "" && n.ExecutorID != "codex" || n.MaxAttempts != 1 || n.MaxReworks != 0 {
 		return apperr.New(apperr.Conflict, "Windows Codex 单节点不支持脚本、外部输入、重试或其他执行器")
-	}
-	if !r.WindowsCodexReady() {
-		return apperr.New(apperr.Conflict, domain.WindowsCodexUnavailable)
 	}
 	role, found := workflowAgent(e.repo, wf, n.AgentID)
 	if !found {
@@ -80,6 +96,41 @@ func (e *Engine) selectWindowsCodex(wf domain.WorkflowDefinition, ec *domain.Tel
 	}
 	ec.WindowsCodex = selection
 	return nil
+}
+
+func (e *Engine) windowsRoleSelection(wf domain.WorkflowDefinition, r domain.Runner) (domain.WindowsCodexSelection, error) {
+	var none domain.WindowsCodexSelection
+	f := domain.WindowsDesignFacts{Workflow: wf, Agents: make(map[string]domain.AgentDefinition)}
+	for _, n := range wf.Nodes {
+		role, ok := e.repo.Agent(n.AgentID)
+		if !ok || safeRunnerPath(n.ID) != n.ID {
+			return none, apperr.New(apperr.Conflict, "Windows 角色不可用或节点标识无法用于 Gate 路径")
+		}
+		f.Agents[role.ID] = role
+	}
+	flow, err := domain.CheckWindowsDesignWorkflow(wf, f.Agents)
+	if err != nil {
+		return none, err
+	}
+	// Project repository metadata is only an authorization check. Never
+	// give branch planning or checkout a repository context for this run.
+	repository, ok := e.repo.Repository(flow.Brief.Repository)
+	if !ok {
+		return none, apperr.New(apperr.Conflict, "简报指定的仓库未在当前项目登记")
+	}
+	f.Repository, f.Rules = repository, e.repo.Rules()
+	rt := r.Runtimes[0]
+	s, err := f.FreezeRoleSelection(domain.WindowsCodexSelection{
+		RunnerVersion: r.RunnerVersion, RunnerID: r.ID, OwnerUserID: r.OwnerUserID,
+		Identity: rt.WindowsIdentity, CLIVersion: rt.Version, AuthMode: rt.AuthMode,
+	})
+	if err != nil {
+		return none, err
+	}
+	if err := r.CheckWindowsCodexSelection(&s); err != nil {
+		return none, err
+	}
+	return s, nil
 }
 
 func runnerSupportsProfile(r domain.Runner, ec domain.TelemetryContext, p domain.SandboxProfile) bool {

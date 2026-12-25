@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"agentflow/internal/domain"
+	"agentflow/internal/repo"
 )
 
 // These fixtures start at the RunnerTask boundary. CLI event parsing, Gate
@@ -28,24 +29,26 @@ type windowsDesignCase struct {
 func designCase(t *testing.T, requirement, design string) *windowsDesignCase {
 	t.Helper()
 	wf := domain.WorkflowDefinition{ID: "flow", Version: 1, Revision: 7, PublishedRevision: 7, Status: "published", ProjectID: "project", SandboxProfileID: "profile"}
-	machine := domain.WindowsCodexSelection{Model: "test-model", Effort: "high", RunnerVersion: domain.RunnerVersionWindowsRoles, ProjectID: wf.ProjectID, WorkflowID: wf.ID, WorkflowRevision: wf.Revision, OwnerUserID: 42, RunnerID: "runner",
+	machine := domain.WindowsCodexSelection{Model: "gpt-6.3-astra", Effort: "high", RunnerVersion: domain.RunnerVersionWindowsRoles, ProjectID: wf.ProjectID, WorkflowID: wf.ID, WorkflowRevision: wf.Revision, OwnerUserID: 42, RunnerID: "runner",
 		Identity: domain.WindowsCodexIdentity{AccountAlias: strings.Repeat("1", 24), WorkspaceAlias: strings.Repeat("2", 24)},
 		AuthMode: domain.RuntimeAuthLocal, CLIVersion: domain.WindowsCodexVersion, SandboxProfileID: wf.SandboxProfileID}
 	f := &windowsDesignCase{}
 	f.Run = domain.Run{ID: "run", WorkflowID: wf.ID, Status: "running", Nodes: map[string]*domain.NodeRun{},
-		ExecutionContext: domain.TelemetryContext{WindowsCodex: &machine, ProjectID: wf.ProjectID, ExecutionRunnerID: machine.RunnerID, WorkflowRunnerPinned: true, ResponsibleUserID: machine.OwnerUserID}}
+		ExecutionContext: domain.TelemetryContext{WindowsCodex: &machine, ProjectID: wf.ProjectID, ExecutionMode: domain.ExecutionModeRunner, ExecutionRunnerID: machine.RunnerID, WorkflowRunnerPinned: true, ResponsibleUserID: machine.OwnerUserID}}
+	f.Repository = domain.Repository{ID: "app", ProjectID: wf.ProjectID, DefaultBranch: "main"}
 	f.Rules = []domain.RuleDefinition{{ID: "policy", ProjectID: wf.ProjectID, Priority: 100, Content: "common " + designTestRule + "\nconstraints"}}
 	f.Agents = map[string]domain.AgentDefinition{}
 	for i, name := range []string{"requirement", "design", "change", "review", "test-report"} {
 		agent := domain.AgentDefinition{ID: "project-" + name, Version: i + 2, ProjectID: wf.ProjectID, Prompt: name + " " + designTestRule, ExecutorID: "codex",
-			Model: "test-model", Effort: "high", ExecutionRunnerID: machine.RunnerID, Rules: []string{"policy"},
+			Model: machine.Model, Effort: machine.Effort, ExecutionRunnerID: machine.RunnerID, Rules: []string{"policy"},
 			ArtifactOutputs: []domain.ArtifactContract{{Name: name, Path: name + ".json", Required: true, MediaType: "application/json"}}}
+		agent.WindowsOutputSchema = repo.TestWindowsOutputSchema(domain.WindowsRoleKey(agent))
 		f.Agents[agent.ID] = agent
-		node := domain.WorkflowNode{ID: fmt.Sprintf("n%d", i), Name: name, Type: "agent", AgentID: agent.ID, ExecutionRunnerID: machine.RunnerID, MaxAttempts: 1}
+		node := domain.WorkflowNode{ID: fmt.Sprintf("n%d", i), Name: name, Type: "agent", AgentID: agent.ID, ExecutionRunnerID: machine.RunnerID, MaxAttempts: 1, OnFailure: "fail"}
 		wf.Nodes = append(wf.Nodes, node)
 		f.Run.Nodes[node.ID] = &domain.NodeRun{NodeID: node.ID, Status: "pending"}
 	}
-	wf.Nodes[0].NodePrompt = `{"ruleId":"policy","ruleSha256":"ebe111ba53d67de7be56fd0e74251e45639ddf189387a62c161e5f4751f93c16",` + designTestGoal + `,` + designTestScope + `}`
+	wf.Nodes[0].NodePrompt = `{"taskBranch":"codex/reader","ruleId":"policy","ruleSha256":"ebe111ba53d67de7be56fd0e74251e45639ddf189387a62c161e5f4751f93c16",` + designTestGoal + `,` + designTestScope + `}`
 	wf.Nodes[1].DefaultTarget = "n3"
 	wf.Nodes[3].JoinRule = "none_failed_min_one_success"
 	wf.Edges = []domain.WorkflowEdge{
@@ -56,6 +59,11 @@ func designCase(t *testing.T, requirement, design string) *windowsDesignCase {
 		{Source: "n3", Target: "n4"},
 	}
 	f.Workflow, f.Run.WorkflowSnapshot = wf, wf
+	var err error
+	machine, err = f.FreezeRoleSelection(machine)
+	if err != nil {
+		t.Fatal(err)
+	}
 	f.Run.WorkflowSnapshot.Nodes = slices.Clone(wf.Nodes)
 	f.Run.WorkflowSnapshot.Edges = slices.Clone(wf.Edges)
 	f.Requirements = f.complete(t, 0, requirement)
@@ -79,7 +87,7 @@ func (f *windowsDesignCase) task(t *testing.T, i int) domain.RunnerTask {
 	}
 	task := domain.RunnerTask{ID: "task-" + n.ID, RunID: f.Run.ID, NodeID: n.ID, RunnerID: s.RunnerID, Provider: "codex", Invocation: inv,
 		Prompt: f.Workflow.Nodes[0].NodePrompt, Status: domain.RunnerTaskQueued}
-	role, err := domain.FreezeWindowsCodexRole(task, domain.WindowsRoleKey(a), designTestRule, `{"type":"object"}`)
+	role, err := domain.FreezeWindowsCodexRole(task, domain.WindowsRoleKey(a), designTestRule, a.WindowsOutputSchema)
 	if err != nil {
 		t.Fatal(err)
 	}

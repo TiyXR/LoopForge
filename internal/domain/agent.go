@@ -97,8 +97,11 @@ type AgentDefinition struct {
 	Loop              AgentLoopPolicy          `json:"loop"`
 	Interventions     []HumanInterventionPoint `json:"interventions,omitempty"`
 	ArtifactOutputs   []ArtifactContract       `json:"artifactOutputs,omitempty"`
-	Verification      []VerificationGate       `json:"verification"`
-	UpdatedAt         time.Time                `json:"updatedAt"`
+	// WindowsOutputSchema is supplied by the project with its private role.
+	// The platform and the runner do not ship a copy of the role templates.
+	WindowsOutputSchema string             `json:"windowsOutputSchema,omitempty"`
+	Verification        []VerificationGate `json:"verification"`
+	UpdatedAt           time.Time          `json:"updatedAt"`
 }
 
 // AgentHook is a role-scoped lifecycle script. The runtime compiles the common

@@ -114,6 +114,14 @@ func (h *catalogHandlers) validateRoleRunnerBinding(c *gin.Context, role domain.
 	if !h.requireRunnerBinding(c, role.ProjectID, role.ExecutionRunnerID, stored) {
 		return false
 	}
+	if role.WindowsOutputSchema != "" {
+		runner, ok := h.repo.Runner(role.ExecutionRunnerID)
+		if !ok || !runner.IsWindows() || runner.RunnerVersion != domain.RunnerVersionWindowsRoles ||
+			role.ProjectID == "" || role.Shared || !role.ValidWindowsOutputSchema() {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "请将完整的角色输出契约绑定到本项目的 Windows 多角色执行机器"})
+			return false
+		}
+	}
 	// Sharing alone changes the scope of a local login, even if the
 	// selected machine, CLI, model and effort remain unchanged.
 	if id := strings.TrimSpace(role.ExecutionRunnerID); role.Shared && id != "" {

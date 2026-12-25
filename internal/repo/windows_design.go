@@ -111,6 +111,13 @@ func loadWindowsDesignFacts(tx *gorm.DB, row runRow, pending *domain.RunnerTask)
 	if err != nil {
 		return f, err
 	}
+	if f.Repository, ok = s.Repository(flow.Brief.Repository); !ok {
+		return f, ErrRunDecisionStale
+	}
+	profile, ok := s.WorkflowSandbox(f.Workflow.SandboxProfileID)
+	if !ok || !profile.WindowsCodexProfile() || profile.Shared || profile.ProjectID != f.Workflow.ProjectID {
+		return f, ErrRunDecisionStale
+	}
 	f.Rules = s.Rules()
 	if err := s.loadRunNodes(&f.Run); err != nil {
 		return f, err

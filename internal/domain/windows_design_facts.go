@@ -20,6 +20,7 @@ type WindowsRoleEvidence struct {
 type WindowsDesignFacts struct {
 	Run                  Run
 	Workflow             WorkflowDefinition
+	Repository           Repository
 	Agents               map[string]AgentDefinition
 	Rules                []RuleDefinition
 	Requirements, Design WindowsRoleEvidence
@@ -33,7 +34,26 @@ func (f WindowsDesignFacts) currentFlow() (WindowsDesignFlow, error) {
 		!reflect.DeepEqual(snapshot.Edges, wf.Edges) {
 		return WindowsDesignFlow{}, errDesignBrief
 	}
-	return CheckWindowsDesignWorkflow(wf, f.Agents)
+	ctx := r.ExecutionContext
+	base := ctx.WindowsCodex
+	if base == nil || r.Repository != (RepositoryContext{}) || len(r.Repositories) != 0 || r.Input != "" ||
+		ctx.ExecutionMode != ExecutionModeRunner || ctx.ExecutionPinned || ctx.ExecutionPool != "" ||
+		ctx.ParentRunID != "" || ctx.WorkspaceRunID != "" || ctx.IssueID != "" || ctx.IssueRunnerID != "" ||
+		ctx.BotOriginID != "" || ctx.ScheduleJobID != "" || ctx.SharedScheduleID != "" || ctx.IsEvolutionReplay() ||
+		len(ctx.EvolutionCanaryIDs) != 0 || ctx.ClarificationInput != nil || ctx.KnowledgeRefs != nil && len(*ctx.KnowledgeRefs) != 0 ||
+		snapshot.SandboxProfileID != wf.SandboxProfileID || len(snapshot.ExecutorDefaults) != 0 ||
+		snapshot.AutoSelectSandbox || snapshot.BrowserVerification || snapshot.Preview != nil ||
+		len(snapshot.ProjectCredentialIDs)+len(snapshot.Requirements) != 0 {
+		return WindowsDesignFlow{}, errWindowsRole
+	}
+	flow, err := CheckWindowsDesignWorkflow(wf, f.Agents)
+	if err != nil {
+		return WindowsDesignFlow{}, err
+	}
+	if want, err := f.roleSelection(flow, *base); err != nil || want != *base {
+		return WindowsDesignFlow{}, errWindowsRole
+	}
+	return flow, nil
 }
 
 // A manual retry adds one attempt to the run snapshot, leaving the published
@@ -109,7 +129,9 @@ func (f WindowsDesignFacts) checkInvocation(flow WindowsDesignFlow, task RunnerT
 	// The platform supplies only the published brief. Per-attempt inputs and
 	// feedback must stay separate from the reviewed prompt.
 	brief := slices.IndexFunc(f.Workflow.Nodes, func(n WorkflowNode) bool { return n.ID == flow.Requirements })
-	if task.Prompt != f.Workflow.Nodes[brief].NodePrompt || base.Model != agent.Model || base.Effort != agent.Effort {
+	if task.Prompt != f.Workflow.Nodes[brief].NodePrompt || base.Model != agent.Model || base.Effort != agent.Effort ||
+		inv.Repository != nil || len(inv.Repositories) != 0 || agent.WindowsOutputSchema != inv.WindowsRole.Schema ||
+		inv.Agent.WindowsOutputSchema != agent.WindowsOutputSchema {
 		return errWindowsRole
 	}
 	want := *base
@@ -123,32 +145,11 @@ func (f WindowsDesignFacts) checkInvocation(flow WindowsDesignFlow, task RunnerT
 	// header alone does not rule out an edit to its text or priority.
 	live := *inv
 	live.Agent = agent
-	relevant := make(map[string]RuleDefinition)
-	for _, rule := range f.Rules {
-		if (rule.ProjectID == ctx.ProjectID || rule.Shared) && (slices.Contains(agent.Rules, rule.ID) ||
-			rule.Global && slices.Contains(rule.WorkflowIDs, f.Workflow.ID)) {
-			if _, duplicate := relevant[rule.ID]; duplicate {
-				return errWindowsRole
-			}
-			relevant[rule.ID] = rule
-		}
-	}
-	common, ok := relevant[flow.Brief.RuleID]
-	if len(relevant) != 1 || !ok || common.Shared || common.ProjectID != ctx.ProjectID || windowsDigest(common.Content) != flow.Brief.RuleSHA256 {
+	common, err := f.commonRule(flow.Brief)
+	if err != nil || len(inv.Assets.Rules) != 1 || inv.Assets.Rules[0].Global || inv.Assets.Rules[0].Shared {
 		return errWindowsRole
 	}
-	live.Assets.Rules = slices.Clone(inv.Assets.Rules)
-	for i, frozen := range inv.Assets.Rules {
-		current, ok := relevant[frozen.ID]
-		if !ok {
-			return errWindowsRole
-		}
-		live.Assets.Rules[i] = current
-		delete(relevant, frozen.ID)
-	}
-	if len(relevant) != 0 {
-		return errWindowsRole
-	}
+	live.Assets.Rules = []RuleDefinition{common}
 	task.Invocation = &live
 	return inv.WindowsRole.Check(task)
 }

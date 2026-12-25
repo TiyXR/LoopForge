@@ -189,7 +189,7 @@ func (e *Engine) startWorkflowDefinitionSeeded(ctx context.Context, wf domain.Wo
 		return domain.Run{}, err
 	}
 	if executionContext.WindowsCodex != nil && input != "" {
-		return domain.Run{}, apperr.New(apperr.Conflict, "Windows 只读任务仅使用已确认的角色说明，不接受追加输入")
+		return domain.Run{}, apperr.New(apperr.Conflict, "Windows 任务仅使用已确认的角色说明和简报，不接受追加输入")
 	}
 	if len(wf.ProjectCredentialIDs) > 0 {
 		if _, err := e.ResolveRunProjectCredentialEnv(context.Background(), domain.Run{WorkflowSnapshot: wf, ExecutionContext: executionContext}); err != nil {
@@ -237,7 +237,7 @@ func (e *Engine) startWorkflowDefinitionSeeded(ctx context.Context, wf domain.Wo
 		wf.SandboxProfileID = profile.ID
 	}
 	wf.ExecutorDefaults = nil
-	if !autoAssign {
+	if !autoAssign && (executionContext.WindowsCodex == nil || executionContext.WindowsCodex.RoleSetSHA256 == "") {
 		if err := e.requireProjectCredentialRunner(wf, executionContext.ExecutionRunnerID); err != nil {
 			return domain.Run{}, err
 		}

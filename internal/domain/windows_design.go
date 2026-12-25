@@ -35,8 +35,10 @@ type windowsScope struct {
 }
 
 type WindowsDesignBrief struct {
-	RuleID     string `json:"ruleId"`
-	RuleSHA256 string `json:"ruleSha256"`
+	RuleID        string `json:"ruleId"`
+	RuleSHA256    string `json:"ruleSha256"`
+	TaskBranch    string `json:"taskBranch"`
+	Configuration string `json:"configuration,omitempty"`
 	windowsGoal
 	windowsScope
 }
@@ -76,9 +78,11 @@ func CheckWindowsDesignWorkflow(wf WorkflowDefinition, agents map[string]AgentDe
 		*slot, runner = node.ID, node.ExecutionRunnerID
 		switch key {
 		case "requirements":
-			if !decodeWindowsDocument(node.NodePrompt, &flow.Brief) || !flow.Brief.valid() {
-				return flow, errDesignBrief
+			brief, err := ParseWindowsDesignBrief(node.NodePrompt)
+			if err != nil {
+				return flow, err
 			}
+			flow.Brief = brief
 		case "design":
 			target = node.DefaultTarget
 		case "review":
@@ -131,11 +135,22 @@ func CheckWindowsDesignWorkflow(wf WorkflowDefinition, agents map[string]AgentDe
 	return flow, nil
 }
 
+// ParseWindowsDesignBrief validates the original published NodePrompt. Keep
+// the exact input bytes when handing the brief to another role.
+func ParseWindowsDesignBrief(raw string) (WindowsDesignBrief, error) {
+	var b WindowsDesignBrief
+	if !decodeWindowsDocument(raw, &b) || !b.valid() {
+		return WindowsDesignBrief{}, errDesignBrief
+	}
+	return b, nil
+}
+
 func (b WindowsDesignBrief) valid() bool {
 	_, shaErr := hex.DecodeString(b.BaselineSHA)
 	_, ruleErr := hex.DecodeString(b.RuleVersion)
 	_, digestErr := hex.DecodeString(b.RuleSHA256)
 	if len(b.RuleSHA256) != 64 || digestErr != nil || !nonblank(b.RuleID, b.RequirementID, b.Repository, b.Service, b.Goal) || b.Revision < 1 ||
+		!strings.HasPrefix(b.TaskBranch, "codex/") || !ValidNewWorkBranchName(b.TaskBranch) || b.Repository != strings.TrimSpace(b.Repository) ||
 		len(b.BaselineSHA) != 40 || shaErr != nil || len(b.RuleVersion) != 40 || ruleErr != nil ||
 		len(b.AcceptanceIDs) == 0 || !uniqueList(b.AcceptanceIDs) || !uniqueList(b.AllowedFiles) ||
 		!uniqueList(b.Dependencies) || !uniqueList(b.RemoveDependencies) {

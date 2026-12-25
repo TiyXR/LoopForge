@@ -182,17 +182,27 @@ func (f WindowsDesignFacts) CheckDevelopment(task RunnerTask) (WindowsDesignDeci
 // encoding/json accepts repeated object names and case-insensitive aliases.
 // In particular, "Decision" cannot be treated as /decision by the router.
 func decodeWindowsDocument(raw string, dst any) bool {
+	return decodeWindowsJSON(raw, dst, false)
+}
+
+// Only schemas and downstream reports have nullable fields. The report
+// reader still requires its caller to validate each field's nullability.
+func decodeWindowsReport(raw string, dst any) bool {
+	return decodeWindowsJSON(raw, dst, true)
+}
+
+func decodeWindowsJSON(raw string, dst any, allowNull bool) bool {
 	dec := json.NewDecoder(strings.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if dec.Decode(dst) != nil || dec.Decode(new(json.RawMessage)) != io.EOF {
 		return false
 	}
-	return uniqueWindowsFields(json.NewDecoder(strings.NewReader(raw)))
+	return uniqueWindowsFields(json.NewDecoder(strings.NewReader(raw)), allowNull)
 }
 
-func uniqueWindowsFields(dec *json.Decoder) bool {
+func uniqueWindowsFields(dec *json.Decoder, allowNull bool) bool {
 	tok, err := dec.Token()
-	if err != nil || tok == nil {
+	if err != nil || tok == nil && !allowNull {
 		return false
 	}
 	if tok != json.Delim('{') && tok != json.Delim('[') {
@@ -209,7 +219,7 @@ func uniqueWindowsFields(dec *json.Decoder) bool {
 			}
 			names[folded] = true
 		}
-		if !uniqueWindowsFields(dec) {
+		if !uniqueWindowsFields(dec, allowNull) {
 			return false
 		}
 	}
