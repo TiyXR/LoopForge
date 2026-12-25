@@ -2,6 +2,17 @@
 
 Preserve the platform architecture; keep deployment-specific adapters isolated. Detailed source synchronization records are maintained locally and are not required for community changes. The original local workflow runtime lives in `local/`; follow `local/AGENTS.md` there. Never copy private deployment files, credentials, staff data, or internal infrastructure into this repository.
 
+## TiyLoop Fork 共同规则
+
+规则来源为 `TiyXR/TiyLoop` 提交 `ab4c6f789c0326023606603d701fff9af6148c79` 的 `AGENTS.md`、`docs/zh-CN/agents/service-scope.md`、`docs/zh-CN/agents/git-workspaces.md` 和 `docs/zh-CN/development/loopforge/fork.md`。独立会话直接按下列条款执行。首次接入、规则变更和合入上游后，在两仓分别用干净会话核对实际加载的指令与角色模板版本。缺失、过期或冲突时先暂停受影响的开发，修订并复验。
+
+- **任务。** 每项只交付一个业务结果，限定一个服务。核对当前需求修订、仓库、基线、改动范围和验收条件。只加载相关材料，交接结论和证据位置。用户纠正后更新修订，反复失败时停下重析，偏题时用最新简报重开会话。无关问题另记，达标即停。质量优先于节省用量。
+- **设计先行。** 设计 Agent 先查现有功能、配置和 API，再联网比较成熟开源产品、框架和库。不限搜索时机和次数，查询排除私有代码、任务数据和凭据。核实官方文档、版本、许可和适用性，记录来源、选择、缺口、清理项和验证办法。当前修订缺少有依据的设计时不得派发开发。新增依赖、选型或范围变化退回设计。
+- **实现与验收。** 优先配置或调用。自研限缺失的业务功能、必要适配和 TiyLoop 界面。保持模块单一职责，移除被替换的实现、入口、依赖、配置及失效测试，保留行为验证。遵守[贡献与测试要求](CONTRIBUTING.md)，核对中英文文档、链接和暂存差异。按同一候选提交独立评审并实测，缺证或必需检查失败不得验收，手动推进不改变 CI 结果。
+- **安全。** 两仓、Runner、脚本与测试均默认复用基础设施安全能力，去掉非必要要求。只有现成能力无法解决的严重问题可申请例外。逐项独立审核并由管理员明确批准范围后才能开发。合入或启用前须复测、独立评审，再由管理员按问题编号和精确提交逐项批准。禁止自批、默认或批量批准，范围或提交变化重新核准。
+- **工作区与 Git。** 原地串行修改，保留已有编辑。额外工程、检出、工作树、整套备份或批量复制须先说明理由、来源、目标、用量与保留方式并获准。以 `codex/tiyloop` 为长期分支，任务用 `codex/lf-<任务>`，`main` 保留作上游参考。核对差异后仅暂存任务文件，以 GitHub 登录名及隐私邮箱本地提交。每次推送须用户确认仓库、分支和范围，PR、合并与发布分别授权。
+- **交付。** GitHub 仅用于 TiyLoop 自身研发与构建，交付止于版本化离线包。安装、运行、升级、回退和受管产品留在本地，外部模型另行配置。客户仓库、任务、日志及数据留在本地。本地连接、凭据和运行产物不得进入 Git、构建上下文或模型输入。
+
 # AGENTS.md
 
 本文件面向所有在仓库内工作的 AI agent 与人类贡献者，约定 repo 层与 handler 层的结构规则。
@@ -79,9 +90,9 @@ Preserve the platform architecture; keep deployment-specific adapters isolated. 
 
 ## 前端设计参考（chatbot/、web/）
 
-1. 前端改动先读根目录 `design.md`，沿用其中的布局、图标、动效与交付约定。
-2. 视觉结构与布局参考 Grasp（MIT，许可见 `chatbot/src/assets/provider-logos/LICENSE.grasp`）。
-3. 图标、动效与组件设计语言参考 Harness UI（MIT，许可见 `web/app/harness-ui-LICENSE.txt`）。
+1. 前端改动先读根目录 [design.md](design.md)。P01 原样使用上游界面。自 P10 首次定制起，品牌、布局和组件以 TiyLoop 已确认的设计为准。只覆盖冲突的视觉条款，保留工程、交互、测试和交付约定。
+2. 上游视觉结构与布局参考 Grasp（MIT，许可见 `chatbot/src/assets/provider-logos/LICENSE.grasp`）。
+3. 上游图标、动效与组件设计语言参考 Harness UI（MIT，许可见 `web/app/harness-ui-LICENSE.txt`）。
 4. 引入上游素材或代码时保留 MIT 许可与来源说明，许可文件位置见
    `design.md`「设计参考」。
 
