@@ -194,10 +194,9 @@ function observeRun({id,lang,known={id},minimum=0,pause},notify,shared){
     const wait=retryAt-Date.now();
     if(wait<=6*60*60*1000)retryTimer=setTimeout(()=>{
       waiting=null;
-      // No stream yet means no server-side observer role. Subscribe before
-      // the read, including after the last tab closed and later reopened.
-      if(connected)void check();
-      else void subscribe(true,true);
+      // A cold retry is automatic too. Consult the coordinator before
+      // retrying either a rejected stream or a failed detail read.
+      void check();
     },Math.max(0,wait));
   }
   function raiseFloor(minimum){
@@ -237,6 +236,9 @@ function observeRun({id,lang,known={id},minimum=0,pause},notify,shared){
     const since=Date.now();
     schedule(since,since+(error.retry||0));
   }
+  function openStream(){
+    return get(`${base}/stream?after=${after}&logsAfter=${logsAfter}`,true);
+  }
   async function recover(){
     let duration=Math.min(300000,Math.max(floor,delay));
     let claim;
@@ -249,7 +251,19 @@ function observeRun({id,lang,known={id},minimum=0,pause},notify,shared){
       if(!claim||slot.headers.get('X-LoopForge-Run-Observer')!=='leader')return stop('manual');
       const inherited=Number(slot.headers.get('X-LoopForge-Wait-Ms'));
       if(inherited>duration&&inherited<=300000)duration=delay=inherited;
+      let stream;
+      if(!connected){
+        // Subscribe before the first read. If streaming is unavailable,
+        // use this same reservation for one authoritative check.
+        stream=null;
+        try{stream=await openStream()}
+        catch(error){
+          if(closed||follower||error.retry||[401,403,404,429].includes(error.status))throw error;
+        }
+        connected=true;
+      }
       await verify(record);
+      return stream;
     }catch(error){
       delay=Math.min(300000,Math.max(delay,floor)*2);
       if(claim&&!closed){
@@ -269,22 +283,20 @@ function observeRun({id,lang,known={id},minimum=0,pause},notify,shared){
     connection=new AbortController();
     guard();
     try{
-      await recover();
+      const stream=await recover();
       if(closed)return;
-      disconnect();
-      void subscribe(false);
+      if(stream===null)return retry(new Error('Stream unavailable'));
+      if(!stream)disconnect();
+      void subscribe(false,stream);
     }catch(error){retry(error)}
   }
-  async function subscribe(initial,resuming=false){
-    connection=new AbortController();
+  async function subscribe(initial,stream){
+    if(!stream)connection=new AbortController();
     guard();
     try{
-      const response=await get(`${base}/stream?after=${after}&logsAfter=${logsAfter}`,true);
+      const response=stream||await openStream();
       connected=true;
-      if(initial){
-        if(resuming)await recover();
-        else await verify();
-      }
+      if(initial)await verify();
       if(closed)return;
       let received=false;
       guard();
@@ -306,19 +318,7 @@ function observeRun({id,lang,known={id},minimum=0,pause},notify,shared){
         else await accept(run,payload);
       });
       retry(new Error('Disconnected'));
-    }catch(error){
-      if(resuming&&!latest){
-        // A permanently unavailable stream must not hide a finished run.
-        // Respect a server deadline before trying a different transport.
-        if(!closed&&!follower&&!connected&&!error.retry&&![401,403,404,429].includes(error.status)){
-          disconnect();
-          connected=true;
-          return check();
-        }
-        delay=Math.min(300000,delay*2);
-      }
-      retry(error);
-    }
+    }catch(error){retry(error)}
   }
   if(pause)queueMicrotask(()=>{if(!closed)schedule(pause.since,pause.retryAt)});
   else void subscribe(true);

@@ -623,6 +623,32 @@ test('a successor doubles the inherited delay when its first recovery is unchang
   a.detach();
 });
 
+for(const retry of [0,90]){
+  test('a cold stream retry waits behind another browser service deadline, retry='+retry,async()=>{
+    const a=fixture(),b=fixture();
+    let until=0;
+    a.state.elect=b.state.elect=(now,duration,claim,backoff)=>{
+      if(backoff){until=Math.max(until,now+backoff);return 'recorded'}
+      return now<until?'follower':'leader';
+    };
+    const limited=seconds=>new Response('',{status:429,headers:{'Retry-After':String(seconds)}});
+    a.state.streamFailure=()=>retry?limited(retry):new Response('',{status:503});
+    const first=a.attach();
+    await flush();
+    await b.tick(1000);
+    b.state.streamFailure=()=>limited(420);
+    const second=b.attach();
+    await flush();
+    assert.equal(until,421000);
+    a.state.streamFailure=null;
+    await a.tick(420999);
+    assert.deepEqual(a.calls.filter(c=>c.method==='GET').map(c=>c.at),[0]);
+    assert.equal(first.messages.at(-1).stop,'manual');
+    second.detach();
+    assert.equal(a.timers.size+b.timers.size,0);
+  });
+}
+
 test('independent browsers losing successive leader streams do not both poll',async()=>{
   const a=fixture(),b=fixture();
   let until=0;
