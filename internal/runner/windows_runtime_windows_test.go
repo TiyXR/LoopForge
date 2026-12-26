@@ -46,12 +46,26 @@ func TestWindowsCodexRuntimeLifecycle(t *testing.T) {
 	if len(d.currentRuntimes()) != 1 || len(d.availableProviders()) != 0 {
 		t.Fatal("unverified runner must have one offline Codex installation")
 	}
-	// Fixture only; never send this capability to a real platform.
-	d.runtimes[0].Version = "0.179.0"
-	d.runtimes[0].WindowsIdentity = domain.WindowsCodexIdentity{AccountAlias: "111111111111111111111111", WorkspaceAlias: "222222222222222222222222"}
-	d.runtimes[0].Status = domain.RuntimeStatusOnline
-	d.runtimes[0].Capabilities = []string{domain.WindowsCodexCapability(Version())}
-	verified := d.runtimes[0]
+	// Start rechecks sharing and the catalog on the loopback platform.
+	// Use the lease fixture on both sides without reading any login data.
+	id := d.runnerID()
+	selection := boundWindowsTask(id, "fixture").Invocation.WindowsCodex
+	if err := store.PutProject(domain.Project{ID: selection.ProjectID, OwnerID: user.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetRunnerSharedProjects(id, user.ID, []string{selection.ProjectID}); err != nil {
+		t.Fatal(err)
+	}
+	catalog := domain.WindowsCodexCatalog{Version: selection.CLIVersion, Identity: selection.Identity,
+		Models: []domain.CLIModel{{ID: selection.Model, DiscoveredReasoningEfforts: &[]string{selection.Effort}}}}
+	if err := store.BeginWindowsCatalogProbe(id, user.ID, "fixture"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.FinishWindowsCatalogProbe(id, user.ID, "fixture", catalog); err != nil {
+		t.Fatal(err)
+	}
+	verified := catalog.RuntimeForRunner(d.runtimes[0].BinaryPath, Version())
+	d.runtimes[0] = verified
 	controlDone := make(chan struct{})
 	go func() { defer close(controlDone); d.controlLoop(ctx) }()
 	defer func() { cancel(); <-controlDone }()
