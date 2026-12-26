@@ -194,7 +194,7 @@ func (e *Engine) cleanupWorkspace(run domain.Run, now time.Time) {
 	runnerID := e.defaultExecutionRunner(run)
 	if !run.WorkspaceCleanedAt.IsZero() {
 		// A checkpoint claim marks the workspace before its files are removed.
-		// Only its lease holder may release the slot while cleanup is in flight.
+		// Only its lease holder may finish releasing the checkout.
 		if meta, ok := e.repo.WorkspaceCheckpoint(run.ID); ok && meta.LeaseUntil != nil && meta.LeaseUntil.After(now) {
 			return
 		}
@@ -228,7 +228,6 @@ func (e *Engine) cleanupWorkspace(run domain.Run, now time.Time) {
 			log.Printf("release borrowed LOOP admission %s: %v", run.ID, err)
 		} else if released {
 			e.publish(run.ID)
-			e.wakeRunClaimLoop()
 		}
 		return
 	}
@@ -295,7 +294,7 @@ func (e *Engine) cleanupWorkspace(run domain.Run, now time.Time) {
 	}
 	message := ""
 	if idleSOPStatus(run) && run.ExecutionContext.WindowsCodex == nil {
-		message = "工作区已达到空闲时限，已归档回收并释放运行名额"
+		message = "工作区已达到空闲时限，已归档回收"
 	}
 	e.releaseCleanedRunAdmission(run, message)
 	log.Printf("cleaned workspace %s", run.ID)
@@ -403,7 +402,6 @@ func (e *Engine) releaseCleanedRunAdmission(run domain.Run, message string) {
 		log.Printf("release cleaned run admission %s: %v", run.ID, err)
 	} else if released {
 		e.publish(run.ID)
-		e.wakeRunClaimLoop()
 	}
 }
 
@@ -529,9 +527,6 @@ func (e *Engine) DeleteRun(runID string) error {
 	}
 	if err := e.repo.DeleteRun(runID); err != nil {
 		return err
-	}
-	if run.AdmissionState == "held" && run.ExecutionContext.ParentRunID == "" && !run.IsWorkspace() {
-		e.PromoteQueuedRunsAsync()
 	}
 	return nil
 }

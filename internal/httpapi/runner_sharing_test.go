@@ -36,6 +36,8 @@ func TestRunnerProjectModesAndLoadPayload(t *testing.T) {
 	for _, run := range []domain.Run{
 		{ID: "platform-work", Status: "running", ExecutionContext: domain.TelemetryContext{ProjectID: "other"}},
 		{ID: "personal-work", Status: "running", ExecutionContext: domain.TelemetryContext{ProjectID: project.ID, ExecutionRunnerID: machine.ID}},
+		{ID: "retained-platform", Status: "failed", ExecutionContext: domain.TelemetryContext{ProjectID: "other"}},
+		{ID: "retained-personal", Status: "waiting", ExecutionContext: domain.TelemetryContext{ProjectID: project.ID, ExecutionRunnerID: machine.ID}},
 	} {
 		if err := f.s.PutRun(run); err != nil {
 			t.Fatal(err)
@@ -84,9 +86,9 @@ func TestRunnerProjectModesAndLoadPayload(t *testing.T) {
 				got.RunnerID != tc.effective || got.Runner.ID != tc.effective || got.Online != (tc.effective != "") ||
 				got.PersonalRunnerID != machine.ID || got.ProjectRunnerID != tc.projectDefault || got.ProjectRunnerMode != tc.mode ||
 				got.MinRunnerVersion != domain.RunnerVersionDefaultSelection || !got.CloudPool.Configured || got.CloudPool.Online != 0 ||
-				got.PlatformRunner.RunLimit != 10 || got.PlatformRunner.Name != domain.PlatformRunnerName || got.PlatformRunner.CanEditLimit ||
+				got.PlatformRunner.RunLimit != domain.DefaultRunnerRunLimit || got.PlatformRunner.Name != domain.PlatformRunnerName || got.PlatformRunner.CanEditLimit ||
 				got.PlatformRunner.AllowPrivilegedSandbox ||
-				got.PlatformRunner.Status != domain.RunnerStatusOffline || got.PlatformRunner.Load == nil || got.PlatformRunner.Load.RunningRuns != 1 {
+				got.PlatformRunner.Status != domain.RunnerStatusOffline || got.PlatformRunner.Load == nil || *got.PlatformRunner.Load != (domain.RunnerLoad{RunningRuns: 1, OccupiedRuns: 1}) {
 				t.Fatalf("%s after %q: %d %s", url, tc.mode, rec.Code, rec.Body)
 			}
 		}
@@ -132,7 +134,7 @@ func TestPlatformRunnerRunLimitWriteGuardAndPromotion(t *testing.T) {
 	for _, body := range []string{`{}`, `{"runLimit":null}`, `{"runLimit":-1}`, `{"runLimit":1.5}`} {
 		put(f.user, origin, body, 400)
 	}
-	if got := f.s.PlatformRunnerRunLimit(); got != 10 {
+	if got := f.s.PlatformRunnerRunLimit(); got != domain.DefaultRunnerRunLimit {
 		t.Fatalf("invalid writes changed the limit to %d", got)
 	}
 	put(f.user, origin, `{"runLimit":1}`, 200)
@@ -143,31 +145,48 @@ func TestPlatformRunnerRunLimitWriteGuardAndPromotion(t *testing.T) {
 	if err := f.s.PutRun(run); err != nil {
 		t.Fatal(err)
 	}
-	run.ID = "queued-platform"
-	if err := f.s.PutRun(run); err != nil {
-		t.Fatal(err)
-	}
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(func() {
 		cancel()
 		_ = f.e.Drain(context.Background())
 	})
 	f.e.StartClaimLoop(ctx)
-	waitFor := func(timeout time.Duration, condition func() bool, message string) {
+	waitForApproval := func(id string, timeout time.Duration) {
 		t.Helper()
-		deadline := time.Now().Add(timeout)
-		for time.Now().Before(deadline) {
-			if condition() {
-				return
-			}
-			time.Sleep(5 * time.Millisecond)
+		updates, stop, err := f.e.Subscribe(id)
+		if err != nil {
+			t.Fatal(err)
 		}
-		t.Fatal(message)
+		defer stop()
+		deadline := time.NewTimer(timeout)
+		defer deadline.Stop()
+		for {
+			select {
+			case update := <-updates:
+				if update.Status == "waiting" {
+					current, ok := f.s.RunState(id)
+					if !ok || current.Status != "waiting" || current.AdmissionState != "retained" {
+						t.Fatalf("gate did not retain the checkout: %+v", current)
+					}
+					return
+				}
+			case <-deadline.C:
+				t.Fatalf("claim loop did not reach approval for %s before its next tick", id)
+			}
+		}
 	}
-	waitFor(time.Second, func() bool {
-		marker, _ := f.s.RunState("claim-loop-marker")
-		return marker.Status == "waiting"
-	}, "initial claim pass did not run")
+	waitForApproval(run.ID, time.Second)
+	// The gate freed its slot. Keep one real run active on another worker
+	// so the next claim requires a capacity change.
+	busy := run
+	busy.ID, busy.OwnerInstanceID, busy.LeaseUntil = "busy", "other", time.Now().Add(time.Minute)
+	if err := f.s.PutRun(busy); err != nil {
+		t.Fatal(err)
+	}
+	run.ID = "queued-platform"
+	if err := f.s.PutRun(run); err != nil {
+		t.Fatal(err)
+	}
 	if queued, _ := f.s.RunState(run.ID); queued.Status != "queued" {
 		t.Fatalf("queue exceeded limit 1: %s", queued.Status)
 	}
@@ -177,10 +196,7 @@ func TestPlatformRunnerRunLimitWriteGuardAndPromotion(t *testing.T) {
 		got.Load == nil || got.Status != domain.RunnerStatusOnline || !strings.Contains(got.Name, "平台执行机器") {
 		t.Fatalf("updated platform status: %s", rec.Body)
 	}
-	waitFor(1500*time.Millisecond, func() bool {
-		promoted, _ := f.s.RunState(run.ID)
-		return promoted.AdmissionState == "held" && promoted.Status != "queued"
-	}, "clearing the limit did not wake the claim loop before its normal tick")
+	waitForApproval(run.ID, 1500*time.Millisecond)
 }
 
 func TestConversationRunnerDefaultSkipsMachinesThatOnlySupportSOPs(t *testing.T) {

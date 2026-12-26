@@ -276,6 +276,7 @@ func (e *Engine) execute(ctx context.Context, runID string) {
 				}
 				if parked {
 					e.publish(runID)
+					e.PromoteQueuedRunsAsync()
 					return
 				}
 				continue

@@ -163,8 +163,8 @@ func TestMySQLPlatformRunAdmissionConcurrentAcrossStores(t *testing.T) {
 				t.Fatalf("unexpected status %q for run %s", row.Status, row.ID)
 			}
 		}
-		if len(rows) != total || running != 10 || queued != total-10 {
-			t.Fatalf("store %d: rows=%d running=%d queued=%d, want %d/10/%d", i, len(rows), running, queued, total, total-10)
+		if len(rows) != total || running != ProjectRunLimit || queued != total-ProjectRunLimit {
+			t.Fatalf("store %d: rows=%d running=%d queued=%d, want %d/%d/%d", i, len(rows), running, queued, total, ProjectRunLimit, total-ProjectRunLimit)
 		}
 	}
 	if err := stores[1].PutRun(admissionMySQLRun(ids[total], prefix+"-other-project")); err != nil {
@@ -176,7 +176,7 @@ func TestMySQLPlatformRunAdmissionConcurrentAcrossStores(t *testing.T) {
 func TestMySQLProjectRunAdmissionStartedOutcomesAndFIFO(t *testing.T) {
 	stores, prefix := admissionMySQLStores(t)
 	project := prefix + "-project"
-	ids := make([]string, 10, 13)
+	ids := make([]string, ProjectRunLimit, ProjectRunLimit+3)
 	for i := range ids {
 		ids[i] = fmt.Sprintf("%s-held-%02d", prefix, i)
 	}
@@ -184,16 +184,11 @@ func TestMySQLProjectRunAdmissionStartedOutcomesAndFIFO(t *testing.T) {
 	ids = append(ids, first, second, newcomer)
 	admissionMySQLCleanup(t, stores[0], ids)
 	admissionMySQLNoForeignQueue(t, stores[0], ids)
-	for i, id := range ids[:10] {
+	for i, id := range ids[:ProjectRunLimit] {
 		if err := stores[i%2].PutRun(admissionMySQLRun(id, project)); err != nil {
 			t.Fatal(err)
 		}
 		run := admissionMySQLState(t, stores[(i+1)%2], id, "running")
-		run.Status = []string{"failed", "waiting", "cancelled"}[i%3]
-		if err := stores[(i+1)%2].PutRun(run); err != nil {
-			t.Fatal(err)
-		}
-		run = admissionMySQLState(t, stores[i%2], id, run.Status)
 		if run.AdmissionState != "held" {
 			t.Fatalf("started %s run did not retain its slot: %q", run.Status, run.AdmissionState)
 		}
@@ -216,18 +211,15 @@ func TestMySQLProjectRunAdmissionStartedOutcomesAndFIFO(t *testing.T) {
 		t.Fatal("test requires distinct persisted queue timestamps")
 	}
 	if promoted := admissionMySQLPromoteConcurrently(t, stores, ids); len(promoted) != 0 {
-		t.Fatalf("started failed/waiting/cancelled runs released slots: %v", promoted)
+		t.Fatalf("running work released slots: %v", promoted)
 	}
-	run := admissionMySQLState(t, stores[1], ids[0], "failed")
-	run.WorkspaceCleanedAt = time.Now().UTC()
+	run := admissionMySQLState(t, stores[1], ids[0], "running")
+	run.Status = "failed"
 	if err := stores[1].PutRun(run); err != nil {
 		t.Fatal(err)
 	}
-	if released, err := stores[0].ReleaseCleanedRunAdmission(run.ID, "archived"); err != nil || !released {
-		t.Fatalf("release failed LOOP after cleanup: %v, %v", released, err)
-	}
-	if run = admissionMySQLState(t, stores[1], run.ID, "failed"); run.AdmissionState != "released" || len(run.Events) != 1 || run.Events[0].Type != "workspace.reclaimed" {
-		t.Fatalf("cleaned run release was not visible across stores: admission=%s, events=%+v", run.AdmissionState, run.Events)
+	if run = admissionMySQLState(t, stores[0], run.ID, "failed"); run.AdmissionState != "retained" || !run.WorkspaceCleanedAt.IsZero() {
+		t.Fatalf("failed run did not retain its workspace across stores: %+v", run)
 	}
 	if err := stores[0].PutRun(admissionMySQLRun(newcomer, project)); err != nil {
 		t.Fatal(err)
@@ -243,7 +235,7 @@ func TestMySQLProjectRunAdmissionStartedOutcomesAndFIFO(t *testing.T) {
 			t.Fatalf("promoted run %s did not acquire a slot", expected)
 		}
 		if i < 2 {
-			run.Status = "succeeded"
+			run.Status = []string{"waiting", "cancelled"}[i]
 			if err := stores[0].PutRun(run); err != nil {
 				t.Fatal(err)
 			}
@@ -255,7 +247,7 @@ func TestMySQLProjectRunAdmissionStartedOutcomesAndFIFO(t *testing.T) {
 		t.Fatal(err)
 	}
 	run = admissionMySQLState(t, stores[0], run.ID, "queued")
-	if run.AdmissionState != "queued" || len(run.Events) != 2 || run.Events[1].Type != "run.queued" {
+	if run.AdmissionState != "retained" || len(run.Events) != 1 || run.Events[0].Type != "run.queued" {
 		t.Fatalf("readmission did not queue with an event: admission=%s, events=%+v", run.AdmissionState, run.Events)
 	}
 }
@@ -441,7 +433,7 @@ func TestMySQLAutoAssignAdmissionConcurrentAcrossTargets(t *testing.T) {
 	promoted := make([][]string, 2)
 	concurrently(2, func(i int) error {
 		var err error
-		promoted[i], err = stores[i].promoteBucket(targetKeys[i], plans[i])
+		promoted[i], err = stores[i].promoteBucket(targetKeys[i], plans[i], nil)
 		return err
 	})
 	all := slices.Concat(promoted...)

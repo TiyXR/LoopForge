@@ -1,6 +1,7 @@
 package repo
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -10,6 +11,86 @@ import (
 
 	"agentflow/internal/domain"
 )
+
+func TestIndependentChildReadmissionChargesOneSlotPerActiveTree(t *testing.T) {
+	s := newTestRunner(t)
+	if err := s.SetPlatformRunnerRunLimit(1, 1); err != nil {
+		t.Fatal(err)
+	}
+	put := func(run domain.Run) {
+		t.Helper()
+		if err := s.PutRun(run); err != nil {
+			t.Fatal(err)
+		}
+	}
+	root := admissionRun("root", "p")
+	root.Status = "waiting"
+	put(root)
+	child := admissionRun("child", "p")
+	child.ExecutionContext.ParentRunID = root.ID
+	child.PauseRequested, child.Status = true, "waiting"
+	put(child)
+	busy := admissionRun("busy", "p")
+	put(busy)
+	child, _ = s.RunState(child.ID)
+	child.Status = "running"
+	if err := s.PutRunDecisionWithLease(child, "control", time.Minute); !errors.Is(err, ErrChildAdmissionFull) {
+		t.Fatalf("child bypassed full bucket: %v", err)
+	}
+	if got, _ := s.RunState(child.ID); !got.PauseRequested || got.Status != "waiting" || got.Revision != child.Revision || got.Generation != child.Generation || got.OwnerInstanceID != child.OwnerInstanceID || !got.LeaseUntil.Equal(child.LeaseUntil) {
+		t.Fatalf("failed admission changed paused child: %+v", got)
+	}
+	busy.Status = "failed"
+	put(busy)
+	if err := s.PutRunAtRevision(child, child.Revision); err != nil {
+		t.Fatal(err)
+	}
+	put(admissionRun("waiter", "p"))
+	if got, _ := s.RunState("waiter"); got.Status != "queued" {
+		t.Fatal("child of paused root ran outside capacity")
+	}
+	root.Status = "running"
+	put(root)
+	if got, _ := s.RunState(root.ID); got.Status != "running" {
+		t.Fatal("the parent queued behind its own running child")
+	}
+	loads, err := s.LoadSnapshots(nil)
+	if err != nil || loads[PlatformAdmissionBucketKey] != (domain.RunnerLoad{RunningRuns: 1, OccupiedRuns: 1, QueuedRuns: 1}) {
+		t.Fatalf("active tree counted twice: %+v, %v", loads, err)
+	}
+}
+
+func TestCancelQueuedRetryStillReleasesRetainedWorkspace(t *testing.T) {
+	s := newTestRunner(t)
+	if err := s.SetPlatformRunnerRunLimit(1, 1); err != nil {
+		t.Fatal(err)
+	}
+	retry := admissionRun("retry", "p")
+	retry.Status = "failed"
+	for _, run := range []domain.Run{retry, admissionRun("busy", "p")} {
+		if err := s.PutRun(run); err != nil {
+			t.Fatal(err)
+		}
+	}
+	retry, _ = s.RunState(retry.ID)
+	retry.Status = "running"
+	if err := s.PutRunAtRevision(retry, retry.Revision); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := s.CancelQueuedRun(retry.ID); !ok || err != nil {
+		t.Fatalf("cancel queued retry: %v, %v", ok, err)
+	}
+	cancelled, _ := s.RunState(retry.ID)
+	if cancelled.Status != "cancelled" || cancelled.AdmissionState != "retained" {
+		t.Fatalf("forgot the prior workspace: %+v", cancelled)
+	}
+	if claimed, err := s.ClaimRunWorkspaceCleanup(cancelled, time.Now().UTC()); err != nil || !claimed {
+		t.Fatalf("cleanup claim: %v, %v", claimed, err)
+	}
+	if released, err := s.ReleaseCleanedRunAdmission(retry.ID, ""); err != nil || !released {
+		t.Fatalf("cleanup release: %v, %v", released, err)
+	}
+}
 
 func TestReleasedOutcomesFreeSlotsAndRejoinTheQueue(t *testing.T) {
 	s, err := OpenTest()
@@ -173,7 +254,7 @@ func TestPlatformRunAdmissionConcurrentAcrossProjects(t *testing.T) {
 			queued++
 		}
 	}
-	if running != 10 || queued != 14 {
+	if running != ProjectRunLimit || queued != 24-ProjectRunLimit {
 		t.Fatalf("running=%d queued=%d", running, queued)
 	}
 	if err := s.PutRun(admissionRun("other", "other")); err != nil {
@@ -185,17 +266,25 @@ func TestPlatformRunAdmissionConcurrentAcrossProjects(t *testing.T) {
 	}
 }
 
-func TestProjectRunAdmissionRetainsAllStartedOutcomes(t *testing.T) {
+func TestProjectRunAdmissionReleasesAllStoppedOutcomes(t *testing.T) {
 	s, _ := OpenTest()
 	defer s.Close()
-	for i := 0; i < 10; i++ {
+	for i, status := range []string{"failed", "waiting", "cancelled", "succeeded"} {
 		r := admissionRun(fmt.Sprintf("held-%d", i), "p")
 		if err := s.PutRun(r); err != nil {
 			t.Fatal(err)
 		}
 		r, _ = s.RunState(r.ID)
-		r.Status = []string{"failed", "waiting", "cancelled"}[i%3]
+		r.Status = status
 		if err := s.PutRun(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if loads, err := s.LoadSnapshots(nil); err != nil || loads[PlatformAdmissionBucketKey] != (domain.RunnerLoad{}) {
+		t.Fatalf("stopped work occupies slots: %v, %v", loads, err)
+	}
+	for i := range ProjectRunLimit {
+		if err := s.PutRun(admissionRun(fmt.Sprintf("busy-%d", i), "p")); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -209,10 +298,24 @@ func TestProjectRunAdmissionRetainsAllStartedOutcomes(t *testing.T) {
 	if err != nil || len(promoted) != 0 {
 		t.Fatalf("promoted=%v err=%v", promoted, err)
 	}
-	r, _ := s.RunState("held-0")
-	r.Status = "succeeded"
+	r, _ := s.RunState("busy-0")
+	r.Status = "failed"
 	if err := s.PutRun(r); err != nil {
 		t.Fatal(err)
+	}
+	for i := range 4 {
+		stopped, _ := s.RunState(fmt.Sprintf("held-%d", i))
+		if queued, err := s.RunWouldQueueOnAdmission(stopped); err != nil || !queued {
+			t.Fatalf("retry preflight %s: %v, %v", stopped.Status, queued, err)
+		}
+		stopped.Status = "running"
+		if err := s.PutRunAtRevision(stopped, stopped.Revision); err != nil {
+			t.Fatal(err)
+		}
+		got, _ := s.RunState(stopped.ID)
+		if got.Status != "queued" || got.OwnerInstanceID != "" || len(got.Events) != 1 || got.Events[0].Type != "run.queued" {
+			t.Fatalf("reactivation bypassed FIFO: %+v", got)
+		}
 	}
 	if err := s.PutRun(admissionRun("no-insert-ahead", "p")); err != nil {
 		t.Fatal(err)
@@ -259,7 +362,7 @@ func TestProjectRunAdmissionPersonalRunnerChildAndEmptyProject(t *testing.T) {
 			t.Fatal(got)
 		}
 	}
-	for i := 0; i < 10; i++ {
+	for i := range ProjectRunLimit {
 		if err := s.PutRun(admissionRun(fmt.Sprintf("empty-%d", i), "")); err != nil {
 			t.Fatal(err)
 		}
@@ -273,10 +376,10 @@ func TestProjectRunAdmissionPersonalRunnerChildAndEmptyProject(t *testing.T) {
 	if got.Status != "running" {
 		t.Fatal("child queued")
 	}
-	if err := s.PutRun(admissionRun("empty-eleventh", "")); err != nil {
+	if err := s.PutRun(admissionRun("empty-extra", "")); err != nil {
 		t.Fatal(err)
 	}
-	got, _ = s.RunState("empty-eleventh")
+	got, _ = s.RunState("empty-extra")
 	if got.Status != "queued" {
 		t.Fatal("empty project limit bypassed")
 	}
@@ -285,9 +388,11 @@ func TestProjectRunAdmissionPersonalRunnerChildAndEmptyProject(t *testing.T) {
 func TestProjectRunAdmissionLegacyOverLimitAndSuccessfulReplay(t *testing.T) {
 	s, _ := OpenTest()
 	defer s.Close()
-	for i := 0; i < 12; i++ {
+	for i := range ProjectRunLimit + 2 {
 		r := admissionRun(fmt.Sprintf("legacy-%d", i), "p")
-		r.Status = "failed"
+		if i == 1 {
+			r.Status = "failed"
+		}
 		if err := s.DB.Create(&runRow{ID: r.ID, Status: r.Status, ExecutionContext: jsonBytes(r.ExecutionContext)}).Error; err != nil {
 			t.Fatal(err)
 		}
@@ -307,6 +412,14 @@ func TestProjectRunAdmissionLegacyOverLimitAndSuccessfulReplay(t *testing.T) {
 	legacy, _ = s.RunState(legacy.ID)
 	if legacy.Status != "running" {
 		t.Fatal("grandfathered run was interrupted")
+	}
+	stopped, _ := s.RunState("legacy-1")
+	stopped.Status = "running"
+	if err := s.PutRun(stopped); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := s.RunState(stopped.ID); got.Status != "queued" {
+		t.Fatal("stopped legacy run bypassed admission")
 	}
 	good := admissionRun("successful", "p")
 	good.Status = "succeeded"
@@ -376,15 +489,15 @@ func TestPersonalRunnerRunLimit(t *testing.T) {
 	if queuedMessage("runner:laptop") != "等待执行机器可用运行名额" || queuedMessage(PlatformAdmissionBucketKey) != "等待平台执行机器可用运行名额" || queuedMessage("project-auto:p") != "等待项目内可用执行机器名额" {
 		t.Fatal("queued event message does not name the limiting bucket")
 	}
-	// Both projects use the desktop's ten default slots, independently of cloud and laptop.
+	// Both projects share the desktop's default slots independently of cloud and laptop.
 	projects := []string{"p", "q"}
-	for i := 0; i < 11; i++ {
+	for i := range ProjectRunLimit + 1 {
 		id := fmt.Sprintf("desk-%d", i)
 		if err := s.PutRun(personalRun(id, projects[i%len(projects)], "desktop")); err != nil {
 			t.Fatal(err)
 		}
 		want := "running"
-		if i == 10 {
+		if i == ProjectRunLimit {
 			want = "queued"
 		}
 		if got := status(id); got != want {
@@ -406,22 +519,27 @@ func TestPersonalRunnerRunLimit(t *testing.T) {
 	if promoted, err := s.PromoteQueuedRuns(); err != nil || len(promoted) != 1 || promoted[0] != "cloud-extra" {
 		t.Fatalf("platform release must promote only the cloud queue: %v %v", promoted, err)
 	}
-	// Failed personal runs keep their slot; success releases it in FIFO order.
+	// A failed personal run retains its checkout but frees capacity at once.
 	lap, _ := s.RunState("lap-1")
 	lap.Status = "failed"
 	if err := s.PutRun(lap); err != nil {
 		t.Fatal(err)
 	}
-	if promoted, _ := s.PromoteQueuedRuns(); len(promoted) != 0 {
-		t.Fatalf("failed run released a machine slot: %v", promoted)
+	if promoted, err := s.PromoteQueuedRuns(); err != nil || !slices.Equal(promoted, []string{"lap-3"}) {
+		t.Fatalf("failed run did not release a machine slot: %v, %v", promoted, err)
 	}
 	lap, _ = s.RunState("lap-2")
 	lap.Status = "succeeded"
 	if err := s.PutRun(lap); err != nil {
 		t.Fatal(err)
 	}
-	if promoted, _ := s.PromoteQueuedRuns(); len(promoted) != 1 || promoted[0] != "lap-3" {
+	if promoted, _ := s.PromoteQueuedRuns(); len(promoted) != 1 || promoted[0] != "lap-4" {
 		t.Fatalf("machine FIFO: %v", promoted)
+	}
+	lap, _ = s.RunState("lap-1")
+	lap.Status = "running"
+	if err := s.PutRun(lap); err != nil || status(lap.ID) != "queued" {
+		t.Fatalf("retained run bypassed admission: %s, %v", status(lap.ID), err)
 	}
 	// Clearing the limit releases the remaining queue on the next pass.
 	if err := s.SetRunnerRunLimit("laptop", 0); err != nil {
@@ -430,13 +548,13 @@ func TestPersonalRunnerRunLimit(t *testing.T) {
 	if got, _ := s.Runner("laptop"); got.RunLimit != 0 {
 		t.Fatalf("limit not cleared: %+v", got)
 	}
-	if promoted, _ := s.PromoteQueuedRuns(); len(promoted) != 1 || promoted[0] != "lap-4" {
+	if promoted, _ := s.PromoteQueuedRuns(); len(promoted) != 1 || promoted[0] != "lap-1" {
 		t.Fatalf("cleared limit did not release queue: %v", promoted)
 	}
 	if err := s.SetRunnerRunLimit("desktop", 250); err != nil {
 		t.Fatal(err)
 	}
-	if promoted, err := s.PromoteQueuedRuns(); err != nil || len(promoted) != 1 || promoted[0] != "desk-10" {
+	if promoted, err := s.PromoteQueuedRuns(); err != nil || len(promoted) != 1 || promoted[0] != fmt.Sprintf("desk-%d", ProjectRunLimit) {
 		t.Fatalf("raising the machine limit did not release its queue: %v %v", promoted, err)
 	}
 }
@@ -514,7 +632,7 @@ func TestAdmissionCountsLegacyRowsWithoutBucket(t *testing.T) {
 		if i%2 == 1 {
 			ctx = domain.TelemetryContext{IssueID: "legacy-issue"}
 		}
-		if err := s.DB.Create(&runRow{ID: fmt.Sprintf("old-%d", i), Status: "waiting", ExecutionContext: jsonBytes(ctx)}).Error; err != nil {
+		if err := s.DB.Create(&runRow{ID: fmt.Sprintf("old-%d", i), Status: "running", ExecutionContext: jsonBytes(ctx)}).Error; err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -559,6 +677,9 @@ func TestPlatformAdmissionSettingsLegacyFIFOAndLoads(t *testing.T) {
 	if err := s.PutRun(idle); err != nil {
 		t.Fatal(err)
 	}
+	if err := s.PutRun(admissionRun("replacement", "two")); err != nil {
+		t.Fatal(err)
+	}
 	for _, run := range []domain.Run{admissionRun("first", "one"), admissionRun("second", "two"), admissionRun("third", "")} {
 		if err := s.PutRun(run); err != nil {
 			t.Fatal(err)
@@ -587,7 +708,7 @@ func TestPlatformAdmissionSettingsLegacyFIFOAndLoads(t *testing.T) {
 		}
 	}
 	loads, err := s.LoadSnapshots([]string{"isolated", "unused"})
-	if err != nil || loads[PlatformAdmissionBucketKey] != (domain.RunnerLoad{RunningRuns: 1, OccupiedRuns: 2, QueuedRuns: 3}) ||
+	if err != nil || loads[PlatformAdmissionBucketKey] != (domain.RunnerLoad{RunningRuns: 2, OccupiedRuns: 2, QueuedRuns: 3}) ||
 		loads["runner:isolated"] != (domain.RunnerLoad{RunningRuns: 1, OccupiedRuns: 1}) || loads["runner:unused"] != (domain.RunnerLoad{}) {
 		t.Fatalf("unexpected machine loads: %v, %v", loads, err)
 	}
@@ -819,7 +940,7 @@ func checkConversationWorkspaces(t *testing.T, s *Store, project, prefix string)
 	if err := s.PutRun(child); err != nil {
 		t.Fatal(err)
 	}
-	// Nine LOOPs plus the independent child fill the ten slots.
+	// The independent child takes the final platform slot.
 	if err := s.PutRun(run("over-limit")); err != nil {
 		t.Fatal(err)
 	}
@@ -836,4 +957,26 @@ func checkConversationWorkspaces(t *testing.T, s *Store, project, prefix string)
 		t.Fatalf("finished child must release the slot: %v %v", promoted, err)
 	}
 	return ids
+}
+
+func TestRetainedRootCannotDiscardActiveChild(t *testing.T) {
+	s := newTestRunner(t)
+	parent := admissionRun("parent", "p")
+	parent.Status = "failed"
+	parent.Nodes = map[string]*domain.NodeRun{"step": {NodeID: "step", ChildRunID: "child", Status: "failed"}}
+	if err := s.PutRun(parent); err != nil {
+		t.Fatal(err)
+	}
+	child := admissionRun("child", "p")
+	child.ExecutionContext.ParentRunID = parent.ID
+	if err := s.PutRun(child); err != nil {
+		t.Fatal(err)
+	}
+	p, _ := s.RunState(parent.ID)
+	if err := s.ClaimWorkspaceDeletion(p.ID, "delete", p.Revision, p.Generation, time.Now().UTC()); !errors.Is(err, ErrWorkspaceInUse) {
+		t.Fatalf("allowed workspace deletion with an active child: %v", err)
+	}
+	if err := s.DeleteRun(parent.ID); !errors.Is(err, ErrWorkspaceInUse) {
+		t.Fatalf("allowed deleting root of active tree: %v", err)
+	}
 }

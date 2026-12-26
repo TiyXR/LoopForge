@@ -14,7 +14,7 @@ import (
 )
 
 // HasWorkspaceSOPRuns reports whether another run relies on this workspace.
-// A status-filtered check counts waiting LOOPs that still hold a top-level slot.
+// A status-filtered check includes waiting LOOPs that still need the checkout.
 // An unfiltered check still protects the workspace from deletion.
 func (r *RunsRepo) HasWorkspaceSOPRuns(runID string, statuses ...string) (bool, error) {
 	query := r.workspaceSOPRuns(r.DB, runID, statuses)

@@ -24,7 +24,7 @@ const (
 //
 // Lock rule: a transaction that takes a bucket lock takes it FIRST, before any
 // run row lock, and holds at most one bucket. Only transactions that claim a
-// slot (insert a running run, restart a released/unstarted run, promote the
+// slot (insert a running run, restart a stopped run, promote the
 // queue) or change a machine limit take it. Writes that keep or release a
 // slot never do: a release that races an admission decision can only make it
 // over-count and queue a little longer, never exceed the limit, and the next
@@ -92,6 +92,7 @@ func runAdmissionBucketKey(run domain.Run) string {
 }
 
 type runnerAdmissionInfo struct {
+	projects []string
 	personal bool
 	limit    int
 }
@@ -102,6 +103,7 @@ type admissionScope struct {
 	tx      *gorm.DB
 	runners map[string]runnerAdmissionInfo
 	issues  map[string]string
+	active  map[string]bool // top-level IDs represented by running work in the last snapshot
 }
 
 func newAdmissionScope(tx *gorm.DB) *admissionScope {
@@ -118,7 +120,8 @@ func (s *admissionScope) runner(id string) (runnerAdmissionInfo, error) {
 	}
 	var row runnerRow
 	info := runnerAdmissionInfo{}
-	if err := s.tx.Select("id", "owner_user_id", "run_limit").Where("id = ?", id).Take(&row).Error; err == nil {
+	if err := s.tx.Select("id", "owner_user_id", "run_limit", "shared_project_ids").Where("id = ?", id).Take(&row).Error; err == nil {
+		info.projects = runnerFromRow(row).SharedProjectIDs
 		info.personal = row.OwnerUserID != nil && *row.OwnerUserID > 0
 		if row.RunLimit != nil && *row.RunLimit > 0 {
 			info.limit = *row.RunLimit
@@ -195,9 +198,44 @@ func admissionBuckets(keys []string) (string, []any) {
 	return "quota_bucket IN ?", []any{keys}
 }
 
-// loadSnapshots reads all relevant slot holders and queues in one query so a
-// concurrent write filling a legacy NULL bucket cannot make a slot disappear.
+func admissionParentID(row runRow) string {
+	if row.QuotaParentRunID != nil {
+		return *row.QuotaParentRunID
+	}
+	return strings.TrimSpace(runFromRow(row).ExecutionContext.ParentRunID)
+}
+
+// A child can be resumed independently while its parent is paused. Attribute
+// that work to the same root as its siblings. Only stopped ancestors normally
+// need a lookup, and their identity is immutable even if their status changes.
+func (s *admissionScope) admissionRoot(row runRow, rows map[string]runRow) (runRow, error) {
+	seen := map[string]bool{}
+	for id := admissionParentID(row); id != ""; id = admissionParentID(row) {
+		if seen[id] {
+			return runRow{}, fmt.Errorf("cyclic parent run")
+		}
+		seen[id] = true
+		parent, ok := rows[id]
+		if !ok {
+			if err := s.tx.Select("id", "kind", "workflow_id", "quota_bucket", "quota_parent_run_id", "quota_exempt", "execution_context").
+				Where("id = ?", id).Take(&parent).Error; err != nil {
+				if err == gorm.ErrRecordNotFound {
+					// Do not lose active work when a legacy ancestor is missing.
+					return row, nil
+				}
+				return runRow{}, err
+			}
+			rows[id] = parent
+		}
+		row = parent
+	}
+	return row, nil
+}
+
+// Read active work and queues together. A retained checkout (including an
+// older stopped row marked held) never occupies an execution slot.
 func (s *admissionScope) loadSnapshots(keys []string, exclude string) (map[string]domain.RunnerLoad, error) {
+	s.active = make(map[string]bool)
 	loads := make(map[string]domain.RunnerLoad, len(keys))
 	for _, key := range keys {
 		loads[key] = domain.RunnerLoad{}
@@ -207,23 +245,31 @@ func (s *admissionScope) loadSnapshots(keys []string, exclude string) (map[strin
 	}
 	var rows []runRow
 	buckets, args := admissionBuckets(keys)
-	q := s.tx.Select("status", "quota_bucket", "quota_parent_run_id", "quota_exempt",
+	q := s.tx.Select("id", "status", "quota_bucket", "quota_parent_run_id", "quota_exempt",
 		"CASE WHEN quota_bucket IS NULL OR quota_bucket = '' OR quota_parent_run_id IS NULL THEN execution_context END AS execution_context").
-		Where("("+buckets+" OR quota_bucket IS NULL OR quota_bucket = '')", args...).
-		Where("status <> ? AND (status = ? OR admission_state IS NULL OR admission_state NOT IN ?)", "succeeded", "queued", []string{"unstarted", "released"}).
-		Where("(kind IS NULL OR kind <> ?) AND (workflow_id IS NULL OR workflow_id <> ?)", domain.RunKindWorkspace, domain.FreeCollaborationWorkflowID).
-		Where("(quota_parent_run_id IS NULL OR quota_parent_run_id = '')")
+		Where("("+buckets+" OR quota_bucket IS NULL OR quota_bucket = '' OR quota_parent_run_id <> '')", args...).
+		Where("status IN ?", []string{"running", "queued"}).
+		Where("(kind IS NULL OR kind <> ?) AND (workflow_id IS NULL OR workflow_id <> ?)", domain.RunKindWorkspace, domain.FreeCollaborationWorkflowID)
 	if exclude != "" {
 		q = q.Where("id <> ?", exclude)
 	}
 	if err := q.Find(&rows).Error; err != nil {
 		return nil, err
 	}
+	byID := make(map[string]runRow, len(rows))
 	for _, row := range rows {
-		if row.QuotaParentRunID == nil && strings.TrimSpace(runFromRow(row).ExecutionContext.ParentRunID) != "" {
+		byID[row.ID] = row
+	}
+	for _, row := range rows {
+		root, err := s.admissionRoot(row, byID)
+		if err != nil {
+			return nil, err
+		}
+		if root.ID == "" || root.Kind == domain.RunKindWorkspace || root.WorkflowID == domain.FreeCollaborationWorkflowID ||
+			row.Status == "running" && s.active[root.ID] {
 			continue
 		}
-		bucket, err := s.rowBucketKey(row)
+		bucket, err := s.rowBucketKey(root)
 		if err != nil {
 			return nil, err
 		}
@@ -234,10 +280,9 @@ func (s *admissionScope) loadSnapshots(keys []string, exclude string) (map[strin
 		if row.Status == "queued" {
 			load.QueuedRuns++
 		} else {
+			s.active[root.ID] = true
+			load.RunningRuns++
 			load.OccupiedRuns++
-			if row.Status == "running" {
-				load.RunningRuns++
-			}
 		}
 		loads[bucket] = load
 	}
@@ -276,33 +321,61 @@ func (r *RunsRepo) RunnerLoadSnapshots(ids []string) (map[string]domain.RunnerLo
 	return byID, nil
 }
 
-// hasQueued reports whether a run already waits in the bucket; a new request
-// must not overtake it. Queued rows always carry a persisted bucket.
-func (s *admissionScope) hasQueued(key, exclude string) (bool, error) {
-	buckets, args := admissionBuckets([]string{canonicalAdmissionBucketKey(key)})
-	var ids []string
-	err := s.tx.Model(&runRow{}).Where(buckets, args...).Where("status = ? AND id <> ?", "queued", exclude).Limit(1).Pluck("id", &ids).Error
-	return len(ids) > 0, err
+// A running descendant already owns the tree's slot. Every other activation
+// goes behind existing waiters, even while a limit increase is taking effect.
+func (s *admissionScope) wouldQueue(key, rootID string, limit int) (bool, error) {
+	key = canonicalAdmissionBucketKey(key)
+	loads, err := s.loadSnapshots([]string{key}, "")
+	if err != nil || s.active[rootID] {
+		return false, err
+	}
+	load := loads[key]
+	return load.QueuedRuns > 0 || limit > 0 && load.OccupiedRuns >= limit, nil
 }
 
-func (s *admissionScope) wouldQueue(key, exclude string, limit int) (bool, error) {
-	occupied, err := s.occupied(key, exclude)
-	if err != nil || occupied >= limit {
-		return occupied >= limit, err
+// A restart must not overtake an earlier compatible project-auto waiter.
+// Let the existing promotion pass merge both queues outside the bucket lock.
+func (s *admissionScope) restartWouldQueue(key, id string, limit int) (bool, error) {
+	queued, err := s.wouldQueue(key, id, limit)
+	if queued || err != nil || s.active[id] {
+		return queued, err
 	}
-	return s.hasQueued(key, exclude)
+	query := s.tx.Model(&runRow{}).Where("status = ?", "queued")
+	if machine, personal := strings.CutPrefix(key, runnerBucketPrefix); personal {
+		info, err := s.runner(machine)
+		if err != nil || len(info.projects) == 0 {
+			return false, err
+		}
+		keys := make([]string, len(info.projects))
+		for i, project := range info.projects {
+			keys[i] = projectAutoBucketPrefix + project
+		}
+		query = query.Where("quota_bucket IN ?", keys)
+	} else {
+		query = query.Where("quota_bucket LIKE ?", projectAutoBucketPrefix+"%")
+	}
+	var ids []string
+	err = query.Limit(1).Pluck("id", &ids).Error
+	return len(ids) != 0, err
 }
 
 // RunWouldQueueOnAdmission is a preflight for workspace restoration. Only the
 // eventual write under the bucket lock decides admission.
 func (r *RunsRepo) RunWouldQueueOnAdmission(run domain.Run) (bool, error) {
-	if !isTopLevelSOP(run) || run.AdmissionState != "released" && run.AdmissionState != "unstarted" && run.Status != "succeeded" {
+	if run.Status == "running" || run.IsWorkspace() || run.WorkflowID == domain.FreeCollaborationWorkflowID {
 		return false, nil
 	}
 	s := newAdmissionScope(r.DB)
 	var row runRow
-	if err := r.DB.Select("quota_bucket", "quota_project_id", "quota_exempt", "execution_context").Where("id = ?", run.ID).Take(&row).Error; err != nil {
+	if err := r.DB.Select("id", "quota_bucket", "quota_parent_run_id", "quota_exempt", "execution_context").Where("id = ?", run.ID).Take(&row).Error; err != nil {
 		return false, err
+	}
+	if admissionParentID(row) != "" {
+		root, err := s.admissionRoot(row, map[string]runRow{})
+		if err != nil || root.ID == "" {
+			return true, err
+		}
+		row = root
 	}
 	key, err := s.rowBucketKey(row)
 	if err != nil {
@@ -312,10 +385,10 @@ func (r *RunsRepo) RunWouldQueueOnAdmission(run domain.Run) (bool, error) {
 		return true, nil
 	}
 	limit, err := s.limit(key)
-	if err != nil || limit <= 0 {
+	if err != nil {
 		return false, err
 	}
-	return s.wouldQueue(key, run.ID, limit)
+	return s.restartWouldQueue(key, row.ID, limit)
 }
 
 func queuedMessage(key string) string {
@@ -366,7 +439,7 @@ func (r *RunsRepo) prepareRunAdmission(tx *gorm.DB, run *domain.Run, current run
 			run.ConcurrencyExempt = exempt
 		}
 		// A running write based on an earlier snapshot must not bypass a queue.
-		if current.Status == "queued" && run.Status == "running" {
+		if current.Status == "queued" && run.Status != "queued" && run.Status != "cancelled" {
 			return fmt.Errorf("run is queued")
 		}
 	} else {
@@ -386,13 +459,11 @@ func (r *RunsRepo) prepareRunAdmission(tx *gorm.DB, run *domain.Run, current run
 		return nil
 	}
 	if run.Status != "running" {
-		if exists && current.Status == "queued" {
-			if run.Status != "cancelled" && run.Status != "queued" {
-				return fmt.Errorf("run is queued")
-			}
-			if run.Status == "cancelled" {
-				run.AdmissionState = "unstarted"
-			}
+		if exists && current.Status == "queued" && run.Status == "cancelled" {
+			run.AdmissionState = cancelledQueueAdmission(current)
+		} else if (run.Status == "waiting" || run.Status == "failed" || run.Status == "cancelled") &&
+			!run.IsWorkspace() && run.WorkflowID != domain.FreeCollaborationWorkflowID && run.AdmissionState != "unstarted" && run.AdmissionState != "released" {
+			run.AdmissionState = "retained"
 		}
 		return nil
 	}
@@ -403,28 +474,37 @@ func (r *RunsRepo) prepareRunAdmission(tx *gorm.DB, run *domain.Run, current run
 		markRunQueued(run, time.Now().UTC())
 		return nil
 	}
-	if exists && current.Status != "succeeded" && current.AdmissionState != "unstarted" && current.AdmissionState != "released" {
-		run.AdmissionState = "held"
-		return r.checkParentAdmission(tx, run)
-	}
 	run.AdmissionState = "held"
 	if strings.TrimSpace(run.ExecutionContext.ParentRunID) != "" {
-		return r.checkParentAdmission(tx, run)
+		return r.checkParentAdmission(s, run, lockedKey, current.Status == "running")
+	}
+	if exists && current.Status == "running" {
+		return nil
 	}
 	key := runAdmissionBucketKey(*run)
 	if key != lockedKey {
 		return &admissionLockRequired{key: key}
 	}
 	limit, err := s.limit(key)
-	if err != nil || limit <= 0 {
+	if err != nil {
 		return err
 	}
-	queued, err := s.wouldQueue(key, run.ID, limit)
+	check := s.wouldQueue
+	if exists {
+		check = s.restartWouldQueue
+	}
+	queued, err := check(key, run.ID, limit)
 	if err != nil {
 		return err
 	}
 	if queued {
 		markRunQueued(run, time.Now().UTC())
+		// Status tracks the queue. Preserve a previous checkout separately
+		// so cancelling the retry still completes its normal cleanup.
+		if exists && current.WorkspaceCleaned == nil && current.AdmissionState != "unstarted" && current.AdmissionState != "released" &&
+			(current.Status == "failed" || current.Status == "waiting" || current.Status == "cancelled") {
+			run.AdmissionState = "retained"
+		}
 		for i := range run.Events {
 			if run.Events[i].Type == "run.started" && !exists {
 				run.Events[i].Type = "run.queued"
@@ -442,8 +522,8 @@ func markRunQueued(run *domain.Run, now time.Time) {
 	run.CancelRequested, run.PauseRequested = false, false
 }
 
-// ReleaseCleanedRunAdmission frees a slot after workspace cleanup succeeded.
-// Releases take only the run row lock, never the admission bucket lock.
+// ReleaseCleanedRunAdmission records completed cleanup. Execution capacity
+// was already returned when the run stopped.
 func (r *RunsRepo) ReleaseCleanedRunAdmission(runID, eventMessage string) (bool, error) {
 	released := false
 	err := r.DB.Transaction(func(tx *gorm.DB) error {
@@ -460,8 +540,8 @@ func (r *RunsRepo) ReleaseCleanedRunAdmission(runID, eventMessage string) (bool,
 	return released && err == nil, err
 }
 
-// ReleaseIdleBorrowedSOPAdmission frees a slot while leaving the conversation
-// checkout under its owner's lifecycle.
+// ReleaseIdleBorrowedSOPAdmission lets the conversation owner reclaim its
+// checkout once an idle borrower no longer needs it.
 func (r *RunsRepo) ReleaseIdleBorrowedSOPAdmission(runID string, revision int, now time.Time) (bool, error) {
 	released := false
 	err := r.DB.Transaction(func(tx *gorm.DB) error {
@@ -513,7 +593,7 @@ func appendAdmissionRunEvent(tx *gorm.DB, runID, eventType, message string, now 
 	return tx.Create(&runEventRow{RunID: runID, Seq: seq, EventID: ev.ID, Type: ev.Type, Message: ev.Message, Payload: jsonBytes(ev), Ts: &now}).Error
 }
 
-func (r *RunsRepo) checkParentAdmission(tx *gorm.DB, run *domain.Run) error {
+func (r *RunsRepo) checkParentAdmission(s *admissionScope, run *domain.Run, lockedKey string, continuing bool) error {
 	parentID := strings.TrimSpace(run.ExecutionContext.ParentRunID)
 	seen := map[string]bool{run.ID: true}
 	for parentID != "" {
@@ -523,22 +603,53 @@ func (r *RunsRepo) checkParentAdmission(tx *gorm.DB, run *domain.Run) error {
 		seen[parentID] = true
 		// Idle cleanup and slot release lock the ancestor row to fence child
 		// activation against the final activity check.
-		parent, err := r.takeRunForUpdate(tx, parentID)
+		parent, err := r.takeRunForUpdate(s.tx, parentID)
 		if err != nil {
 			return fmt.Errorf("parent run unavailable: %w", err)
 		}
-		if parent.Status == "succeeded" || parent.Status == "queued" || parent.WorkspaceCleaned != nil || parent.AdmissionState == "unstarted" || parent.AdmissionState == "released" {
+		if parent.Status == "succeeded" || parent.Status == "queued" || parent.Status == "cancelled" || parent.CancelRequested ||
+			parent.WorkspaceCleaned != nil || parent.AdmissionState == "unstarted" || parent.AdmissionState == "released" {
 			return fmt.Errorf("请从顶层 LOOP 重新运行，父流程尚未获得运行名额")
 		}
 		if parentID == run.ExecutionContext.ParentRunID && run.ExecutionContext.ExecutionPool == domain.ExecutionPoolProjectAuto {
 			run.ConcurrencyExempt = parent.QuotaExempt != nil && *parent.QuotaExempt
 		}
-		parentID = strings.TrimSpace(runFromRow(parent).ExecutionContext.ParentRunID)
+		parentID = admissionParentID(parent)
+		if parentID != "" || continuing || parent.Status == "running" {
+			continue
+		}
+		// A stopped parent has no reservation. A child cannot enter the
+		// top-level queue on its own or silently restart a paused parent.
+		key, err := s.rowBucketKey(parent)
+		if err != nil {
+			return err
+		}
+		if key != lockedKey {
+			return &admissionLockRequired{key: key}
+		}
+		limit, err := s.limit(key)
+		if err != nil {
+			return err
+		}
+		if queued, err := s.wouldQueue(key, parent.ID, limit); err != nil {
+			return err
+		} else if queued {
+			return ErrChildAdmissionFull
+		}
 	}
 	return nil
 }
 
-// CancelQueuedRun settles a queued run as cancelled-before-start. It takes
+var ErrChildAdmissionFull = fmt.Errorf("当前无可用运行名额，请稍后重试子 LOOP 或从顶层 LOOP 继续")
+
+func cancelledQueueAdmission(row runRow) string {
+	if row.AdmissionState == "retained" {
+		return "retained"
+	}
+	return "unstarted"
+}
+
+// CancelQueuedRun settles an initial request or a queued reactivation. It takes
 // only the run row: promotion re-checks the status on that same row.
 func (r *RunsRepo) CancelQueuedRun(id string) (bool, error) {
 	return r.CancelQueuedRunAtRevision(id, 0)
@@ -558,7 +669,7 @@ func (r *RunsRepo) CancelQueuedRunAtRevision(id string, revision int) (bool, err
 			return nil
 		}
 		cancelled = true
-		return tx.Model(&runRow{}).Where("id = ?", id).Updates(map[string]any{"status": "cancelled", "admission_state": "unstarted", "revision": gorm.Expr("revision + 1"), "updated_at": time.Now().UTC()}).Error
+		return tx.Model(&runRow{}).Where("id = ?", id).Updates(map[string]any{"status": "cancelled", "admission_state": cancelledQueueAdmission(row), "revision": gorm.Expr("revision + 1"), "updated_at": time.Now().UTC()}).Error
 	})
 	return cancelled, err
 }

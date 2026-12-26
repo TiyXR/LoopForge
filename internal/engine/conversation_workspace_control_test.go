@@ -171,8 +171,10 @@ func TestResumeChildSOPDoesNotReuseParentWorkspaceLease(t *testing.T) {
 	defer cancel()
 	// Even an accidentally matching token cannot cross the parent run boundary.
 	ctx = WithConversationWorkspaceToken(ctx, token, parent.ID)
-	err := e.ResumePausedContext(ctx, parent.ID, "")
-	if err == nil || !strings.Contains(err.Error(), "继续子 LOOP child") || !errors.Is(err, context.DeadlineExceeded) {
+	// The scheduler resumes the child only after parent admission. Verify
+	// the child activation itself still checks the child's own lease.
+	err := e.ResumePausedContext(ctx, child.ID, "")
+	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("child accepted parent's workspace lease: %v", err)
 	}
 	child, _ = e.repo.RunState(child.ID)

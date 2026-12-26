@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -10,6 +11,93 @@ import (
 	"agentflow/internal/repo"
 	"agentflow/internal/runtime"
 )
+
+func TestFailedRunWakesQueueBeforeWorkspaceCleanup(t *testing.T) {
+	e, s := newRecoveryEngine(t)
+	if err := s.SetPlatformRunnerRunLimit(1, 1); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"first", "next"} {
+		if err := s.PutRun(domain.Run{ID: id, Status: "running"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeSOPIdleFile(t, e.RunWorkspace("first"))
+	e.finish("first", "failed", "test failure")
+	select {
+	case <-e.claimKick:
+	case <-time.After(time.Second):
+		t.Fatal("failure did not wake admission")
+	}
+	e.promoteQueuedRuns()
+	first, _ := s.RunState("first")
+	next, _ := s.RunState("next")
+	if first.Status != "failed" || first.AdmissionState != "retained" || !first.WorkspaceCleanedAt.IsZero() || next.Status != "running" {
+		t.Fatalf("failure did not make capacity available before cleanup: %+v / %+v", first, next)
+	}
+}
+
+func queuedRetainedParent(t *testing.T) (*Engine, *repo.Store, string, string, func()) {
+	t.Helper()
+	e, s := newRecoveryEngine(t)
+	ec := domain.TelemetryContext{ProjectID: "p", ExecutionMode: domain.ExecutionModeCloud}
+	parent := stoppedSOPForReclaim(t, s, ec, "waiting", true)
+	child := domain.Run{ID: "child", WorkflowID: "child", Status: "waiting", PauseRequested: true, ExecutionContext: ec,
+		WorkflowSnapshot: parent.WorkflowSnapshot, Nodes: parent.Nodes}
+	child.ExecutionContext.ParentRunID, child.ExecutionContext.WorkspaceRunID = parent.ID, parent.ID
+	if err := s.PutRun(child); err != nil {
+		t.Fatal(err)
+	}
+	parent.Nodes["work"].ChildRunID = child.ID
+	parent.WorkflowSnapshot.Nodes[0] = domain.WorkflowNode{ID: "work", Type: "sop", SOPWorkflowID: child.WorkflowID}
+	if err := s.PutRun(parent); err != nil {
+		t.Fatal(err)
+	}
+	free := putSOPSlotHolders(t, s, ec, repo.ProjectRunLimit)
+	before, _ := s.RunState(child.ID)
+	if err := e.ResumePaused(child.ID, ""); !errors.Is(err, repo.ErrChildAdmissionFull) {
+		t.Fatalf("child consumed a busy slot: %v", err)
+	}
+	if err := e.ResumePaused(parent.ID, ""); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := s.RunState(parent.ID); got.Status != "queued" || got.AdmissionState != "retained" || got.OwnerInstanceID != "" ||
+		!isResumePausedChildActivity(got.Nodes["work"].Activity) {
+		t.Fatalf("parent activation was not durably queued: %+v", got)
+	}
+	if got, _ := s.RunState(child.ID); got.Revision != before.Revision || got.Generation != before.Generation ||
+		got.OwnerInstanceID != before.OwnerInstanceID || !got.PauseRequested || got.Status != "waiting" || len(got.Events) != len(before.Events) {
+		t.Fatalf("blocked activation changed the child: %+v", got)
+	}
+	return e, s, parent.ID, child.ID, free
+}
+
+func TestCancelQueuedRetainedParentSettlesChild(t *testing.T) {
+	e, s, parent, child, free := queuedRetainedParent(t)
+	if err := e.Cancel(parent); err != nil {
+		t.Fatal(err)
+	}
+	free()
+	for _, id := range []string{parent, child} {
+		if got, ok := s.RunState(id); !ok || got.Status != "cancelled" {
+			t.Fatalf("%s remains %s after cancellation", id, got.Status)
+		}
+	}
+	previous, _ := s.RunState(child)
+	previous.Status = "running"
+	if err := s.PutRun(previous); err == nil {
+		t.Fatal("activated child under cancelled parent")
+	}
+}
+
+func TestRetainedParentQueuesBeforeChildAndChildCannotTakeBusySlot(t *testing.T) {
+	e, s, parent, _, free := queuedRetainedParent(t)
+	free()
+	e.promoteQueuedRuns()
+	if got, _ := s.RunState(parent); got.Status != "running" || got.AdmissionState != "held" {
+		t.Fatalf("parent did not reacquire the slot: %+v", got)
+	}
+}
 
 func TestQueuedSOPDoesNotStartAndCancelDoesNotOccupy(t *testing.T) {
 	t.Parallel()
@@ -22,8 +110,8 @@ func TestQueuedSOPDoesNotStartAndCancelDoesNotOccupy(t *testing.T) {
 	if err := s.PutWorkflow(wf); err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < 10; i++ {
-		if err := s.PutRun(domain.Run{ID: fmt.Sprintf("held-%d", i), Status: "failed", ExecutionContext: domain.TelemetryContext{ProjectID: "p"}}); err != nil {
+	for i := range repo.ProjectRunLimit {
+		if err := s.PutRun(domain.Run{ID: fmt.Sprintf("held-%d", i), Status: "running", ExecutionContext: domain.TelemetryContext{ProjectID: "p"}}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -65,8 +153,8 @@ func TestQueuedSOPAutomaticallyStartsAfterSuccess(t *testing.T) {
 	if err := s.PutWorkflow(wf); err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < 10; i++ {
-		if err := s.PutRun(domain.Run{ID: fmt.Sprintf("occupied-%d", i), Status: "failed", ExecutionContext: domain.TelemetryContext{ProjectID: "p"}}); err != nil {
+	for i := range repo.ProjectRunLimit {
+		if err := s.PutRun(domain.Run{ID: fmt.Sprintf("occupied-%d", i), Status: "running", OwnerInstanceID: "other", LeaseUntil: time.Now().Add(time.Minute), ExecutionContext: domain.TelemetryContext{ProjectID: "p"}}); err != nil {
 			t.Fatal(err)
 		}
 	}

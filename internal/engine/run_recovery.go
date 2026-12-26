@@ -327,6 +327,7 @@ func (e *Engine) stopInterruptedRunnerTasks(run domain.Run) (bool, error) {
 		return true, err
 	}
 	e.publish(run.ID)
+	e.PromoteQueuedRunsAsync()
 	return true, nil
 }
 

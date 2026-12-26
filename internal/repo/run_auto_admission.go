@@ -64,11 +64,8 @@ func (r *RunsRepo) TryAdmitRunOnCandidate(run domain.Run, key string) (bool, err
 		if err != nil {
 			return err
 		}
-		if limit > 0 {
-			queued, err := s.wouldQueue(key, "", limit)
-			if err != nil || queued {
-				return err
-			}
+		if queued, err := s.wouldQueue(key, "", limit); err != nil || queued {
+			return err
 		}
 		run.Status, run.AdmissionState = "running", "held"
 		run.UpdatedAt = time.Now().UTC()
@@ -180,7 +177,7 @@ func (r *RunsRepo) PromoteQueuedRunsWithAuto(eval *AutoAssignEvaluator) ([]strin
 			errs = append(errs, fmt.Errorf("evaluate %s queue: %w", key, err))
 			continue
 		}
-		ids, err := r.promoteBucket(key, plans)
+		ids, err := r.promoteBucket(key, plans, eval)
 		promoted = append(promoted, ids...)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("promote %s: %w", key, err))
@@ -250,8 +247,8 @@ func (r *RunsRepo) planAutoRuns(keys []string, target string, runner *domain.Run
 	return plans, err
 }
 
-func (r *RunsRepo) promoteBucket(key string, plans queuedAutoPlans) ([]string, error) {
-	var promoted []string
+func (r *RunsRepo) promoteBucket(key string, plans queuedAutoPlans, eval *AutoAssignEvaluator) ([]string, error) {
+	var promoted, failed []string
 	err := r.DB.Transaction(func(tx *gorm.DB) error {
 		if err := lockAdmissionGate(r.deps, tx, key); err != nil {
 			return err
@@ -287,7 +284,9 @@ func (r *RunsRepo) promoteBucket(key string, plans queuedAutoPlans) ([]string, e
 			args = append(args, projectAutoBucketPrefix+"%", planIDs)
 		}
 		var queued []runRow
-		q := tx.Select("id", "quota_bucket", "revision").Where(buckets, args...).Where("status = ?", "queued")
+		q := tx.Select("id", "quota_bucket", "revision", "workflow_id", "admission_state",
+			"CASE WHEN "+r.sqlExecutionContextJSONText("windowsCodex.requirementId")+" IS NOT NULL THEN execution_context END AS execution_context").
+			Where(buckets, args...).Where("status = ?", "queued")
 		if next := plans.next; next != nil {
 			q = q.Where("(queue_entered_at IS NULL OR queue_entered_at < ? OR (queue_entered_at = ? AND created_at IS NULL) OR (queue_entered_at, created_at, id) < (?, ?, ?))",
 				next.QueueEntered, next.QueueEntered, next.QueueEntered, next.Created, next.ID)
@@ -298,6 +297,28 @@ func (r *RunsRepo) promoteBucket(key string, plans queuedAutoPlans) ([]string, e
 		for _, row := range queued {
 			if limit > 0 && occupied >= limit {
 				break
+			}
+			if selection := runFromRow(row).ExecutionContext.WindowsCodex; selection != nil && selection.RequirementID != "" {
+				current, err := r.windowsRevisionCurrent(tx, row.WorkflowID, selection.WorkflowRevision)
+				if err != nil {
+					return err
+				}
+				if !current {
+					// An unstarted launch has no failed node to retry. Cancel it so
+					// a new preflight can reuse the same business revision.
+					status := "cancelled"
+					if row.AdmissionState == "retained" {
+						status = "failed"
+					}
+					changed, err := settleQueuedRun(tx, row, status, cancelledQueueAdmission(row), staleWindowsRevision, time.Now().UTC())
+					if err != nil {
+						return err
+					}
+					if changed {
+						failed = append(failed, row.ID)
+					}
+					continue
+				}
 			}
 			claimed, err := r.promoteQueuedRun(tx, row, key, runner, plans.byID[row.ID])
 			if err != nil {
@@ -313,12 +334,17 @@ func (r *RunsRepo) promoteBucket(key string, plans queuedAutoPlans) ([]string, e
 	if err != nil {
 		return nil, err
 	}
+	if eval != nil && eval.OnAutoRunFailed != nil {
+		for _, id := range failed {
+			eval.OnAutoRunFailed(id)
+		}
+	}
 	return promoted, nil
 }
 
 func (r *RunsRepo) promoteQueuedRun(tx *gorm.DB, row runRow, key string, runner *domain.Runner, candidate queuedAutoPlan) (bool, error) {
 	now := time.Now().UTC()
-	where := tx.Model(&runRow{}).Where("id = ? AND status = ? AND quota_bucket = ?", row.ID, "queued", *row.QuotaBucket)
+	where := tx.Model(&runRow{}).Where("id = ? AND status = ? AND quota_bucket = ? AND revision = ?", row.ID, "queued", *row.QuotaBucket, row.Revision)
 	values := map[string]any{
 		"status": "running", "admission_state": "held", "quota_bucket": key, "revision": gorm.Expr("revision + 1"),
 		"updated_at": now, "cancel_requested": false, "pause_requested": false, "owner_instance_id": "", "lease_until": nil,
@@ -345,7 +371,6 @@ func (r *RunsRepo) promoteQueuedRun(tx *gorm.DB, row runRow, key string, runner 
 		values["quota_exempt"] = key != PlatformAdmissionBucketKey
 		values["execution_context"] = jsonBytes(candidate.plan.ExecutionContext)
 		values["snapshot"] = jsonBytes(wf)
-		where = where.Where("revision = ?", row.Revision)
 	}
 	result := where.Updates(values)
 	if result.Error != nil || result.RowsAffected == 0 {
@@ -359,6 +384,17 @@ func (r *RunsRepo) promoteQueuedRun(tx *gorm.DB, row runRow, key string, runner 
 	return true, appendAdmissionRunEvent(tx, row.ID, "run.started", "获得运行名额，开始执行", now)
 }
 
+func settleQueuedRun(tx *gorm.DB, row runRow, status, admission, reason string, now time.Time) (bool, error) {
+	result := tx.Model(&runRow{}).Where("id = ? AND status = ? AND quota_bucket = ? AND revision = ?",
+		row.ID, "queued", *row.QuotaBucket, row.Revision).Updates(map[string]any{
+		"status": status, "admission_state": admission, "revision": gorm.Expr("revision + 1"), "updated_at": now,
+	})
+	if result.Error != nil || result.RowsAffected == 0 {
+		return false, result.Error
+	}
+	return true, appendAdmissionRunEvent(tx, row.ID, "run."+status, reason, now)
+}
+
 func (r *RunsRepo) failUnreachableAutoRuns(keys []string, eval *AutoAssignEvaluator) error {
 	var errs []error
 	now := time.Now().UTC()
@@ -369,16 +405,9 @@ func (r *RunsRepo) failUnreachableAutoRuns(keys []string, eval *AutoAssignEvalua
 		}
 		failed := false
 		err := r.DB.Transaction(func(tx *gorm.DB) error {
-			failed = false
-			result := tx.Model(&runRow{}).Where("id = ? AND status = ? AND quota_bucket = ? AND revision = ?",
-				row.ID, "queued", *row.QuotaBucket, row.Revision).Updates(map[string]any{
-				"status": "failed", "admission_state": "unstarted", "revision": gorm.Expr("revision + 1"), "updated_at": now,
-			})
-			if result.Error != nil || result.RowsAffected == 0 {
-				return result.Error
-			}
-			failed = true
-			return appendAdmissionRunEvent(tx, row.ID, domain.RunEventFailed, reason, now)
+			var err error
+			failed, err = settleQueuedRun(tx, row, "failed", "unstarted", reason, now)
+			return err
 		}, r.admissionTxOptions()...)
 		if err != nil {
 			errs = append(errs, err)

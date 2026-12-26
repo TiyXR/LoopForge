@@ -109,6 +109,7 @@ func TestWindowsRevisionAdmission(t *testing.T) {
 
 func TestWindowsRevisionCancelQueued(t *testing.T) {
 	q := newWindowsQueue(t)
+	q.check(q.SetRunnerRunLimit(q.machine.ID, 1))
 	r := q.focusRevision("queued", "", 2)
 	q.check(q.PutRun(r))
 	queued, _ := q.RunState(r.ID)
@@ -123,6 +124,51 @@ func TestWindowsRevisionCancelQueued(t *testing.T) {
 	}
 	next := q.focusRevision("new", r.ID, 3)
 	q.check(q.PutRun(next))
+}
+
+func TestWindowsRevisionRecheckedAtRetryAndPromotion(t *testing.T) {
+	for _, when := range []string{"before retry", "while queued"} {
+		t.Run(when, func(t *testing.T) {
+			q := newWindowsQueue(t)
+			q.check(q.SetRunnerRunLimit(q.machine.ID, 1))
+			run := q.focusRevision("retained", "", 2)
+			run.Status = "failed"
+			q.check(q.PutRun(run))
+			run, _ = q.RunState(run.ID)
+			before := run.Revision
+			run.Status = "running"
+			if when == "while queued" {
+				q.check(q.PutRunAtRevision(run, before))
+				if queued, _ := q.RunState(run.ID); queued.Status != "queued" || queued.AdmissionState != "retained" {
+					t.Fatalf("failed recovery did not queue: %+v", queued)
+				}
+			}
+			wf := run.WorkflowSnapshot
+			wf.Name += " (edited)"
+			q.check(q.PutWorkflow(wf))
+			if when == "before retry" {
+				if err := q.PutRunDecisionWithLease(run, "engine", time.Minute); err == nil {
+					t.Fatal("queued a retry against a changed brief")
+				}
+				if got, _ := q.RunState(run.ID); got.Status != "failed" || got.Revision != before || got.Generation != run.Generation || got.OwnerInstanceID != run.OwnerInstanceID || !got.LeaseUntil.Equal(run.LeaseUntil) || len(got.Events) != 0 {
+					t.Fatalf("rejected retry changed the run: %+v", got)
+				}
+				return
+			}
+			q.check(q.PutRun(personalRun("next", "proj", q.machine.ID)))
+			q.run.Status = "succeeded"
+			q.check(q.PutRun(q.run))
+			promoted, err := q.PromoteQueuedRuns()
+			q.check(err)
+			if len(promoted) != 1 || promoted[0] != "next" {
+				t.Fatalf("obsolete retry consumed capacity: %v", promoted)
+			}
+			if got, _ := q.RunState(run.ID); got.Status != "failed" || got.AdmissionState != "retained" ||
+				len(got.Events) != 2 || got.Events[1].Type != domain.RunEventFailed || got.Events[1].Message != staleWindowsRevision {
+				t.Fatalf("failed retry lost its checkout or decision: %+v", got)
+			}
+		})
+	}
 }
 
 func TestWindowsRevisionCommitLease(t *testing.T) {
@@ -295,4 +341,25 @@ func TestWindowsRevisionRetryChecksExit(t *testing.T) {
 	if _, err := q.WindowsRetryHistory(r.ID, latest.Revision+1); !errors.Is(err, errWindowsExit) {
 		t.Fatal("accepted missing previous attempt", err)
 	}
+}
+
+func TestWindowsRevisionStaleFirstLaunchCanBeReplaced(t *testing.T) {
+	q := newWindowsQueue(t)
+	q.check(q.SetRunnerRunLimit(q.machine.ID, 1))
+	first := q.focusRevision("initial", "", 2)
+	q.check(q.PutRun(first))
+	wf := first.WorkflowSnapshot
+	wf.Name += " (edited)"
+	q.check(q.PutWorkflow(wf))
+	q.run.Status = "succeeded"
+	q.check(q.PutRun(q.run))
+	ids, err := q.PromoteQueuedRuns()
+	q.check(err)
+	stale, _ := q.RunState(first.ID)
+	if len(ids) != 0 || stale.Status != "cancelled" || stale.AdmissionState != "unstarted" {
+		t.Fatalf("stale first launch became a failed attempt: %s/%s", stale.Status, stale.AdmissionState)
+	}
+	next := q.focusRevision("replacement", first.ID, 2)
+	q.check(q.CheckWindowsPredecessor(next.WorkflowSnapshot, *next.ExecutionContext.WindowsCodex))
+	q.check(q.PutRun(next))
 }

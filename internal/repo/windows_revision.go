@@ -190,16 +190,14 @@ func (r *RunsRepo) checkWindowsRunWrite(tx *gorm.DB, run *domain.Run, current ru
 		if current.Status == "running" && (run.Status == "failed" || run.Status == "cancelled") {
 			return recordWindowsRefusals(tx, run)
 		}
-		if current.Status != "failed" || run.Status != "running" {
+		if current.Status != "failed" || (run.Status != "running" && run.Status != "queued") {
 			return nil
 		}
 	}
-	var wf workflowRow
-	if err := r.locking(tx).Select("id", "revision", "status").Where("id = ?", run.WorkflowID).Take(&wf).Error; err != nil {
+	if current, err := r.windowsRevisionCurrent(tx, run.WorkflowID, s.WorkflowRevision); err != nil {
 		return err
-	}
-	if wf.Revision != s.WorkflowRevision || wf.Status != "published" {
-		return apperr.New(apperr.Conflict, "简报已变更，请重新发布和预检")
+	} else if !current {
+		return apperr.New(apperr.Conflict, staleWindowsRevision)
 	}
 	if current.ID == "" {
 		if err := checkWindowsPredecessor(tx, run.WorkflowSnapshot, *s); err != nil {
@@ -207,6 +205,19 @@ func (r *RunsRepo) checkWindowsRunWrite(tx *gorm.DB, run *domain.Run, current ru
 		}
 	}
 	return nil
+}
+
+const staleWindowsRevision = "简报已变更，请重新发布和预检"
+
+// Recheck at promotion as well as at submission. A draft can replace the
+// published workflow while a launch or a manual retry waits for capacity.
+func (r *RunsRepo) windowsRevisionCurrent(tx *gorm.DB, workflowID string, revision int) (bool, error) {
+	var wf workflowRow
+	err := r.locking(tx).Select("id", "revision", "status").Where("id = ?", workflowID).Take(&wf).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return false, nil
+	}
+	return wf.Revision == revision && wf.Status == "published", err
 }
 
 // QueueRunnerTaskAtLease takes the same run lock and only accepts running

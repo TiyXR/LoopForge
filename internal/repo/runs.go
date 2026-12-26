@@ -654,7 +654,8 @@ func (r *RunsRepo) IdleReclaimableSOPRuns(idleBefore time.Time) []domain.Run {
 		[]string{"failed", "waiting"}, idleBefore, time.Now().UTC()))
 }
 
-// CleanedSOPRunsHoldingAdmission finds cleanup claims still holding a slot.
+// CleanedSOPRunsHoldingAdmission finds cleanup claims whose final workspace
+// release is outstanding, including retained rows from previous versions.
 func (r *RunsRepo) CleanedSOPRunsHoldingAdmission() []domain.Run {
 	return r.topLevelSOPCleanupRuns(r.DB.Where("status NOT IN ? AND workspace_cleaned_at IS NOT NULL AND (admission_state IS NULL OR admission_state NOT IN ?)",
 		[]string{"running", "queued"}, []string{"released", "unstarted"}))
@@ -1161,6 +1162,8 @@ func (r *RunsRepo) PutRun(v domain.Run) error {
 type runWriteGuard struct {
 	revision      int
 	clearControls bool
+	instanceID    string
+	ttl           time.Duration
 }
 
 // writeRun persists the run header plus whatever telemetry/logs/events arrived
@@ -1168,7 +1171,7 @@ type runWriteGuard struct {
 // header and its append-only children go in a single transaction.
 //
 // Most writes keep or release a slot and take no admission lock. A write that
-// turns out to claim one (new running run, restart of a released/unstarted
+// turns out to claim one (new running run, restart of a stopped
 // run) is rolled back and retried with its bucket locked first, so a bucket
 // lock is never awaited while a run row is held.
 func (r *RunsRepo) writeRun(run domain.Run, guard ...runWriteGuard) error {
@@ -1209,7 +1212,13 @@ func (r *RunsRepo) writeRunOnce(run domain.Run, lockKey string, guard ...runWrit
 				return ErrRunLeaseLost
 			}
 			leaseExpired := current.OwnerInstanceID != "" && (current.LeaseUntil == nil || !current.LeaseUntil.After(time.Now().UTC()))
-			if leaseExpired && !domain.TerminalRunStatus(run.Status) {
+			if len(guard) > 0 && guard[0].instanceID != "" {
+				// Never commit ownership or bump the generation if admission,
+				// workflow validation or the guarded decision later fails.
+				if err := acquireRunLeaseLocked(tx, current, guard[0].instanceID, run.Generation, guard[0].ttl); err != nil {
+					return err
+				}
+			} else if leaseExpired && !domain.TerminalRunStatus(run.Status) {
 				return ErrRunLeaseLost
 			}
 			if run.WorkspaceCleanedAt.IsZero() && current.WorkspaceCleaned != nil {
@@ -1326,7 +1335,7 @@ func (r *RunsRepo) persistRun(tx *gorm.DB, run domain.Run, current runRow) error
 			}
 		}
 	}
-	if current.ID != "" && current.Status != "queued" && run.Status == "queued" && run.AdmissionState == "queued" {
+	if current.ID != "" && current.Status != "queued" && run.Status == "queued" {
 		if err := appendAdmissionRunEvent(tx, run.ID, "run.queued", queuedMessage(runAdmissionBucketKey(run)), run.QueueEnteredAt); err != nil {
 			return err
 		}
@@ -1435,8 +1444,8 @@ func clipUTF8Column(s string, maxBytes int) string {
 
 // DeleteRun removes a settled run together with all of its children (nodes,
 // events, telemetry, logs, artifacts and issue inputs). Live runs must be
-// cancelled first so engine scheduler state stays consistent. Deleting only
-// releases a slot, so no admission lock is needed; the row lock and status
+// cancelled first so engine scheduler state stays consistent. Settled runs
+// occupy no slot, so no admission lock is needed. The row lock and status
 // re-check keep a queued run from being promoted mid-delete.
 func (r *RunsRepo) DeleteRun(id string) error {
 	return r.DB.Transaction(func(tx *gorm.DB) error {
@@ -1450,14 +1459,8 @@ func (r *RunsRepo) DeleteRun(id string) error {
 		if row.Status == "running" || row.Status == "waiting" || row.Status == "queued" {
 			return fmt.Errorf("run %s is %s: cancel it before deleting", id, row.Status)
 		}
-		if row.Kind == domain.RunKindWorkspace {
-			inUse, err := workspaceSOPRunExists(r.workspaceSOPRuns(tx, id, nil))
-			if err != nil {
-				return err
-			}
-			if inUse {
-				return fmt.Errorf("工作区仍有关联的 LOOP 运行：%w", ErrWorkspaceInUse)
-			}
+		if err := r.checkDeleteDependents(tx, row); err != nil {
+			return err
 		}
 		for _, table := range []string{"run_nodes", "run_events", "run_telemetry", "run_logs", "run_artifacts", "run_artifact_blob_chunks", "run_artifact_blobs", "run_evals", "run_workspace_checkpoint_chunks", "run_workspace_checkpoints", "run_issue_assets"} {
 			if err := tx.Table(table).Where("run_id = ?", id).Delete(nil).Error; err != nil {
@@ -1488,36 +1491,40 @@ func (r *RunsRepo) TryAcquireRunLease(runID, instanceID string, generation int, 
 			}
 			return err
 		}
-		if current.Status != "running" && current.Status != "waiting" && current.Status != "failed" && current.Status != "cancelled" && current.Status != "succeeded" {
-			return fmt.Errorf("run cannot be leased")
-		}
-		now := time.Now().UTC()
-		live := current.LeaseUntil != nil && current.LeaseUntil.After(now)
-		if current.OwnerInstanceID != "" && current.OwnerInstanceID != instanceID && live {
-			return ErrRunLeaseHeld
-		}
-		if generation != current.Generation && !(current.Generation == 0 && generation == 1) {
+		return acquireRunLeaseLocked(tx, current, instanceID, generation, ttl)
+	})
+}
+
+func acquireRunLeaseLocked(tx *gorm.DB, current runRow, instanceID string, generation int, ttl time.Duration) error {
+	if current.Status != "running" && current.Status != "waiting" && current.Status != "failed" && current.Status != "cancelled" && current.Status != "succeeded" {
+		return fmt.Errorf("run cannot be leased")
+	}
+	now := time.Now().UTC()
+	live := current.LeaseUntil != nil && current.LeaseUntil.After(now)
+	if current.OwnerInstanceID != "" && current.OwnerInstanceID != instanceID && live {
+		return ErrRunLeaseHeld
+	}
+	if generation != current.Generation && !(current.Generation == 0 && generation == 1) {
+		return ErrRunLeaseLost
+	}
+	newGeneration := current.Generation
+	if current.OwnerInstanceID == instanceID {
+		if generation != current.Generation {
 			return ErrRunLeaseLost
 		}
-		newGeneration := current.Generation
-		if current.OwnerInstanceID == instanceID {
-			if generation != current.Generation {
-				return ErrRunLeaseLost
-			}
-			// A restarted container can reuse the same host and PID. Only
-			// reacquiring a live running lease may keep its dispatch generation.
-			if current.Status != "running" || !live {
-				newGeneration++
-			}
-		} else if current.Generation == 0 {
-			newGeneration = 1
-		} else {
+		// A restarted container can reuse the same host and PID. Only
+		// reacquiring a live running lease may keep its dispatch generation.
+		if current.Status != "running" || !live {
 			newGeneration++
 		}
-		return tx.Model(&runRow{}).Where("id = ?", runID).Updates(map[string]any{
-			"owner_instance_id": instanceID, "lease_until": now.Add(ttl), "execution_generation": newGeneration,
-		}).Error
-	})
+	} else if current.Generation == 0 {
+		newGeneration = 1
+	} else {
+		newGeneration++
+	}
+	return tx.Model(&runRow{}).Where("id = ?", current.ID).Updates(map[string]any{
+		"owner_instance_id": instanceID, "lease_until": now.Add(ttl), "execution_generation": newGeneration,
+	}).Error
 }
 
 func (r *RunsRepo) RenewRunLease(runID, instanceID string, generation int, ttl time.Duration) error {
@@ -1595,9 +1602,10 @@ func (r *RunsRepo) ReleaseRunLease(runID, instanceID string, generation int) err
 func (r *RunsRepo) ParkRunForApproval(run domain.Run, clearPause bool) (bool, error) {
 	now := time.Now().UTC()
 	updates := map[string]any{
-		"status":     "waiting",
-		"revision":   gorm.Expr("revision + 1"),
-		"updated_at": now,
+		"status":          "waiting",
+		"admission_state": "retained",
+		"revision":        gorm.Expr("revision + 1"),
+		"updated_at":      now,
 	}
 	if clearPause {
 		updates["pause_requested"] = false
@@ -2356,6 +2364,7 @@ func (r *RunsRepo) SettleRunPauseAtGate(run domain.Run) (bool, error) {
 		Where("COALESCE(owner_instance_id, '') = ? AND (COALESCE(owner_instance_id, '') = '' OR lease_until > ?)", run.OwnerInstanceID, now).
 		Updates(map[string]any{
 			"status":          "waiting",
+			"admission_state": gorm.Expr("CASE WHEN admission_state IN ('released', 'unstarted') THEN admission_state ELSE 'retained' END"),
 			"pause_requested": false,
 			"revision":        gorm.Expr("revision + 1"),
 			"updated_at":      now,
@@ -2418,4 +2427,14 @@ func (r *RunsRepo) putGuardedRun(v domain.Run, guard runWriteGuard) error {
 	v.UpdatedAt = time.Now().UTC()
 	v.Revision++
 	return r.writeRun(v, guard)
+}
+
+// PutRunDecisionWithLease commits a worker's decision and lease together.
+func (r *RunsRepo) PutRunDecisionWithLease(v domain.Run, instanceID string, ttl time.Duration) error {
+	if strings.TrimSpace(instanceID) == "" || ttl <= 0 {
+		return ErrRunLeaseLost
+	}
+	return r.putGuardedRun(v, runWriteGuard{
+		revision: v.Revision, clearControls: true, instanceID: instanceID, ttl: ttl,
+	})
 }

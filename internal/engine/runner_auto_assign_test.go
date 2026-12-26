@@ -548,7 +548,7 @@ func TestAutoAssignPromotionWakeAcrossProcesses(t *testing.T) {
 	}
 }
 
-func TestAutoAssignSOPIdleReclaimPromotesAndRetryKeepsMachine(t *testing.T) {
+func TestAutoAssignSOPFailurePromotesBeforeReclaimAndRetryKeepsMachine(t *testing.T) {
 	f := newAutoAssignFixture(t)
 	runner := f.machine("first-machine", 1, false)
 	f.limit(runner.ID, 1)
@@ -563,12 +563,14 @@ func TestAutoAssignSOPIdleReclaimPromotesAndRetryKeepsMachine(t *testing.T) {
 		t.Fatalf("child did not inherit its parent's slot and machine: %+v", child)
 	}
 	f.release(child.ID)
+	waiting := f.start(f.wf.ID, f.ec)
+	f.state(waiting.ID, "queued")
 	parent.Status, parent.Nodes["work"].Status = "failed", "failed"
 	if err := f.s.PutRun(parent); err != nil {
 		t.Fatal(err)
 	}
-	waiting := f.start(f.wf.ID, f.ec)
-	f.state(waiting.ID, "queued")
+	f.e.promoteQueuedRuns()
+	f.state(waiting.ID, "running")
 	root := filepath.Join(t.TempDir(), "target-checkout")
 	writeSOPIdleFile(t, root)
 	transfers := &runtime.CheckpointTransfers{}
@@ -686,5 +688,37 @@ func TestAutoAssignOfflineCloudPoolGracePublishesFailureAndRetries(t *testing.T)
 	got := f.state(waiting.ID, "running")
 	if got.ExecutionContext.ExecutionRunnerID != pool.ID || got.ConcurrencyExempt {
 		t.Fatalf("retried auto-assign run did not bind to recovered pool runner: %+v", got)
+	}
+}
+
+func TestAutoAssignSOPRetryRespectsEarlierElasticWaiter(t *testing.T) {
+	for _, target := range []string{"platform", "shared"} {
+		t.Run(target, func(t *testing.T) {
+			f := newAutoAssignFixture(t)
+			var id string
+			if target == "shared" {
+				id = f.machine("shared-only", 2, false).ID
+			} else {
+				f.machine("pool-only", 0, false)
+			}
+			f.limit(id, 1)
+			f.fixed("holder", id)
+			prior := f.start(f.wf.ID, f.ec)
+			f.state(prior.ID, "queued")
+			r := f.state("holder", "running")
+			r.Status = "failed"
+			if err := f.s.PutRun(r); err != nil {
+				t.Fatal(err)
+			}
+			r = f.state("holder", "failed")
+			r.Status = "running"
+			if err := f.s.PutRunAtRevision(r, r.Revision); err != nil {
+				t.Fatal(err)
+			}
+			f.state("holder", "queued")
+			f.e.promoteQueuedRuns()
+			f.state(prior.ID, "running")
+			f.state("holder", "queued")
+		})
 	}
 }

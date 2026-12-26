@@ -85,17 +85,13 @@ func setSOPIdleTime(t *testing.T, s *repo.Store, run domain.Run, at time.Time) d
 func putSOPSlotHolders(t *testing.T, s *repo.Store, ec domain.TelemetryContext, count int) func() {
 	t.Helper()
 	for i := range count {
-		run := domain.Run{ID: fmt.Sprintf("slot-holder-%d", i), Status: "running", ExecutionContext: ec}
+		run := domain.Run{ID: fmt.Sprintf("slot-holder-%d", i), Status: "running", OwnerInstanceID: "other", LeaseUntil: time.Now().Add(time.Minute), ExecutionContext: ec}
 		if err := s.PutRun(run); err != nil {
 			t.Fatal(err)
 		}
 		run, _ = s.RunState(run.ID)
 		if run.Status != "running" {
 			t.Fatalf("slot holder status = %s", run.Status)
-		}
-		run.Status = "waiting"
-		if err := s.PutRun(run); err != nil {
-			t.Fatal(err)
 		}
 	}
 	return func() {
@@ -121,7 +117,7 @@ func assertSOPReclaimed(t *testing.T, s *repo.Store, id string) domain.Run {
 	return run
 }
 
-func TestSOPIdleReclaimReleasesSlotsAtOneHour(t *testing.T) {
+func TestSOPIdleReclaimRetainsCheckoutWithoutHoldingSlot(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		name, status string
@@ -141,11 +137,11 @@ func TestSOPIdleReclaimReleasesSlotsAtOneHour(t *testing.T) {
 			if _, exists := s.WorkspaceCheckpoint(run.ID); exists {
 				t.Fatal("a fresh run acquired a checkpoint lease")
 			}
-			if got, _ := s.RunState(run.ID); got.AdmissionState != "held" || !got.WorkspaceCleanedAt.IsZero() {
+			if got, _ := s.RunState(run.ID); got.AdmissionState != "retained" || !got.WorkspaceCleanedAt.IsZero() {
 				t.Fatalf("a fresh run was reclaimed: admission=%q, cleaned=%v", got.AdmissionState, got.WorkspaceCleanedAt)
 			}
-			if promoted, err := s.PromoteQueuedRuns(); err != nil || len(promoted) != 0 {
-				t.Fatalf("fresh LOOP stopped holding its slot: %v, %v", promoted, err)
+			if next, _ := s.RunState("queued"); next.Status != "running" {
+				t.Fatalf("retention blocked the next LOOP: %s", next.Status)
 			}
 			run = setSOPIdleTime(t, s, run, time.Now().UTC().Add(-ConversationWorkspaceIdleTTL))
 			e.reconcileTerminalWorkspaceCleanup()
@@ -156,8 +152,8 @@ func TestSOPIdleReclaimReleasesSlotsAtOneHour(t *testing.T) {
 			if _, err := os.Stat(root); !os.IsNotExist(err) {
 				t.Fatalf("workspace still present: %v", err)
 			}
-			if promoted, err := s.PromoteQueuedRuns(); err != nil || !slices.Equal(promoted, []string{"queued"}) {
-				t.Fatalf("released slot did not promote its waiter: %v, %v", promoted, err)
+			if promoted, err := s.PromoteQueuedRuns(); err != nil || len(promoted) != 0 {
+				t.Fatalf("checkout cleanup changed execution capacity: %v, %v", promoted, err)
 			}
 		})
 	}
@@ -185,7 +181,7 @@ func TestSOPIdleReclaimTouchAndDescendantActivity(t *testing.T) {
 	assertHeld := func() {
 		t.Helper()
 		e.cleanupWorkspace(run, now)
-		if got, _ := s.RunState(run.ID); got.AdmissionState != "held" || !got.WorkspaceCleanedAt.IsZero() {
+		if got, _ := s.RunState(run.ID); got.AdmissionState != "retained" || !got.WorkspaceCleanedAt.IsZero() {
 			t.Fatalf("a protected workspace was reclaimed: admission=%q, cleaned=%v", got.AdmissionState, got.WorkspaceCleanedAt)
 		}
 	}
@@ -219,7 +215,7 @@ func TestSOPIdleReclaimTouchAndDescendantActivity(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = holder.Close(context.Background()) })
 	e.cleanupWorkspace(run, now.Add(ConversationWorkspaceIdleTTL))
-	if got, _ := s.RunState(run.ID); got.AdmissionState != "held" || !got.WorkspaceCleanedAt.IsZero() {
+	if got, _ := s.RunState(run.ID); got.AdmissionState != "retained" || !got.WorkspaceCleanedAt.IsZero() {
 		t.Fatalf("a locked directory was reported as reclaimed: admission=%q, cleaned=%v", got.AdmissionState, got.WorkspaceCleanedAt)
 	}
 	if err := holder.Close(context.Background()); err != nil {
@@ -229,7 +225,7 @@ func TestSOPIdleReclaimTouchAndDescendantActivity(t *testing.T) {
 	assertSOPReclaimed(t, s, run.ID)
 }
 
-func TestSOPIdleReclaimReconcilesAlreadyCleanedSlots(t *testing.T) {
+func TestSOPIdleReclaimReconcilesAlreadyCleanedWorkspaces(t *testing.T) {
 	t.Parallel()
 	e, s := newRecoveryEngine(t)
 	for _, status := range []string{"cancelled", "failed", "waiting"} {
@@ -255,7 +251,7 @@ func TestSOPIdleReclaimReconcilesAlreadyCleanedSlots(t *testing.T) {
 		t.Fatalf("failed Runner cleanup must reset without releasing: %v, %q", run.WorkspaceCleanedAt, run.AdmissionState)
 	}
 	if run, _ := s.RunState("waiting"); run.AdmissionState == "released" {
-		t.Fatal("another sweep released a slot before the cleanup lease ended")
+		t.Fatal("another sweep released the checkout before the cleanup lease ended")
 	}
 	if err := s.FinishWorkspaceCheckpointSave("waiting", token, time.Now().UTC(), time.Now().UTC(), ""); err != nil {
 		t.Fatal(err)
@@ -334,8 +330,8 @@ func TestSOPIdleReclaimOnRunnerSavesBeforeSchedulingCleanup(t *testing.T) {
 				return
 			}
 			got, _ := s.RunState(run.ID)
-			if exists || got.AdmissionState != "held" || !got.WorkspaceCleanedAt.IsZero() {
-				t.Fatalf("failed cleanup freed the slot: admission=%q, cleaned=%v, task=%+v", got.AdmissionState, got.WorkspaceCleanedAt, task)
+			if exists || got.AdmissionState != "retained" || !got.WorkspaceCleanedAt.IsZero() {
+				t.Fatalf("failed cleanup released the checkout: admission=%q, cleaned=%v, task=%+v", got.AdmissionState, got.WorkspaceCleanedAt, task)
 			}
 			if contents, err := os.ReadFile(filepath.Join(root, "kept.txt")); err != nil || string(contents) != sopIdleFile {
 				t.Fatalf("failed cleanup lost files: %q, %v", contents, err)
@@ -386,11 +382,11 @@ func TestSOPIdleReclaimBorrowedAdmissionLetsOwnerReclaim(t *testing.T) {
 	run = setSOPIdleTime(t, s, run, now.Add(-2*time.Hour))
 	e.cleanupWorkspace(owner, now)
 	if got, _ := s.RunState(owner.ID); !got.WorkspaceCleanedAt.IsZero() {
-		t.Fatal("owner reclaimed while its borrower was waiting with a slot")
+		t.Fatal("owner reclaimed while its borrower retained the checkout")
 	}
 	e.cleanupWorkspace(run, now)
 	if got, _ := s.RunState(run.ID); got.AdmissionState != "released" || !got.WorkspaceCleanedAt.IsZero() {
-		t.Fatalf("borrower should only release its slot: admission=%q, cleaned=%v", got.AdmissionState, got.WorkspaceCleanedAt)
+		t.Fatalf("borrower should only release its checkout claim: admission=%q, cleaned=%v", got.AdmissionState, got.WorkspaceCleanedAt)
 	}
 	if _, exists := s.WorkspaceCheckpoint(run.ID); exists {
 		t.Fatal("borrower got its own checkpoint")

@@ -13,30 +13,54 @@ import (
 	"time"
 )
 
-func (e *Engine) persistControlDecision(runID string, r domain.Run, guardRevision bool) error {
+// Check a child before taking an execution lease, restoring a checkout or
+// changing related tasks. The locked write repeats the check. Top-level
+// decisions can always use the normal queue.
+func (e *Engine) checkControlActivation(r domain.Run) error {
+	if err := CheckRunReactivation(r); err != nil {
+		return err
+	}
+	if e.executes() && r.OwnerInstanceID != "" && r.LeaseUntil.After(time.Now().UTC()) && !e.ownsRun(r) {
+		return repo.ErrRunLeaseHeld
+	}
+	if r.ExecutionContext.ParentRunID != "" && r.Status != "running" {
+		if queued, err := e.repo.RunWouldQueueOnAdmission(r); err != nil {
+			return err
+		} else if queued {
+			return repo.ErrChildAdmissionFull
+		}
+	}
+	return nil
+}
+
+func (e *Engine) persistControlDecision(runID string, r domain.Run, markRelations bool) error {
 	if r.Status == "running" {
 		r.CancelRequested = false
 		r.PauseRequested = false
 	}
-	// pause_requested/cancel_requested are not part of PutRun's snapshot write.
-	// PutRunAtRevision clears them atomically inside the revision-guarded
-	// transaction. Only an unguarded PutRun needs an explicit ClearRunControl.
-	if !guardRevision && !r.PauseRequested && !r.CancelRequested {
-		if err := e.repo.ClearRunControl(runID); err != nil {
-			return err
-		}
-	}
+	// Never clear a pause or cancel independently of admission. A rejected
+	// child decision or stale snapshot must leave the previous state intact.
 	var err error
-	if guardRevision {
-		err = e.repo.PutRunAtRevision(r, r.Revision)
+	e.mu.Lock()
+	instance, ttl, execute := e.instanceID, e.leaseTTL, e.executeRuns && !e.draining
+	e.mu.Unlock()
+	if execute && r.Status == "running" {
+		err = e.repo.PutRunDecisionWithLease(r, instance, ttl)
 	} else {
-		err = e.repo.PutRun(r)
+		err = e.repo.PutRunAtRevision(r, r.Revision)
 	}
 	if err != nil {
 		return err
 	}
-	e.publish(runID)
-	if current, ok := e.repo.RunState(runID); ok && current.Status == "queued" {
+	current, ok := e.repo.RunState(runID)
+	if !ok {
+		return fmt.Errorf("run not found")
+	}
+	if markRelations && (current.Status == "running" || current.Status == "queued") {
+		markRunRelationsRunning(e.repo, current)
+	}
+	e.publishRun(current)
+	if current.Status == "queued" {
 		e.PromoteQueuedRunsAsync()
 		return nil
 	}
@@ -64,6 +88,14 @@ func (e *Engine) CancelAtRevision(runID string, revision int) error {
 	if cancelled {
 		e.publish(runID)
 		e.PromoteQueuedRunsAsync()
+		if run, ok := e.repo.RunState(runID); ok && run.AdmissionState == "retained" {
+			if err := e.cancelRunDependents(run); err != nil {
+				return err
+			}
+			if e.executes() {
+				e.cleanupWorkspace(run, time.Now().UTC())
+			}
+		}
 		return nil
 	}
 	r, ok := e.repo.RunState(runID)
@@ -86,13 +118,8 @@ func (e *Engine) CancelAtRevision(runID string, revision int) error {
 		return err
 	}
 	full, _ := e.repo.RunState(runID)
-	for _, childID := range childRunIDs(full) {
-		if child, ok := e.repo.RunState(childID); ok && isLiveStatus(child.Status) {
-			_ = e.Cancel(childID)
-		}
-	}
-	if err := e.cancelRunnerTasksForRun(runID); err != nil {
-		return fmt.Errorf("cancel runner tasks: %w", err)
+	if err := e.cancelRunDependents(full); err != nil {
+		return err
 	}
 	e.publish(runID)
 	// A waiting Run has no active process to acknowledge the request. Settle it
@@ -117,6 +144,23 @@ func (e *Engine) CancelAtRevision(runID string, revision int) error {
 	}
 	e.settleOrphan(runID, lang.Text("运行已被手动终止（调度协程不存在，可能由服务重启导致）", "Run was stopped manually (no active scheduler goroutine, likely after a service restart)."))
 	_ = e.repo.ReleaseRunLease(runID, e.instanceID, r.Generation)
+	return nil
+}
+
+// A queued retry can still own paused children from its previous attempt.
+func (e *Engine) cancelRunDependents(run domain.Run) error {
+	for _, childID := range childRunIDs(run) {
+		if child, ok := e.repo.RunState(childID); ok && isLiveStatus(child.Status) {
+			if err := e.Cancel(childID); err != nil {
+				if current, ok := e.repo.RunState(childID); ok && isLiveStatus(current.Status) {
+					return fmt.Errorf("cancel child %s: %w", childID, err)
+				}
+			}
+		}
+	}
+	if err := e.cancelRunnerTasksForRun(run.ID); err != nil {
+		return fmt.Errorf("cancel runner tasks: %w", err)
+	}
 	return nil
 }
 
@@ -172,19 +216,12 @@ func (e *Engine) Approve(runID, nodeID, humanContext string, expected ...NodeExp
 	if !ok {
 		return fmt.Errorf("run not found")
 	}
-	if err := CheckRunReactivation(r); err != nil {
+	if err := e.checkControlActivation(r); err != nil {
 		return err
 	}
 	lang := locale.Language(r.ExecutionContext.Language)
 	if e.executes() && e.workspaceBlocked(r) {
 		return fmt.Errorf(lang.Text("run %s 的工作区绑定在 %s:%s，请在绑定实例上审批（或清理该 run 的 workspace 绑定后重试）", "Run %s has its workspace bound to %s:%s. Approve it on that instance, or clear its workspace binding and retry."), runID, r.WorkspaceHost, r.WorkspaceRoot)
-	}
-	if e.executes() {
-		var err error
-		r, err = e.acquireLease(r)
-		if err != nil {
-			return err
-		}
 	}
 	if err := checkNodeExpectation(r, expected); err != nil {
 		return err
@@ -240,7 +277,7 @@ func (e *Engine) Approve(runID, nodeID, humanContext string, expected ...NodeExp
 	r.Status = "running"
 	// Older clients can omit the node expectation. The run revision still
 	// protects a pause or cancellation that arrived after this approval read.
-	return e.persistControlDecision(runID, r, true)
+	return e.persistControlDecision(runID, r, false)
 }
 
 // Pass marks a failed (or paused) node as succeeded so downstream can
@@ -263,19 +300,12 @@ func (e *Engine) pass(runID, nodeID, humanContext string, expected ...NodeExpect
 	if !ok {
 		return fmt.Errorf("run not found")
 	}
-	if err := CheckRunReactivation(r); err != nil {
+	if err := e.checkControlActivation(r); err != nil {
 		return err
 	}
 	lang := locale.Language(r.ExecutionContext.Language)
 	if e.executes() && e.workspaceBlocked(r) {
 		return fmt.Errorf(lang.Text("run %s 的工作区绑定在 %s:%s，请在绑定实例上通过该节点（或清理该 run 的 workspace 绑定后重试）", "Run %s has its workspace bound to %s:%s. Pass the step on that instance, or clear its workspace binding and retry."), runID, r.WorkspaceHost, r.WorkspaceRoot)
-	}
-	if e.executes() {
-		var err error
-		r, err = e.acquireLease(r)
-		if err != nil {
-			return err
-		}
 	}
 	if err := checkNodeExpectation(r, expected); err != nil {
 		return err
@@ -339,8 +369,7 @@ func (e *Engine) pass(runID, nodeID, humanContext string, expected ...NodeExpect
 	r.CancelRequested = false
 	r.PauseRequested = false
 	r.Status = "running"
-	markRunRelationsRunning(e.repo, r)
-	return e.persistControlDecision(runID, r, len(expected) > 0)
+	return e.persistControlDecision(runID, r, true)
 }
 
 func (e *Engine) Reject(runID string, req domain.RejectRequest, expected ...NodeExpectation) error {
@@ -350,18 +379,11 @@ func (e *Engine) Reject(runID string, req domain.RejectRequest, expected ...Node
 	if !ok {
 		return fmt.Errorf("run not found")
 	}
-	if err := CheckRunReactivation(r); err != nil {
+	if err := e.checkControlActivation(r); err != nil {
 		return err
 	}
 	if e.executes() && e.workspaceBlocked(r) {
 		return fmt.Errorf("run %s 的工作区绑定在 %s:%s，请在绑定实例上打回（或清理该 run 的 workspace 绑定后重试）", runID, r.WorkspaceHost, r.WorkspaceRoot)
-	}
-	if e.executes() {
-		var err error
-		r, err = e.acquireLease(r)
-		if err != nil {
-			return err
-		}
 	}
 	if err := checkNodeExpectation(r, expected); err != nil {
 		return err
@@ -436,10 +458,10 @@ func (e *Engine) Reject(runID string, req domain.RejectRequest, expected ...Node
 	e.event(&r, req.NodeID, "gate.rejected", fmt.Sprintf("打回到 %s：%s", target, req.Reason))
 	appendControlTelemetry(&r, req.NodeID, "gate.rejected", fmt.Sprintf("打回到 %s：%s", target, req.Reason))
 	r.Status = "running"
-	e.cancelLiveChildRuns(stale)
-	if err := e.persistControlDecision(runID, r, len(expected) > 0); err != nil {
+	if err := e.persistControlDecision(runID, r, false); err != nil {
 		return err
 	}
+	e.cancelLiveChildRuns(stale)
 	e.cancelNodeExecutions(runID, interrupted)
 	return nil
 }
@@ -556,18 +578,11 @@ func (e *Engine) retryContext(ctx context.Context, runID, nodeID, reason, humanC
 		if correction != nil {
 			reason = correction.Feedback()
 		}
-	} else if err := CheckRunReactivation(r); err != nil {
+	} else if err := e.checkControlActivation(r); err != nil {
 		return err
 	}
 	if e.executes() && e.workspaceBlocked(r) {
 		return fmt.Errorf("run %s 的工作区绑定在 %s:%s，请在绑定实例上重试（或清理该 run 的 workspace 绑定后重试）", runID, r.WorkspaceHost, r.WorkspaceRoot)
-	}
-	if e.executes() {
-		var err error
-		r, err = e.acquireLease(r)
-		if err != nil {
-			return err
-		}
 	}
 	if windows && (expected[0].Revision != r.Revision || r.Status != "failed" || !r.WorkspaceCleanedAt.IsZero()) {
 		return repo.ErrRunDecisionStale
@@ -728,8 +743,7 @@ func (e *Engine) retryContext(ctx context.Context, runID, nodeID, reason, humanC
 	if explicitNode {
 		retryLabel = "从指定节点重跑"
 	}
-	// Acquiring the execution lease reloads the run. Record the diagnosis on
-	// that exact revision, in the same transaction as the retry decision.
+	// Commit the diagnosis, new lease and retry against the same revision.
 	if correction != nil {
 		body, err := json.Marshal(correction)
 		if err != nil {
@@ -745,22 +759,11 @@ func (e *Engine) retryContext(ctx context.Context, runID, nodeID, reason, humanC
 	r.CancelRequested = false
 	r.PauseRequested = false
 	r.Status = "running"
-	if issueID := r.ExecutionContext.IssueID; issueID != "" {
-		if issue, found := e.repo.Issue(issueID); found && issue.Status != "done" && issue.Status != "closed" {
-			issue.Status = "in_progress"
-			issue.UpdatedAt = time.Now().UTC()
-			_ = e.repo.PutIssue(issue)
-		}
-	}
-	if taskID := r.ExecutionContext.TaskID; taskID != "" {
-		if task, found := e.repo.Task(taskID); found {
-			task.Status = "running"
-			task.UpdatedAt = time.Now().UTC()
-			_ = e.repo.PutTask(task)
-		}
+	if err := e.persistControlDecision(runID, r, true); err != nil {
+		return err
 	}
 	e.cancelLiveChildRuns(stale)
-	return e.persistControlDecision(runID, r, len(expected) > 0)
+	return nil
 }
 
 func allSinksSkippedJoin(r domain.Run) bool {
@@ -786,8 +789,8 @@ func labelRetryMessage(label, note string) string {
 // ResumePaused continues every node interrupted by an operator pause. It is a
 // separate operation from Retry so ordinary approval gates remain untouched.
 // Child LOOP runs paused together with the parent are resumed with it.
-// Children resume immediately when the parent still holds its slot. After
-// idle reclaim, the parent resumes them once it is admitted again.
+// The parent resumes its children after admission, even if the workspace
+// has not been reclaimed.
 func (e *Engine) ResumePaused(runID, humanContext string, expected ...NodeExpectation) error {
 	return e.ResumePausedContext(context.Background(), runID, humanContext, expected...)
 }
@@ -798,7 +801,7 @@ func (e *Engine) ResumePausedContext(ctx context.Context, runID, humanContext st
 	if !ok {
 		return fmt.Errorf("run not found")
 	}
-	if err := CheckRunReactivation(r); err != nil {
+	if err := e.checkControlActivation(r); err != nil {
 		return err
 	}
 	if err := checkNodeExpectation(r, expected); err != nil {
@@ -813,15 +816,8 @@ func (e *Engine) ResumePausedContext(ctx context.Context, runID, humanContext st
 			if !ok || !child.PauseRequested {
 				continue
 			}
-			switch child.Status {
-			case "running":
+			if child.Status == "running" {
 				return fmt.Errorf("子 LOOP %s 仍在停止当前任务，请稍后再继续", child.ID)
-			case "waiting":
-				if !resumeChildrenAfterAdmission(r) {
-					if err := e.ResumePausedContext(ctx, child.ID, humanContext); err != nil {
-						return fmt.Errorf("继续子 LOOP %s：%w", child.ID, err)
-					}
-				}
 			}
 		}
 	}
@@ -831,10 +827,6 @@ func (e *Engine) ResumePausedContext(ctx context.Context, runID, humanContext st
 		}
 	}
 	return e.resumePaused(runID, humanContext, expected...)
-}
-
-func resumeChildrenAfterAdmission(run domain.Run) bool {
-	return run.AdmissionState == "released" || run.AdmissionState == "unstarted" || !run.WorkspaceCleanedAt.IsZero()
 }
 
 const resumePausedChildActivity = "等待继续子 LOOP"
@@ -910,29 +902,13 @@ func (e *Engine) resumePaused(runID, humanContext string, expected ...NodeExpect
 		if !resumed {
 			return fmt.Errorf("paused node not found")
 		}
-		if e.executes() && r.Status == "running" {
-			r, err = e.acquireLease(r)
-			if err != nil {
-				return err
-			}
-		}
 		message := "人工确认直接继续运行"
 		if r.IsWorkspace() && r.Status == "waiting" {
 			message = "继续自由协作"
 		}
 		e.event(&r, "", "run.resumed", message)
 		appendControlTelemetry(&r, "", "run.resumed", message)
-		if r.Status == "running" {
-			markRunRelationsRunning(e.repo, r)
-		}
-		return e.persistControlDecision(runID, r, len(expected) > 0)
-	}
-	if e.executes() {
-		var err error
-		r, err = e.acquireLease(r)
-		if err != nil {
-			return err
-		}
+		return e.persistControlDecision(runID, r, true)
 	}
 	sort.Strings(paused)
 	nodes := make(map[string]domain.WorkflowNode, len(r.WorkflowSnapshot.Nodes))
@@ -959,7 +935,7 @@ func (e *Engine) resumePaused(runID, humanContext string, expected ...NodeExpect
 		nr.Status = "pending"
 		nr.Error = ""
 		nr.Activity = ""
-		if nr.ChildRunID != "" && resumeChildrenAfterAdmission(r) {
+		if nr.ChildRunID != "" {
 			nr.Activity = resumePausedChildActivity
 		}
 		nr.FinishedAt = time.Time{}
@@ -979,8 +955,7 @@ func (e *Engine) resumePaused(runID, humanContext string, expected ...NodeExpect
 	}
 	e.event(&r, paused[0], "run.resumed", message)
 	appendControlTelemetry(&r, paused[0], "run.resumed", message)
-	markRunRelationsRunning(e.repo, r)
-	return e.persistControlDecision(runID, r, len(expected) > 0)
+	return e.persistControlDecision(runID, r, true)
 }
 
 // RefreshRunSOP replaces a stopped Run's frozen graph with the latest
@@ -1220,6 +1195,9 @@ func markRunRelationsRunning(st *repo.Store, r domain.Run) {
 	if taskID := r.ExecutionContext.TaskID; taskID != "" {
 		if task, found := st.Task(taskID); found {
 			task.Status = "running"
+			if r.Status == "queued" {
+				task.Status = "queued"
+			}
 			task.UpdatedAt = time.Now().UTC()
 			_ = st.PutTask(task)
 		}
@@ -1251,17 +1229,15 @@ func (e *Engine) DeclineRetry(runID, nodeID string, expected ...NodeExpectation)
 	n.FinishedAt = time.Now().UTC()
 	e.event(&r, nodeID, "agent.turns.declined", "人工选择不重试本节点")
 	appendControlTelemetry(&r, nodeID, "agent.turns.declined", "人工选择不重试本节点")
+	wasRunning := r.Status == "running"
 	r.Status = "failed"
-	var err error
-	if len(expected) > 0 {
-		err = e.repo.PutRunAtRevision(r, r.Revision)
-	} else {
-		err = e.repo.PutRun(r)
-	}
-	if err != nil {
+	if err := e.repo.PutRunAtRevision(r, r.Revision); err != nil {
 		return err
 	}
 	e.publish(runID)
+	if wasRunning {
+		e.PromoteQueuedRunsAsync()
+	}
 	return nil
 }
 

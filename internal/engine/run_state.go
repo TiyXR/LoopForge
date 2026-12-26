@@ -63,6 +63,9 @@ func (e *Engine) updateRunAfterCheck(id string, settling bool, check func(domain
 		if handled, updated, err := check(r); handled {
 			if updated {
 				e.publish(id)
+				if r.Status == "running" {
+					e.PromoteQueuedRunsAsync()
+				}
 			}
 			return updated, err
 		}
@@ -74,7 +77,7 @@ func (e *Engine) updateRunAfterCheck(id string, settling bool, check func(domain
 	for _, item := range pending {
 		e.applyObservation(&r, item.nodeID, item.event)
 	}
-	wasSucceeded := r.Status == "succeeded"
+	wasRunning := r.Status == "running"
 	if mutate != nil {
 		mutate(&r)
 	}
@@ -101,8 +104,10 @@ func (e *Engine) updateRunAfterCheck(id string, settling bool, check func(domain
 	if current, ok := e.repo.RunStreamView(id); ok {
 		e.publishRun(current)
 	}
-	if !wasSucceeded && r.Status == "succeeded" && r.ExecutionContext.ParentRunID == "" && !r.IsWorkspace() {
-		e.wakeRunClaimLoop()
+	// An independently resumed child can be the last worker in a paused
+	// tree. Wake on its settlement too. The database decides what fits.
+	if wasRunning && r.Status != "running" && !r.IsWorkspace() {
+		e.PromoteQueuedRunsAsync()
 	}
 	return true, nil
 }

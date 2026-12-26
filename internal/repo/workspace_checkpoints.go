@@ -546,14 +546,8 @@ func (r *RunsRepo) ClaimWorkspaceDeletion(runID, token string, revision, generat
 		if row.Revision != revision || row.Generation != generation || row.Status == "running" || row.Status == "waiting" || row.Status == "queued" {
 			return ErrWorkspaceInUse
 		}
-		if row.Kind == domain.RunKindWorkspace {
-			inUse, err := workspaceSOPRunExists(r.workspaceSOPRuns(tx, runID, nil))
-			if err != nil {
-				return err
-			}
-			if inUse {
-				return fmt.Errorf("工作区仍有关联的 LOOP 运行：%w", ErrWorkspaceInUse)
-			}
+		if err := r.checkDeleteDependents(tx, row); err != nil {
+			return err
 		}
 		var count int64
 		if err := tx.Model(&WorkspaceCheckpoint{}).Where("run_id = ? AND lease_token = ? AND lease_until > ?", runID, token, now).Count(&count).Error; err != nil {
@@ -564,4 +558,27 @@ func (r *RunsRepo) ClaimWorkspaceDeletion(runID, token string, revision, generat
 		}
 		return tx.Model(&runRow{}).Where("id = ?", runID).Update("workspace_cleaned_at", now).Error
 	})
+}
+
+// The caller holds the parent row that fences child activation. A retained
+// parent can still have an independently running descendant.
+func (r *RunsRepo) checkDeleteDependents(tx *gorm.DB, row runRow) error {
+	if row.Kind == domain.RunKindWorkspace {
+		inUse, err := workspaceSOPRunExists(r.workspaceSOPRuns(tx, row.ID, nil))
+		if err != nil {
+			return err
+		}
+		if inUse {
+			return fmt.Errorf("工作区仍有关联的 LOOP 运行：%w", ErrWorkspaceInUse)
+		}
+	} else {
+		active, err := r.hasActiveSOPTree(tx, runFromRow(row))
+		if err != nil {
+			return err
+		}
+		if active {
+			return ErrWorkspaceInUse
+		}
+	}
+	return nil
 }
