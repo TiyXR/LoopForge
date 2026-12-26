@@ -14,10 +14,10 @@ import (
 // command fallback or workspace-local login preparation.
 func (d *Daemon) executeWindowsCodex(ctx context.Context, task domain.RunnerTask) (result execResult) {
 	result = execResult{status: domain.RunnerTaskFailed, exitCode: -1, errMsg: "Windows Codex 工作区或 CLI 不可用"}
-	if !d.windowsCodexMu.TryLock() {
-		return result
-	}
-	defer d.windowsCodexMu.Unlock()
+	// Discovery holds the write side. Other tasks have independent CLI homes
+	// and the runtime separately fences the owner's checkout.
+	d.windowsCodexMu.RLock()
+	defer d.windowsCodexMu.RUnlock()
 	ctx, stop := d.watchWindowsControl(ctx, task.ID)
 	defer stop()
 	base := d.taskWorkspaceBase(task)
@@ -53,13 +53,16 @@ func (d *Daemon) executeWindowsCodex(ctx context.Context, task domain.RunnerTask
 	result = d.executeSandboxProcess(ctx, task, sandbox, cmd)
 	if result.status != domain.RunnerTaskSuccess {
 		result.outputs = sandbox.FailedTestEvidence()
-		// A failed verification must not leave a claimable stale catalog.
-		d.mu.Lock()
-		if len(d.runtimes) == 1 {
-			d.runtimes[0] = domain.WindowsCodexCatalog{}.RuntimeForRunner(d.runtimes[0].BinaryPath, runnerVersion)
+		// Task-local errors and cancellations say nothing about other tasks'
+		// accounts. Only a failed machine verification withdraws the catalog.
+		if sandbox.RequiresProbe() {
+			d.mu.Lock()
+			if len(d.runtimes) == 1 && d.runtimes[0].WindowsIdentity == task.Invocation.WindowsCodex.Identity {
+				d.runtimes[0] = domain.WindowsCodexCatalog{}.RuntimeForRunner(d.runtimes[0].BinaryPath, runnerVersion)
+			}
+			d.mu.Unlock()
+			d.wakeHeartbeat()
 		}
-		d.mu.Unlock()
-		d.wakeHeartbeat()
 	}
 	if result.status == domain.RunnerTaskSuccess && result.result == "" {
 		// A successful preflight must never complete an Agent task.

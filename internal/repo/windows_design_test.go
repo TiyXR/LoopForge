@@ -37,6 +37,10 @@ func (q *windowsQueue) check(err error) {
 func queueDigest(s string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(s))) }
 
 func newWindowsQueue(t *testing.T) *windowsQueue {
+	return newWindowsQueueForVersion(t, domain.RunnerVersionWindowsRoles)
+}
+
+func newWindowsQueueForVersion(t *testing.T, version string) *windowsQueue {
 	t.Helper()
 	q := &windowsQueue{Store: newTestRunner(t), t: t}
 	q.check(q.PutProject(domain.Project{ID: "proj", Name: "Example", OwnerID: 1}))
@@ -47,7 +51,7 @@ func newWindowsQueue(t *testing.T) *windowsQueue {
 	c := domain.WindowsCodexCatalog{Identity: domain.WindowsCodexIdentity{AccountAlias: strings.Repeat("2", 24), WorkspaceAlias: strings.Repeat("3", 24)},
 		Version: domain.WindowsCodexVersion, Models: []domain.CLIModel{{ID: "gpt-6.3-astra", DiscoveredReasoningEfforts: &[]string{"high"}}}}
 	q.check(q.RegisterRunner(domain.Runner{ID: "pc", OwnerUserID: 1, OS: "windows", Arch: "amd64", Status: domain.RunnerStatusOnline,
-		RunnerVersion: domain.RunnerVersionWindowsRoles, Runtimes: []domain.RunnerRuntime{domain.WindowsCodexCatalog{}.Runtime("codex.exe")}}, false))
+		RunnerVersion: version, Runtimes: []domain.RunnerRuntime{domain.WindowsCodexCatalog{}.Runtime("codex.exe")}}, false))
 	q.check(q.BeginWindowsCatalogProbe("pc", 1, "owner"))
 	q.check(q.FinishWindowsCatalogProbe("pc", 1, "owner", c))
 	q.check(q.SetRunnerSharedProjects("pc", 1, []string{"proj"}))

@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"agentflow/internal/domain"
+	"agentflow/internal/filelock"
 	"agentflow/internal/gitwork"
 )
 
@@ -44,6 +45,8 @@ type windowsCheckout struct {
 	base, ownerHash, taskID, design string
 	role                            domain.WindowsCodexRole
 	allowed                         []string
+	lock                            *os.File
+	rootInfo                        os.FileInfo
 	runGit                          func(context.Context, string, ...string) ([]byte, error)
 }
 
@@ -53,6 +56,38 @@ func openWindowsCheckout(ctx context.Context, base string, task domain.RunnerTas
 		return nil, err
 	}
 	return c, nil
+}
+
+// Runner accounts and path aliases can point at the same checkout. Anchor
+// the lock in its Git metadata, outside the work tree and the disposable run.
+func (c *windowsCheckout) acquire(ctx context.Context) error {
+	info, err := os.Stat(c.owner.Root)
+	if err != nil || !info.IsDir() {
+		return errWindowsCheckout
+	}
+	dir, err := c.git(ctx, "rev-parse", "--absolute-git-dir")
+	if err != nil || !filepath.IsAbs(dir) {
+		return errWindowsCheckout
+	}
+	if metadata, err := os.Stat(dir); err != nil || !metadata.IsDir() {
+		return errWindowsCheckout
+	}
+	mode := filelock.TryShared
+	if c.role.Key == "development" {
+		mode = filelock.TryExclusive
+	}
+	c.rootInfo = info
+	c.lock, err = (&Manager{root: filepath.Join(dir, "tiyloop")}).acquireWorkspaceLock(ctx, "checkout", mode)
+	return err
+}
+
+func (c *windowsCheckout) close() error {
+	if c == nil {
+		return nil
+	}
+	lock := c.lock
+	c.lock = nil
+	return unlockFile(lock)
 }
 
 func (c *windowsCheckout) open(ctx context.Context, base string, task domain.RunnerTask) error {
@@ -104,8 +139,12 @@ func (c *windowsCheckout) open(ctx context.Context, base string, task domain.Run
 	default:
 		return errWindowsCheckout
 	}
-	if !c.state(ctx, c.HeadSHA, "", nil) || !c.tracked(ctx) ||
+	if err := c.acquire(ctx); err != nil {
+		return errWindowsCheckout
+	}
+	if ctx.Err() != nil || !c.state(ctx, c.HeadSHA, "", nil) || !c.tracked(ctx) ||
 		c.HeadSHA != cfg.BaselineSHA && !c.reviewDiff(ctx) {
+		_ = c.close()
 		return errWindowsCheckout
 	}
 	return nil

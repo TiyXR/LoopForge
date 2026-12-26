@@ -115,15 +115,13 @@ func TestWindowsCodexBindReconnect(t *testing.T) {
 		}
 		r, ok := s.Runner(id)
 		if !ok || id != d.runnerID() || len(s.Runners()) != 1 || r.OwnerUserID != user.ID || r.OS != "windows" || r.Arch != "amd64" ||
-			r.RunnerVersion != domain.RunnerVersionWindowsRoles || r.NativeSandboxAvailable || r.WindowsCodexReady() || len(r.Runtimes) != 1 ||
+			r.RunnerVersion != domain.RunnerVersionWindowsParallel || r.NativeSandboxAvailable || r.WindowsCodexReady() || len(r.Runtimes) != 1 ||
 			r.Runtimes[0].Provider != "codex" || r.Runtimes[0].BinaryPath != "codex.exe" || r.Runtimes[0].Status != domain.RuntimeStatusOffline ||
 			!filepath.IsAbs(d.currentRuntimes()[0].BinaryPath) || len(d.availableProviders()) != 0 {
 			t.Fatalf("invalid machine identity or discovered capabilities after connection %d", attempt)
 		}
-		unlimited := 0
-		d.applyRunLimit(&unlimited)
-		if d.taskConcurrency() != 1 || r.RunLimit != 1 || r.MaxConcurrency != 1 {
-			t.Fatal("Windows runner must remain serial")
+		if d.taskConcurrency() != 5 || r.RunLimit != 5 || r.MaxConcurrency != 5 {
+			t.Fatal("Windows default must be five on initial registration and restart")
 		}
 		cancel()
 		if err := <-done; err != nil {
@@ -183,10 +181,15 @@ func TestWindowsCodexBuildCatalog(t *testing.T) {
 	}
 	d.heartbeat(ctx)
 	verified, _ := store.Runner(id)
-	if !verified.WindowsCatalog().Valid() || verified.RunnerVersion != domain.RunnerVersionWindowsRoles ||
-		verified.Runtimes[0].Capabilities[0] != domain.RuntimeCapabilityWindowsRoles || verified.Runtimes[0].BinaryPath != "codex.exe" {
+	if !verified.WindowsCatalog().Valid() || verified.RunnerVersion != domain.RunnerVersionWindowsParallel ||
+		verified.Runtimes[0].Capabilities[0] != domain.RuntimeCapabilityWindowsParallel || verified.Runtimes[0].BinaryPath != "codex.exe" {
 		t.Fatal("runner and platform disagreed on the verified protocol")
 	}
+	atomic.StoreInt32(&d.running, 1)
+	if response := probe(); response.Code != domain.WorkspaceErrorBusy || len(d.availableProviders()) != 1 {
+		t.Fatal("busy probe withdrew verified login")
+	}
+	atomic.StoreInt32(&d.running, 0)
 	catalog.Identity.WorkspaceAlias = strings.Repeat("c", 24)
 	if probe().Status != 502 || len(d.availableProviders()) != 0 || d.currentRuntimes()[0].WindowsIdentity.Valid() {
 		t.Fatal("changed identity remained claimable")

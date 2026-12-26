@@ -64,6 +64,9 @@ func TestWindowsCodexOwnerCatalogSocket(t *testing.T) {
 	t.Run("v2", func(t *testing.T) {
 		checkWindowsOwnerCatalog(t, domain.RunnerVersionWindowsRoles, domain.RuntimeCapabilityWindowsRoles)
 	})
+	t.Run("v3", func(t *testing.T) {
+		checkWindowsOwnerCatalog(t, domain.RunnerVersionWindowsParallel, domain.RuntimeCapabilityWindowsParallel)
+	})
 }
 
 func checkWindowsOwnerCatalog(t *testing.T, version, capability string) {
@@ -142,6 +145,10 @@ func checkWindowsOwnerCatalog(t *testing.T, version, capability string) {
 	}
 	if rec := cvBRequest(t, f, "POST", "/api/runs", map[string]string{"projectId": wf.ProjectID, "workflowId": wf.ID}, true); rec.Code != 409 || len(f.s.RunnerTasks()) != 0 {
 		t.Fatal("catalog enabled a model task")
+	}
+	rec = probe(domain.RunnerWorkspaceResponse{Status: 409, Code: domain.WorkspaceErrorBusy})
+	if current, _ := f.s.Runner(id); rec.Code != 409 || !current.WindowsCatalog().Valid() {
+		t.Fatal("an unstarted busy probe invalidated an active catalog")
 	}
 	rec = probe(domain.RunnerWorkspaceResponse{Status: 502, Error: "private backend error"})
 	if rec.Code != 502 || strings.Contains(rec.Body.String(), "private") {

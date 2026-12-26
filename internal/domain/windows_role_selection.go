@@ -41,7 +41,7 @@ func (f WindowsDesignFacts) FreezeRoleSelection(machine WindowsCodexSelection) (
 func (f WindowsDesignFacts) roleSelection(flow WindowsDesignFlow, machine WindowsCodexSelection) (WindowsCodexSelection, error) {
 	var none WindowsCodexSelection
 	wf, b, repo := f.Workflow, flow.Brief, f.Repository
-	if machine.RunnerVersion != RunnerVersionWindowsRoles || machine.RunnerID == "" || machine.OwnerUserID <= 0 ||
+	if !WindowsRolesSupported(machine.RunnerVersion) || machine.RunnerID == "" || machine.OwnerUserID <= 0 ||
 		machine.CLIVersion != WindowsCodexVersion || machine.AuthMode != RuntimeAuthLocal || !machine.Identity.Valid() ||
 		machine.MaterialPath != "" || machine.MaterialSHA256 != "" || wf.SandboxProfileID == "" ||
 		wf.AutoSelectSandbox || wf.BrowserVerification || wf.Preview != nil || len(wf.ExecutorDefaults)+len(wf.ProjectCredentialIDs)+len(wf.Requirements) != 0 {

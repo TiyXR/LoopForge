@@ -195,8 +195,8 @@ func (r *RunnersRepo) PutRunner(v domain.Runner) error {
 		return err
 	}
 	updateCols := slices.Sorted(maps.Keys(values))
-	if v.OwnerUserID > 0 && !v.IsWindows() {
-		values["run_limit"] = domain.DefaultRunnerRunLimit
+	if v.OwnerUserID > 0 {
+		values["run_limit"] = v.InitialRunLimit()
 	}
 	return upsertColumns(r.DB, "runners", values, updateCols)
 }
@@ -209,11 +209,12 @@ func (r *RunnersRepo) RegisterRunner(v domain.Runner, renew bool) error {
 		return err
 	}
 	if !renew {
+		if v.OwnerUserID > 0 {
+			values["run_limit"] = v.InitialRunLimit()
+		}
 		if v.IsWindows() {
 			// A new binding always starts without a verified account.
 			reconcileWindowsInventory(runnerRow{}, v.Runtimes, values)
-		} else if v.OwnerUserID > 0 {
-			values["run_limit"] = domain.DefaultRunnerRunLimit
 		}
 		return r.DB.Table("runners").Create(values).Error
 	}
@@ -263,7 +264,10 @@ func runnerWriteValues(v domain.Runner) (map[string]any, error) {
 		"last_seen_at": v.LastSeenAt, "created_at": timePtr(v.CreatedAt), "updated_at": timePtr(v.UpdatedAt),
 	}
 	if v.IsWindows() {
-		values["os"], values["max_concurrency"], values["run_limit"], values["native_sandbox_available"] = "windows", 1, 1, false
+		values["os"], values["native_sandbox_available"] = "windows", false
+		if v.SerialWindowsRunner() {
+			values["max_concurrency"] = 1
+		}
 	}
 	return values, nil
 }
@@ -314,8 +318,8 @@ func (r *RunnersRepo) SetRunnerRunLimit(id string, limit int) error {
 			if err != nil {
 				return err
 			}
-			if row.OS == "windows" {
-				return errors.New("Windows 个人执行机器仅支持串行运行")
+			if runnerFromRow(row).SerialWindowsRunner() {
+				return errors.New("请升级 Windows Runner 至 0.13.13 后再修改并发数")
 			}
 		}
 		res := tx.Model(&runnerRow{}).Where("id = ?", id).Updates(map[string]any{"run_limit": value, "updated_at": time.Now().UTC()})
@@ -498,7 +502,7 @@ func (r *RunnersRepo) RunnerHeartbeat(id string, report domain.RunnerHeartbeat, 
 		updates["max_concurrency"] = *report.MaxConcurrency
 	}
 	if current.IsWindows() {
-		updates["max_concurrency"], updates["native_sandbox_available"] = 1, false
+		updates["native_sandbox_available"] = false
 		return r.updateWindowsRunner(id, current.OwnerUserID, runtimes, updates, now)
 	}
 	res := r.DB.Model(&runnerRow{}).Where("id = ?", id).Updates(updates)
@@ -869,7 +873,11 @@ func (r *RunnersRepo) StartRunnerTask(id, runnerID string, now time.Time) error 
 		if task.StartedAt != nil && task.Invocation != nil && task.Invocation.WindowsCodex != nil && task.Invocation.WindowsCodex.RequirementID != "" {
 			return ErrRunnerTaskLeaseLost
 		}
-		if task.StartedAt == nil && windowsRoleTask(task) {
+		if task.StartedAt == nil && recheckWindowsStart(task) {
+			if !windowsLeaseCurrent(row.LeaseUntil, now) {
+				refused = true
+				return failQueuedTask(tx, task, ErrRunnerTaskLeaseLost, now)
+			}
 			// The task is locked. Do not take a runner lock in reverse order.
 			runner, err := windowsRunner(tx, runnerID)
 			if err != nil {
@@ -916,10 +924,10 @@ func (r *RunnersRepo) RenewRunnerTaskLease(id, runnerID string, ttl time.Duratio
 		if !ok {
 			return ErrRunnerTaskLeaseLost
 		}
-		// A delayed heartbeat cannot revive an unstarted role lease while
+		// A delayed heartbeat cannot revive an unstarted Windows lease while
 		// waiting for the periodic expiry scan. Running jobs keep their
 		// normal heartbeat and cancellation behavior.
-		if row.Status == domain.RunnerTaskLeased && !windowsLeaseCurrent(row.LeaseUntil, now) && windowsRoleTask(runnerTaskFromRow(row)) {
+		if row.Status == domain.RunnerTaskLeased && !windowsLeaseCurrent(row.LeaseUntil, now) && recheckWindowsStart(runnerTaskFromRow(row)) {
 			return ErrRunnerTaskLeaseLost
 		}
 		if err := tx.Model(&runnerTaskRow{}).Where("id = ?", id).Updates(map[string]any{

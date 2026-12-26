@@ -70,6 +70,14 @@ func (r *RunnersRepo) BeginWindowsCatalogProbe(id string, ownerID int64, revisio
 }
 
 func (r *RunnersRepo) FinishWindowsCatalogProbe(id string, ownerID int64, revision string, catalog domain.WindowsCodexCatalog) error {
+	return r.finishWindowsCatalogProbe(id, ownerID, revision, catalog, false)
+}
+
+func (r *RunnersRepo) CancelWindowsCatalogProbe(id string, ownerID int64, revision string) error {
+	return r.finishWindowsCatalogProbe(id, ownerID, revision, domain.WindowsCodexCatalog{}, true)
+}
+
+func (r *RunnersRepo) finishWindowsCatalogProbe(id string, ownerID int64, revision string, catalog domain.WindowsCodexCatalog, busy bool) error {
 	var rejected bool
 	err := r.DB.Transaction(func(tx *gorm.DB) error {
 		row, err := r.lockRunner(tx, id)
@@ -79,6 +87,10 @@ func (r *RunnersRepo) FinishWindowsCatalogProbe(id string, ownerID int64, revisi
 		runner, inv := runnerFromRow(row), windowsInventoryFromRow(row)
 		if revision == "" || revision != inv.Probe || runner.OwnerUserID != ownerID || !runner.CanProbeWindowsCodex() {
 			return ErrRunnerNotFound
+		}
+		if busy {
+			inv.Probe = ""
+			return tx.Model(&runnerRow{}).Where("id = ?", id).Update("runtimes", jsonBytes([]windowsInventory{inv})).Error
 		}
 		if !catalog.Valid() || inv.WindowsCodexReady() && inv.WindowsIdentity != catalog.Identity {
 			catalog = domain.WindowsCodexCatalog{}

@@ -16,6 +16,10 @@ func (m *Manager) lockPath(id string) string {
 }
 
 func (m *Manager) acquireLock(ctx context.Context, id string) (*os.File, error) {
+	return m.acquireWorkspaceLock(ctx, id, filelock.TryExclusive)
+}
+
+func (m *Manager) acquireWorkspaceLock(ctx context.Context, id string, tryLock func(*os.File) error) (*os.File, error) {
 	if err := os.MkdirAll(filepath.Join(m.root, sandboxLockDir), 0o700); err != nil {
 		return nil, err
 	}
@@ -23,7 +27,7 @@ func (m *Manager) acquireLock(ctx context.Context, id string) (*os.File, error) 
 	if err != nil {
 		return nil, err
 	}
-	if err := flockExclusive(ctx, f); err != nil {
+	if err := flock(ctx, f, tryLock); err != nil {
 		_ = f.Close()
 		return nil, err
 	}

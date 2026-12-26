@@ -2,6 +2,7 @@ package repo
 
 import (
 	"cmp"
+	"errors"
 	"slices"
 	"time"
 
@@ -74,8 +75,8 @@ func (r *RunnersRepo) CheckWindowsCommit(id, runnerID string) error {
 	})
 }
 
-// The preflight and lease use the same targeting rules. An actual claim locks
-// the machine row before checking its single slot, including across daemons.
+// Preflight and claim select the same eligible tasks. The claim locks the
+// machine before counting its durable leases, including across daemons.
 func (r *RunnersRepo) runnerTaskQueue(tx *gorm.DB, runnerID string, providers []string, lease bool) (*gorm.DB, domain.Runner, error) {
 	lookup := tx
 	if lease {
@@ -92,9 +93,47 @@ func (r *RunnersRepo) runnerTaskQueue(tx *gorm.DB, runnerID string, providers []
 	if !runner.WindowsCodexReady() {
 		return q.Where("1 = 0"), runner, nil
 	}
-	busy := tx.Model(&runnerTaskRow{}).Select("id").Where("lease_owner = ? AND status IN ?", runnerID,
+	q = q.Where("runner_id = ? AND provider = ?", runnerID, "codex")
+	run := r.sqlPayloadJSONText("runId")
+	role := r.sqlPayloadJSONText("invocation.windowsRole.key")
+	var active []struct{ RunID, RoleKey string }
+	busy := tx.Model(&runnerTaskRow{}).Where("runner_id = ? AND lease_owner = ? AND status IN ?", runnerID, runnerID,
 		[]string{domain.RunnerTaskLeased, domain.RunnerTaskRunning})
-	return q.Where("runner_id = ? AND provider = ? AND NOT EXISTS (?)", runnerID, "codex", busy), runner, nil
+	if runner.RunLimit > 0 {
+		busy = busy.Limit(runner.RunLimit)
+	}
+	if err := busy.Select(run + " AS run_id, " + role + " AS role_key").Find(&active).Error; err != nil {
+		return nil, runner, err
+	}
+	if runner.RunLimit > 0 && len(active) >= runner.RunLimit {
+		return q.Where("1 = 0"), runner, nil
+	}
+	// Each run owns a disposable directory, including its cleanup. Only the
+	// five-role path also opens this machine's single owner-bound checkout.
+	// Skip conflicts in SQL so an independent one-shot can pass a blocked role.
+	var runs []string
+	var reader, writer bool
+	for _, task := range active {
+		runs = append(runs, task.RunID)
+		reader = reader || task.RoleKey != ""
+		writer = writer || task.RoleKey == "development"
+	}
+	if len(runs) > 0 {
+		q = q.Where(run+" NOT IN ?", runs)
+	}
+	if writer {
+		q = q.Where(role + " IS NULL")
+	} else if reader {
+		q = q.Where("("+role+" IS NULL OR "+role+" <> ?)", "development")
+	}
+	return q, runner, nil
+}
+
+// A lease authorizes sandbox preparation. Recheck the account and time
+// window before launching v3 single-node jobs as well as role workflows.
+func recheckWindowsStart(task domain.RunnerTask) bool {
+	return windowsRoleTask(task) || task.Invocation != nil && task.Invocation.WindowsCodex != nil &&
+		task.Invocation.WindowsCodex.RunnerVersion == domain.RunnerVersionWindowsParallel
 }
 
 // A machine may stay connected after losing its sandbox, local login or
@@ -111,7 +150,7 @@ func (r *RunnersRepo) recheckWindowsQueue(tx *gorm.DB, id string, now time.Time)
 	}
 	for _, row := range rows {
 		task := runnerTaskFromRow(row)
-		if task.Status == domain.RunnerTaskLeased && (!windowsRoleTask(task) || task.StartedAt != nil) {
+		if task.Status == domain.RunnerTaskLeased && (!recheckWindowsStart(task) || task.StartedAt != nil) {
 			continue
 		}
 		if err := r.checkWindowsDispatch(tx, runner, task); err != nil {
@@ -136,11 +175,28 @@ func failQueuedTask(tx *gorm.DB, task domain.RunnerTask, reason error, now time.
 	return tx.Model(&runnerTaskRow{}).Where("id = ? AND status = ?", task.ID, status).Updates(runnerTaskRowValues(task)).Error
 }
 
+var ErrWindowsRunnerDowngrade = errors.New("此绑定已升级到 Windows Runner 0.13.13。请使用该版本，旧版执行机请使用新的绑定和独立的状态文件")
+
 func (r *RunnersRepo) updateWindowsRunner(id string, ownerID int64, runtimes []domain.RunnerRuntime, values map[string]any, now time.Time) error {
 	return r.DB.Transaction(func(tx *gorm.DB) error {
 		row, err := r.lockRunner(tx, id)
 		if err != nil {
 			return err
+		}
+		if version, ok := values["runner_version"].(string); ok {
+			// A restart can upgrade through the first heartbeat without a new
+			// registration. Only legacy builds forced 1. A v3 owner may choose
+			// 1 explicitly, including before a restart or a fresh binding code.
+			switch {
+			case version != domain.RunnerVersionWindowsParallel:
+				if row.RunnerVersion == domain.RunnerVersionWindowsParallel {
+					return ErrWindowsRunnerDowngrade
+				}
+				values["max_concurrency"] = 1
+			case (row.RunnerVersion == domain.RunnerVersionWindowsCodex || row.RunnerVersion == domain.RunnerVersionWindowsRoles) &&
+				row.RunLimit != nil && *row.RunLimit == 1:
+				values["run_limit"] = domain.DefaultRunnerRunLimit
+			}
 		}
 		reconcileWindowsInventory(row, runtimes, values)
 		updated := tx.Model(&runnerRow{}).Where("id = ? AND os = ? AND owner_user_id = ?", id, "windows", ownerID).Updates(values)

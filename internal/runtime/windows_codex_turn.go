@@ -11,12 +11,14 @@ import (
 	"agentflow/internal/domain"
 )
 
+var errWindowsPrivateHome = errors.New("Windows Codex 任务临时登录环境不可用")
+
 // Only fixed errors may cross the runner connection, never native paths,
 // grant/issuer diagnostics or CLI output.
 func WindowsCodexError(err error) string {
 	for _, known := range []error{errWindowsLogin, errWindowsProvider, errWindowsIdentity, errWindowsModels, ErrWindowsEventDelivery,
 		errWindowsEvents, errWindowsRerouted, errWindowsRead, errWindowsGate, errWindowsUsage, errWindowsModel, errWindowsMaterial,
-		errWindowsCheckout, errWindowsCheckoutChange, errWindowsTest, errWindowsCleanup} {
+		errWindowsCheckout, errWindowsCheckoutChange, errWindowsTest, errWindowsCleanup, errWindowsPrivateHome} {
 		if errors.Is(err, known) || err != nil && err.Error() == known.Error() {
 			return known.Error()
 		}
@@ -78,33 +80,39 @@ func (s *WindowsCodex) material() (string, error) {
 func (s *WindowsCodex) stageLogin(ctx context.Context, manager *runnerLoginManager) (func() error, error) {
 	source, err := windowsLoginSource()
 	if err != nil {
+		s.requiresProbe = ctx.Err() == nil
 		return nil, err
 	}
 	lease, err := newRunnerLoginLease(ctx, manager, source, false)
 	if err != nil {
-		return nil, errWindowsLogin
+		if ctx.Err() == nil && !WindowsCodexLoginCurrent(s.selection.Identity) {
+			s.requiresProbe = true
+			return nil, errWindowsLogin
+		}
+		return nil, errWindowsPrivateHome
 	}
 	identity, err := windowsLoginIdentity(lease.snapshot)
 	if err != nil || identity != s.selection.Identity {
 		lease.close()
+		s.requiresProbe = ctx.Err() == nil
 		return nil, errWindowsIdentity
 	}
 	credential, err := lease.credential()
 	if err != nil {
 		lease.close()
-		return nil, errWindowsLogin
+		return nil, errWindowsPrivateHome
 	}
 	home := s.home
 	home.Rel = filepath.Join(home.Rel, ".codex")
 	dir, err := openAgentCLIHome(home)
 	if err != nil {
 		lease.close()
-		return nil, errWindowsLogin
+		return nil, errWindowsPrivateHome
 	}
 	if err := dir.WriteFile("auth.json", credential, 0600); err != nil {
 		dir.Close()
 		lease.close()
-		return nil, errWindowsLogin
+		return nil, errWindowsPrivateHome
 	}
 	command := s.command
 	s.command = WithCommandEnvironment(command, lease.environment())
@@ -119,10 +127,21 @@ func (s *WindowsCodex) stageLogin(ctx context.Context, manager *runnerLoginManag
 	}, nil
 }
 
-func (s *WindowsCodex) checkOwner(ctx context.Context) error {
+// Only owner verification may withdraw the shared catalog. Errors from the
+// task's private home and per-turn usage lookup stay local to its invocation.
+func (s *WindowsCodex) checkOwner(ctx context.Context) (err error) {
+	tmp := filepath.Join(s.home.Path(), "tmp")
+	if info, statErr := os.Stat(tmp); statErr != nil || !info.IsDir() {
+		return errWindowsPrivateHome
+	}
 	probe, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	catalog, err := windowsOwnerCatalog(probe, s.binary, filepath.Join(s.home.Path(), "tmp"))
+	defer func() {
+		if err != nil && probe.Err() == nil {
+			s.requiresProbe = true
+		}
+	}()
+	catalog, err := windowsOwnerCatalog(probe, s.binary, tmp)
 	if err != nil {
 		return err
 	}
@@ -131,6 +150,18 @@ func (s *WindowsCodex) checkOwner(ctx context.Context) error {
 	}
 	if !catalog.Matches(s.selection) {
 		return errWindowsModels
+	}
+	return nil
+}
+
+func (s *WindowsCodex) finishLogin(ctx context.Context, cleanup func() error) error {
+	err := cleanup()
+	if !WindowsCodexLoginCurrent(s.selection.Identity) {
+		s.requiresProbe = ctx.Err() == nil
+		return errWindowsIdentity
+	}
+	if err != nil {
+		return errWindowsCleanup
 	}
 	return nil
 }
@@ -239,11 +270,8 @@ func (s *WindowsCodex) runTurn(ctx context.Context, sink EventSink) (line string
 	turn := newWindowsTurn(material, s.selection.MaterialPath, sink)
 	turn.home, turn.role = s.home.Path(), s.role
 	defer func() {
-		if cleanup() != nil {
-			line, err = "", errWindowsLogin
-		}
-		if !WindowsCodexLoginCurrent(s.selection.Identity) {
-			line, err = "", errWindowsIdentity
+		if loginErr := s.finishLogin(ctx, cleanup); loginErr != nil {
+			line, err = "", loginErr
 		}
 		if err == nil && ctx.Err() != nil {
 			line, err = "", ctx.Err()

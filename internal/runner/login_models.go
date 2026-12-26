@@ -16,12 +16,12 @@ func (d *Daemon) windowsCodexModels(ctx context.Context) domain.RunnerWorkspaceR
 }
 
 func (d *Daemon) probeWindowsCodex(ctx context.Context, discover func(context.Context, string) (domain.WindowsCodexCatalog, error)) domain.RunnerWorkspaceResponse {
-	if !d.windowsCodexMu.TryLock() {
-		return domain.RunnerWorkspaceResponse{Status: http.StatusConflict, Error: "Windows Codex 正在使用"}
+	if atomic.LoadInt32(&d.running) != 0 || !d.windowsCodexMu.TryLock() {
+		return workspaceBusyResponse("Windows Codex 正在使用，请在任务结束后再探测")
 	}
 	defer d.windowsCodexMu.Unlock()
 	current := d.currentRuntimes()
-	if len(current) != 1 || !current[0].WindowsCodexInventoryFor(runnerVersion) || atomic.LoadInt32(&d.running) != 0 {
+	if len(current) != 1 || !current[0].WindowsCodexInventoryFor(runnerVersion) {
 		return domain.RunnerWorkspaceResponse{Status: http.StatusConflict, Error: domain.WindowsCodexUnavailable}
 	}
 	old := current[0]

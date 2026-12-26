@@ -36,7 +36,11 @@ func windowsCodexVersionFixture(t *testing.T, version string, verified bool) (cv
 		RunnerID, SessionToken string
 		RunLimit               int
 	}
-	if reg.Code != http.StatusOK || json.Unmarshal(reg.Body.Bytes(), &bound) != nil || bound.RunLimit != 1 || bound.SessionToken == "" {
+	expected := 1
+	if version == domain.RunnerVersionWindowsParallel {
+		expected = 5
+	}
+	if reg.Code != http.StatusOK || json.Unmarshal(reg.Body.Bytes(), &bound) != nil || bound.RunLimit != expected || bound.SessionToken == "" {
 		t.Fatalf("register status %d", reg.Code)
 	}
 	check := func(err error) {

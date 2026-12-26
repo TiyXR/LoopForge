@@ -123,7 +123,7 @@ func (h *catalogHandlers) validateRoleRunnerBinding(c *gin.Context, role domain.
 	}
 	if role.WindowsOutputSchema != "" {
 		runner, ok := h.repo.Runner(role.ExecutionRunnerID)
-		if !ok || !runner.IsWindows() || runner.RunnerVersion != domain.RunnerVersionWindowsRoles ||
+		if !ok || !runner.IsWindows() || !domain.WindowsRolesSupported(runner.RunnerVersion) ||
 			role.ProjectID == "" || role.Shared || !role.ValidWindowsOutputSchema() {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "请将完整的角色输出契约绑定到本项目的 Windows 多角色执行机器"})
 			return false

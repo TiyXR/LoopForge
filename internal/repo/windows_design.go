@@ -16,7 +16,7 @@ func windowsRoleTask(t domain.RunnerTask) bool {
 func windowsRolesRun(row runRow) bool {
 	var ctx domain.TelemetryContext
 	return json.Unmarshal(row.ExecutionContext, &ctx) == nil && ctx.WindowsCodex != nil &&
-		ctx.WindowsCodex.RunnerVersion == domain.RunnerVersionWindowsRoles && !ctx.WindowsCodex.ValidMaterial()
+		domain.WindowsRolesSupported(ctx.WindowsCodex.RunnerVersion) && !ctx.WindowsCodex.ValidMaterial()
 }
 
 // WindowsDesignFacts reads the same evidence used for dispatch, before the

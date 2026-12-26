@@ -118,6 +118,36 @@ func TestWindowsCodexCatalogSession(t *testing.T) {
 	}
 }
 
+func TestWindowsCodexPrivateFailuresPreserveCatalog(t *testing.T) {
+	source, _, _ := managedLoginFixture(t, "codex")
+	t.Setenv("CODEX_HOME", filepath.Dir(source.path))
+	t.Setenv("OPENAI_API_KEY", "")
+	tmp := t.TempDir()
+	s := WindowsCodex{home: HostAgentCLIHome(tmp), workspace: filepath.Join(tmp, "missing"),
+		selection: domain.WindowsCodexSelection{Identity: windowsAliases("user-a", "account-a")}}
+	if err := s.checkIsolation(t.Context(), nil); err == nil || s.RequiresProbe() {
+		t.Fatal("temporary probe marker failure revoked the machine")
+	}
+	if err := s.checkOwner(t.Context()); err != errWindowsPrivateHome || s.RequiresProbe() {
+		t.Fatal("missing task directory revoked the machine")
+	}
+	// Block the private write without touching the synthetic source.
+	if err := os.MkdirAll(filepath.Join(tmp, ".codex", "auth.json"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	manager := &runnerLoginManager{stateDir: t.TempDir()}
+	if cleanup, err := s.stageLogin(t.Context(), manager); cleanup != nil || err != errWindowsPrivateHome || s.RequiresProbe() {
+		t.Fatalf("private write failed with %v, reprobe=%t", err, s.RequiresProbe())
+	}
+	if err := s.finishLogin(t.Context(), func() error { return os.ErrPermission }); err != errWindowsCleanup || s.RequiresProbe() {
+		t.Fatal("private cleanup failure revoked the machine")
+	}
+	s.selection.Identity = windowsAliases("other-user", "account-a")
+	if err := s.finishLogin(t.Context(), func() error { return nil }); err != errWindowsIdentity || !s.RequiresProbe() {
+		t.Fatal("owner identity change kept the old catalog")
+	}
+}
+
 func TestWindowsCodexPrivateLease(t *testing.T) {
 	source, original, renewed := managedLoginFixture(t, "codex")
 	t.Setenv("CODEX_HOME", filepath.Dir(source.path))

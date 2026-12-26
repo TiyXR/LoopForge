@@ -31,7 +31,7 @@ const (
 )
 
 // DefaultRunnerRunLimit is the initial LOOP run limit for each execution machine.
-const DefaultRunnerRunLimit = 10
+const DefaultRunnerRunLimit = 5
 
 type RunnerLoad struct {
 	OccupiedRuns int `json:"occupiedRuns"`

@@ -25,6 +25,9 @@ func (c *windowsCheckout) git(ctx context.Context, args ...string) (string, erro
 // Route RequireOnWorkBranch's operation checks through the same offline Git.
 func (c *windowsCheckout) state(ctx context.Context, head, xy string, files []string) bool {
 	cfg := c.owner
+	if info, err := os.Stat(cfg.Root); err != nil || c.lock == nil || !os.SameFile(c.rootInfo, info) {
+		return false
+	}
 	raw, err := readWorkspaceFile(c.base, filepath.Join(c.base, windowsCheckoutFile))
 	if err != nil || WorkspaceContentSHA(string(raw)) != c.ownerHash {
 		return false

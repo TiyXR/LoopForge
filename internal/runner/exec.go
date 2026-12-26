@@ -55,6 +55,9 @@ func (d *Daemon) executeSandboxProcess(ctx context.Context, task domain.RunnerTa
 	}
 	defer closeInput()
 	if err := d.client.StartTask(ctx, task.ID); err != nil {
+		if windowsRunner && ctx.Err() != nil {
+			return execResult{status: domain.RunnerTaskCanceled, errMsg: "runner stopped", exitCode: -1}
+		}
 		return execResult{status: domain.RunnerTaskFailed, errMsg: fmt.Sprintf("start: %v", err)}
 	}
 	execCtx, cancel := context.WithCancel(ctx)

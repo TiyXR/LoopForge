@@ -9,18 +9,36 @@ import (
 )
 
 // Each Windows runner build advertises exactly one matching Codex protocol.
-// Neither capability enables a general native or Docker command runner.
+// None of these capabilities enables a general native or Docker command runner.
 const (
-	RunnerVersionWindowsCodex     = "0.13.10"
-	RuntimeCapabilityWindowsCodex = "windows_codex_loop_v1"
-	RunnerVersionWindowsRoles     = "0.13.12"
-	RuntimeCapabilityWindowsRoles = "windows_codex_loop_v2"
-	WindowsCodexUnavailable       = "Windows 个人机器的 Codex 只读沙箱与本机账号登录尚未验证，不能执行任务"
-	WindowsWorkspaceUnavailable   = "Windows 个人机器不支持工作区操作、对话或维护"
+	RunnerVersionWindowsCodex        = "0.13.10"
+	RuntimeCapabilityWindowsCodex    = "windows_codex_loop_v1"
+	RunnerVersionWindowsRoles        = "0.13.12"
+	RuntimeCapabilityWindowsRoles    = "windows_codex_loop_v2"
+	RunnerVersionWindowsParallel     = "0.13.13"
+	RuntimeCapabilityWindowsParallel = "windows_codex_loop_v3"
+	WindowsCodexUnavailable          = "Windows 个人机器的 Codex 只读沙箱与本机账号登录尚未验证，不能执行任务"
+	WindowsWorkspaceUnavailable      = "Windows 个人机器不支持工作区操作、对话或维护"
 )
 
 func (r Runner) IsWindows() bool {
 	return strings.EqualFold(strings.TrimSpace(r.OS), "windows")
+}
+
+func WindowsRolesSupported(version string) bool {
+	return version == RunnerVersionWindowsRoles || version == RunnerVersionWindowsParallel
+}
+
+// Old Windows daemons can execute only one task, regardless of the CLI flags.
+func (r Runner) SerialWindowsRunner() bool {
+	return r.IsWindows() && r.RunnerVersion != RunnerVersionWindowsParallel
+}
+
+func (r Runner) InitialRunLimit() int {
+	if r.SerialWindowsRunner() {
+		return 1
+	}
+	return DefaultRunnerRunLimit
 }
 
 // WindowsCodexReady requires the complete capability, never just a binary
@@ -36,12 +54,15 @@ func WindowsCodexCapability(version string) string {
 		return RuntimeCapabilityWindowsCodex
 	case RunnerVersionWindowsRoles:
 		return RuntimeCapabilityWindowsRoles
+	case RunnerVersionWindowsParallel:
+		return RuntimeCapabilityWindowsParallel
 	}
 	return ""
 }
 
 func (rt RunnerRuntime) WindowsCodexReady() bool {
-	return rt.WindowsCodexReadyFor(RunnerVersionWindowsCodex) || rt.WindowsCodexReadyFor(RunnerVersionWindowsRoles)
+	return rt.WindowsCodexReadyFor(RunnerVersionWindowsCodex) || rt.WindowsCodexReadyFor(RunnerVersionWindowsRoles) ||
+		rt.WindowsCodexReadyFor(RunnerVersionWindowsParallel)
 }
 
 func (rt RunnerRuntime) WindowsCodexReadyFor(version string) bool {
@@ -247,7 +268,7 @@ func WindowsRoleWorkspace(runID, nodeID string, attempt int) string {
 
 func (t RunnerTask) checkWindowsRoleInvocation() error {
 	inv := t.Invocation
-	if inv.WindowsCodex.RunnerVersion != RunnerVersionWindowsRoles || inv.NodeAttempt < 1 ||
+	if !WindowsRolesSupported(inv.WindowsCodex.RunnerVersion) || inv.NodeAttempt < 1 ||
 		!SafeWorkspaceRelPath(t.NodeID) || strings.Contains(t.NodeID, "/") ||
 		t.Workspace != WindowsRoleWorkspace(t.RunID, t.NodeID, inv.NodeAttempt) ||
 		inv.GateResultPath != ".agentflow/gate-results/"+t.NodeID+"/attempt-"+strconv.Itoa(inv.NodeAttempt)+".json" {

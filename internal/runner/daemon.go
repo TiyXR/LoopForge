@@ -42,8 +42,9 @@ type Daemon struct {
 	mu                   sync.Mutex
 	state                daemonState
 	runtimes             []domain.RunnerRuntime
-	windowsCodexMu       sync.Mutex
+	windowsCodexMu       sync.RWMutex // owner discovery is exclusive, task execution is shared
 	running              int32
+	capacityWake         chan struct{}
 	runLimit             atomic.Pointer[int] // nil for platform runners and older servers
 	awaitingRunLimit     atomic.Bool         // a restored session has no registration response
 	registerMu           sync.Mutex
@@ -114,7 +115,7 @@ func DefaultStatePath() (string, error) {
 
 func New(cfg Config) (*Daemon, error) {
 	if windowsRunner {
-		cfg.MaxConcurrency, cfg.DisableAutoUpdate, cfg.ManagedCLIRoot = 1, true, ""
+		cfg.DisableAutoUpdate, cfg.ManagedCLIRoot = true, ""
 	}
 	cfg.ManagedCLIRoot = strings.TrimSpace(cfg.ManagedCLIRoot)
 	cfg.ServerURL = trimTrailingSlash(cfg.ServerURL)
@@ -129,7 +130,7 @@ func New(cfg Config) (*Daemon, error) {
 		cfg.StatePath = path
 	}
 	if cfg.MaxConcurrency < 1 {
-		cfg.MaxConcurrency = 1
+		cfg.MaxConcurrency = domain.DefaultRunnerRunLimit
 	}
 	if cfg.MaxConcurrency > 32 {
 		cfg.MaxConcurrency = 32
@@ -158,7 +159,7 @@ func New(cfg Config) (*Daemon, error) {
 	}
 	d := &Daemon{cfg: cfg, client: NewClient(cfg.ServerURL), executor: runtime.NewExecutorRunner(),
 		controls: map[string]chan string{}, pendingControls: map[string]string{}, heartbeatWake: make(chan struct{}, 1),
-		workspaceRoots: roots}
+		workspaceRoots: roots, capacityWake: make(chan struct{}, 1)}
 	if cfg.BootstrapToken == "" {
 		state, err := d.loadState()
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -204,6 +205,14 @@ func (d *Daemon) Run(ctx context.Context) error {
 	// Workspace preparation runs on the control connection. Cancel and join it
 	// before closing shared sandboxes, including on an automatic-update exit.
 	stop()
+	// The claim loop is no longer consuming capacity events. Join the tasks
+	// through event flush, private HOME cleanup and the final status report
+	// before closing their sandboxes and withdrawing the runner session.
+	drain, finishDrain := context.WithTimeout(context.Background(), time.Minute)
+	if err := d.waitForTasks(drain); err != nil {
+		log.Printf("runner shutdown: %d tasks still draining: %v", atomic.LoadInt32(&d.running), err)
+	}
+	finishDrain()
 	<-controlDone
 	d.maintenance.jobs.Wait()
 	<-heartbeatDone
@@ -574,16 +583,16 @@ func (d *Daemon) heartbeat(ctx context.Context) {
 // applyRunLimit returns whether to report a newly confirmed capacity. Legacy
 // servers ignore capacity reports, so a rollback needs no extra heartbeat.
 func (d *Daemon) applyRunLimit(limit *int) bool {
-	if windowsRunner && (limit == nil || *limit != 1) {
-		one := 1
-		limit = &one
-	}
 	if limit != nil && *limit < 0 {
 		return false
 	}
 	prev := d.runLimit.Swap(limit)
 	pending := d.awaitingRunLimit.Swap(false)
-	if limit != nil && (prev == nil || *prev != *limit) {
+	changed := limit != nil && (prev == nil || *prev != *limit)
+	if pending || changed || limit == nil && prev != nil {
+		d.wakeCapacity()
+	}
+	if changed {
 		log.Printf("personal runner task concurrency=%d (workspace limit, 0=unlimited)", *limit)
 		return true
 	}
@@ -612,6 +621,26 @@ func (d *Daemon) claimCapacity() int {
 	return limit - int(atomic.LoadInt32(&d.running))
 }
 
+// One coalescing event is enough. The consumer always rereads the count and
+// limit, so a completion between the capacity check and the wait is not lost.
+func (d *Daemon) wakeCapacity() {
+	select {
+	case d.capacityWake <- struct{}{}:
+	default:
+	}
+}
+
+func (d *Daemon) waitForTasks(ctx context.Context) error {
+	for atomic.LoadInt32(&d.running) > 0 {
+		select {
+		case <-d.capacityWake:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
+}
+
 // ---------- claim loop ----------
 
 func (d *Daemon) claimLoop(ctx context.Context) error {
@@ -638,7 +667,7 @@ func (d *Daemon) claimLoop(ctx context.Context) error {
 			select {
 			case <-ctx.Done():
 				return nil
-			case <-time.After(500 * time.Millisecond):
+			case <-d.capacityWake:
 			}
 			continue
 		}
@@ -717,7 +746,10 @@ func (d *Daemon) claimTaskUncoordinated(ctx context.Context, providers []string,
 // ---------- task execution ----------
 
 func (d *Daemon) executeTask(ctx context.Context, task domain.RunnerTask) {
-	defer atomic.AddInt32(&d.running, -1)
+	defer func() {
+		atomic.AddInt32(&d.running, -1)
+		d.wakeCapacity()
+	}()
 	defer d.releaseManagedTask(task.ID)
 	if windowsRunner {
 		if err := task.CheckWindowsCodexTask(d.runnerID(), d.currentRuntimes()); err != nil {
@@ -1784,7 +1816,7 @@ const windowsRunner = goruntime.GOOS == "windows"
 
 func init() {
 	if windowsRunner {
-		runnerVersion = domain.RunnerVersionWindowsRoles
+		runnerVersion = domain.RunnerVersionWindowsParallel
 	}
 }
 

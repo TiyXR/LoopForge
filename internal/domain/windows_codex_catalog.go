@@ -82,7 +82,7 @@ func (r RunnerWorkspaceRequest) WindowsCodexProbe() bool {
 
 func (r Runner) CanProbeWindowsCodex() bool {
 	return r.IsWindows() && r.Arch == "amd64" && r.Status == RunnerStatusOnline && r.OwnerUserID > 0 &&
-		!r.NativeSandboxAvailable && r.MaxConcurrency == 1 && r.RunLimit == 1 && len(r.Runtimes) == 1 &&
+		!r.NativeSandboxAvailable && (!r.SerialWindowsRunner() || r.MaxConcurrency == 1 && r.RunLimit == 1) && len(r.Runtimes) == 1 &&
 		r.Runtimes[0].WindowsCodexInventoryFor(r.RunnerVersion)
 }
 

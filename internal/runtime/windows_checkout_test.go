@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+	"time"
 
 	"agentflow/internal/domain"
 )
@@ -101,7 +102,52 @@ func (f *checkoutFixture) open() error {
 		f.t.Fatal(err)
 	}
 	f.write(filepath.Join(f.base, windowsCheckoutFile), string(raw))
+	f.t.Cleanup(func() { _ = f.c.close() })
 	return f.c.open(f.t.Context(), f.base, f.task)
+}
+
+func TestWindowsCheckoutParallelReadersAndExclusiveDevelopment(t *testing.T) {
+	root, other := t.TempDir(), t.TempDir()
+	acquire := func(path, role string, blocked bool) *windowsCheckout {
+		t.Helper()
+		c := &windowsCheckout{owner: windowsCheckoutBinding{Root: path}, role: domain.WindowsCodexRole{Key: role},
+			runGit: func(_ context.Context, root string, args ...string) ([]byte, error) {
+				if !slices.Equal(args, []string{"rev-parse", "--absolute-git-dir"}) {
+					t.Fatalf("unexpected Git operation %v", args)
+				}
+				return []byte(root), nil
+			}}
+		t.Cleanup(func() { _ = c.close() })
+		timeout := 3 * time.Second
+		if blocked {
+			timeout = 100 * time.Millisecond
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), timeout)
+		defer cancel()
+		err := c.acquire(ctx)
+		if blocked && !errors.Is(err, context.DeadlineExceeded) || !blocked && err != nil {
+			t.Fatalf("%s blocked=%t: %v", role, blocked, err)
+		}
+		return c
+	}
+	first := acquire(root, "requirements", false)
+	second := acquire(root, "test", false)
+	acquire(root, "development", true)
+	acquire(other, "development", false)
+	if err := first.close(); err != nil {
+		t.Fatal(err)
+	}
+	acquire(root, "development", true)
+	if err := second.close(); err != nil {
+		t.Fatal(err)
+	}
+	writer := acquire(root, "development", false)
+	acquire(root, "review", true)
+	acquire(root, "development", true)
+	if err := writer.close(); err != nil {
+		t.Fatal(err)
+	}
+	acquire(root, "design", false)
 }
 
 func (f *checkoutFixture) run(ctx context.Context, root string, args ...string) ([]byte, error) {
@@ -115,7 +161,9 @@ func (f *checkoutFixture) run(ctx context.Context, root string, args ...string) 
 	var raw string
 	switch args[0] {
 	case "rev-parse":
-		if args[1] == "--show-toplevel" {
+		if args[1] == "--absolute-git-dir" {
+			raw = f.base
+		} else if args[1] == "--show-toplevel" {
 			raw = filepath.ToSlash(f.root)
 		} else {
 			raw = f.head

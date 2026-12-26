@@ -488,8 +488,8 @@ func (h *runnersHandlers) runnerRunLimitSet(c *gin.Context) {
 		c.JSON(http.StatusForbidden, map[string]string{"error": "只能设置自己绑定的执行机器"})
 		return
 	}
-	if runner.IsWindows() && *input.RunLimit != 1 {
-		c.JSON(http.StatusConflict, gin.H{"error": "Windows 个人执行机器仅支持串行运行"})
+	if runner.SerialWindowsRunner() && *input.RunLimit != 1 {
+		c.JSON(http.StatusConflict, gin.H{"error": "请升级 Windows Runner 至 0.13.13 后再修改并发数"})
 		return
 	}
 	if err := h.repo.SetRunnerRunLimit(runner.ID, *input.RunLimit); err != nil {
@@ -937,6 +937,10 @@ func (h *runnersHandlers) runnerRegister(c *gin.Context) {
 	runner.SessionTokenHash = hash
 	runner.SessionExpiresAt = &expires
 	if err := h.repo.RegisterRunner(runner, renew); err != nil {
+		if errors.Is(err, repo.ErrWindowsRunnerDowngrade) {
+			c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+			return
+		}
 		if errors.Is(err, repo.ErrRunnerNotFound) {
 			c.JSON(http.StatusConflict, gin.H{"error": "runner registration changed; retry"})
 			return
@@ -954,12 +958,15 @@ func (h *runnersHandlers) runnerRegister(c *gin.Context) {
 	// The platform quota is shared across machines. Only personal runners
 	// receive a per-machine task limit, including an explicit zero.
 	if owner > 0 {
-		response["runLimit"] = domain.DefaultRunnerRunLimit
+		response["runLimit"] = runner.InitialRunLimit()
 		if renew {
-			response["runLimit"] = existing.RunLimit
-		}
-		if runner.IsWindows() {
-			response["runLimit"] = 1
+			// Registration can be the first upgrade of a serial binding.
+			current, ok := h.repo.Runner(runner.ID)
+			if !ok {
+				c.JSON(http.StatusConflict, gin.H{"error": "runner registration changed; retry"})
+				return
+			}
+			response["runLimit"] = current.RunLimit
 		}
 	}
 	c.JSON(http.StatusOK, response)
@@ -1027,11 +1034,22 @@ func (h *runnersHandlers) runnerHeartbeat(c *gin.Context) {
 	}
 	expires := now.Add(runnerSessionTTL)
 	if err := h.repo.RunnerHeartbeat(runner.ID, input, now, expires); err != nil {
+		if errors.Is(err, repo.ErrWindowsRunnerDowngrade) {
+			c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+			return
+		}
 		c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
 	response := map[string]any{"ok": true, "serverTime": now, "expiresAt": expires}
 	if runner.OwnerUserID > 0 {
+		if runner.SerialWindowsRunner() && input.Version == domain.RunnerVersionWindowsParallel {
+			// Saved sessions upgrade on this heartbeat, before the first claim.
+			if runner, ok = h.repo.Runner(runner.ID); !ok {
+				c.JSON(http.StatusConflict, gin.H{"error": "runner registration changed; retry"})
+				return
+			}
+		}
 		response["runLimit"] = runner.RunLimit
 	}
 	c.JSON(http.StatusOK, response)
@@ -1156,8 +1174,8 @@ func (h *runnersHandlers) runnerTaskClaim(c *gin.Context) {
 		return
 	}
 	if runner.IsWindows() && (!runner.WindowsCodexReady() || len(input.AvailableRuntimes) != 1 ||
-		input.AvailableRuntimes[0] != "codex" || input.Capacity != 1) {
-		c.JSON(http.StatusConflict, gin.H{"error": "Windows 仅可串行领取已验证且指定本机的 Codex LOOP"})
+		input.AvailableRuntimes[0] != "codex" || input.Capacity < 1 || runner.SerialWindowsRunner() && input.Capacity != 1) {
+		c.JSON(http.StatusConflict, gin.H{"error": "Windows 仅可在可用名额内领取已验证且指定本机的 Codex LOOP"})
 		return
 	}
 	if input.Capacity <= 0 {

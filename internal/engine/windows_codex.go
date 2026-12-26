@@ -40,7 +40,7 @@ func (e *Engine) selectWindowsCodex(wf domain.WorkflowDefinition, ec *domain.Tel
 	if !r.WindowsCodexReady() {
 		return apperr.New(apperr.Conflict, domain.WindowsCodexUnavailable)
 	}
-	if r.RunnerVersion == domain.RunnerVersionWindowsRoles && len(wf.Nodes) > 1 {
+	if domain.WindowsRolesSupported(r.RunnerVersion) && len(wf.Nodes) > 1 {
 		if len(repositories) != 0 || ec.ExecutionMode != domain.ExecutionModeRunner ||
 			ec.TaskID != "" || ec.ClarificationInput != nil || len(ec.EvolutionCanaryIDs) != 0 ||
 			ec.KnowledgeRefs != nil && len(*ec.KnowledgeRefs) != 0 || preview && requested != nil {

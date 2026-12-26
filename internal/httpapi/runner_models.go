@@ -69,6 +69,13 @@ func (h *runnersHandlers) probeWindowsCatalog(ctx context.Context, runner domain
 	var failure string
 	if h.runnerControls != nil {
 		response, err := h.runnerControls.requestWorkspace(ctx, runner.ID, domain.RunnerWorkspaceRequest{Operation: domain.RunnerWorkspaceOperationLoginModels, ModelProvider: "codex", ModelOwnerID: runner.OwnerUserID})
+		if err == nil && response.Status == http.StatusConflict && response.Code == domain.WorkspaceErrorBusy {
+			// The daemon never attempted verification. Keep the existing catalog.
+			if err := h.repo.CancelWindowsCatalogProbe(runner.ID, runner.OwnerUserID, revision); err != nil {
+				return http.StatusConflict, cliModelProbeResult{Error: "Windows 执行机器状态发生变化，请重新检查"}
+			}
+			return http.StatusConflict, cliModelProbeResult{Error: "Windows Codex 正在使用，请在任务结束后再探测"}
+		}
 		if err != nil || ctx.Err() != nil || response.Status != http.StatusOK || response.Error != "" || json.Unmarshal(response.Payload, &catalog) != nil {
 			catalog = domain.WindowsCodexCatalog{}
 			if response.Error != "" {

@@ -25,6 +25,7 @@ type WindowsCodex struct {
 	role                  *windowsRoleTurn
 	checkout              *windowsCheckout
 	outputs               *domain.RunnerTaskOutputs
+	requiresProbe         bool
 }
 
 const windowsCodexVersion = domain.WindowsCodexVersion
@@ -71,8 +72,9 @@ func (p windowsMXC) config(liveSearch bool) []string {
 	}
 }
 
-func (s *WindowsCodex) ID() string        { return s.id }
-func (s *WindowsCodex) Workspace() string { return s.workspace }
+func (s *WindowsCodex) ID() string          { return s.id }
+func (s *WindowsCodex) Workspace() string   { return s.workspace }
+func (s *WindowsCodex) RequiresProbe() bool { return s.requiresProbe }
 
 func (s *WindowsCodex) Close(context.Context) error {
 	if s.lock == nil {
@@ -81,8 +83,9 @@ func (s *WindowsCodex) Close(context.Context) error {
 	lease := s.lock
 	s.lock = nil
 	s.command = CommandSpec{}
+	checkoutErr := s.checkout.close()
 	s.role, s.outputs, s.checkout = nil, nil, nil
-	return errors.Join(s.removeHome(), unlockFile(lease))
+	return errors.Join(checkoutErr, s.removeHome(), unlockFile(lease))
 }
 
 func (s *WindowsCodex) removeHome() error {
@@ -259,6 +262,9 @@ func (s *WindowsCodex) Exec(ctx context.Context, command CommandSpec, sink Event
 	defer cancel()
 	version, err := runCommand(s.cli(probe, "--version"), nil)
 	if err != nil || strings.TrimSpace(version) != "codex-cli "+windowsCodexVersion {
+		if _, statErr := os.Stat(s.binary); err == nil || errors.Is(statErr, os.ErrNotExist) {
+			s.requiresProbe = ctx.Err() == nil
+		}
 		return "", errors.New("Windows Codex CLI 版本检查失败")
 	}
 	if err := s.checkIsolation(probe, sink); err != nil {

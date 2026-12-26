@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"agentflow/internal/domain"
 	"agentflow/internal/runner"
 	"agentflow/internal/runtime"
 )
@@ -32,7 +33,7 @@ func main() {
 	name := flag.String("name", "", "runner display name (default: hostname)")
 	statePath := flag.String("state", "", "state file path (default: ~/.agentflow-runner/state.json)")
 	workspace := flag.String("workspace", "", "workspace root (defaults to AGENTFLOW_RUNNER_WORKSPACE or ~/.agentflow-runner/workspace)")
-	concurrency := flag.Int("concurrency", 1, "fallback task concurrency for platform runners and servers without a personal machine limit")
+	concurrency := flag.Int("concurrency", domain.DefaultRunnerRunLimit, "fallback task concurrency for platform runners and servers without a personal machine limit")
 	heartbeat := flag.Duration("heartbeat", 30*time.Second, "heartbeat interval")
 	longPoll := flag.Duration("long-poll", 35*time.Second, "client-side long-poll timeout; must exceed the server's")
 	autoUpdate := flag.Bool("auto-update", true, "check for platform updates before claiming queued work")

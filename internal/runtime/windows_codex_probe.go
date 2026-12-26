@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 
 	"agentflow/internal/domain"
@@ -59,14 +60,28 @@ Write-Output $value`, name, s.home.Rel)
 		}
 	})
 	if err != nil {
+		// The two explicit probe exits prove the sandbox allowed an
+		// unauthorized read or write. A local I/O error proves neither.
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && (exit.ExitCode() == 41 || exit.ExitCode() == 42) {
+			s.requiresProbe = ctx.Err() == nil
+		}
 		return err
 	}
 	info, err := os.Stat(inside)
-	if err != nil || !baseline.Unchanged(name, info) {
+	if err != nil {
+		return err
+	}
+	if !baseline.Unchanged(name, info) {
+		s.requiresProbe = ctx.Err() == nil
 		return errors.New("Windows Codex 只读探测文件发生变化")
 	}
 	after, err := readWorkspaceFile(s.workspace, inside)
-	if err != nil || proof != nonce || WorkspaceContentSHA(string(after)) != WorkspaceContentSHA(nonce) {
+	if err != nil {
+		return err
+	}
+	if proof != nonce || WorkspaceContentSHA(string(after)) != WorkspaceContentSHA(nonce) {
+		s.requiresProbe = ctx.Err() == nil
 		return errors.New("Windows Codex 只读沙箱探测结果不匹配")
 	}
 	return nil

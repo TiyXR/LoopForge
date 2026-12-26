@@ -85,7 +85,7 @@ func (e *Engine) workflowRunnerBinding(wf domain.WorkflowDefinition, projectID, 
 				// project default or silently move to another execution path.
 				if role.WindowsOutputSchema != "" {
 					runner, ok := e.repo.Runner(roleID)
-					if !ok || !runner.IsWindows() || runner.RunnerVersion != domain.RunnerVersionWindowsRoles ||
+					if !ok || !runner.IsWindows() || !domain.WindowsRolesSupported(runner.RunnerVersion) ||
 						role.Shared || role.ProjectID != projectID || stepID != roleID || issueRunner != "" {
 						return apperr.New(apperr.Conflict, "Windows 多角色流程必须在本项目显式绑定同一台支持该协议的机器")
 					}

@@ -1011,7 +1011,7 @@ func TestRunnerRunLimitOnlyOwnerCanSet(t *testing.T) {
 	path := "/api/runners/" + registered.RunnerID + "/run-limit"
 	rec = requestWithHeaders(t, h, http.MethodGet, "/api/runners?mine=1", nil, userAuth)
 	var mine []domain.Runner
-	if err := json.Unmarshal(rec.Body.Bytes(), &mine); rec.Code != http.StatusOK || err != nil || len(mine) != 1 || mine[0].RunLimit != 10 {
+	if err := json.Unmarshal(rec.Body.Bytes(), &mine); rec.Code != http.StatusOK || err != nil || len(mine) != 1 || mine[0].RunLimit != 5 {
 		t.Fatalf("new machine default: %d %s", rec.Code, rec.Body.String())
 	}
 
