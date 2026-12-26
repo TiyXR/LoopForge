@@ -13,7 +13,7 @@ import (
 )
 
 func TestRunAdmissionNestedApprovalReleasesAndReclaimsOneSlot(t *testing.T) {
-	for _, mode := range []string{"approve", "restart", "cancel"} {
+	for _, mode := range []string{"approve", "restart", "cancel", "missing"} {
 		t.Run(mode, func(t *testing.T) { checkNestedApproval(t, mode) })
 	}
 }
@@ -29,6 +29,9 @@ func checkNestedApproval(t *testing.T, mode string) {
 		{ID: "outer", Name: "Outer", Nodes: []domain.WorkflowNode{{ID: "sub", Name: "Middle", Type: "sop", SOPWorkflowID: "middle"}}},
 	} {
 		wf.SandboxProfileID = "test-native"
+		if mode == "missing" && wf.ID == "middle" {
+			wf.Nodes[0].MaxAttempts = 3
+		}
 		if err := s.PutWorkflow(wf); err != nil {
 			t.Fatal(err)
 		}
@@ -55,7 +58,7 @@ func checkNestedApproval(t *testing.T, mode string) {
 		return loads[repo.PlatformAdmissionBucketKey]
 	}
 	waitRun(t, s, run.ID, 3*time.Second, func(r domain.Run) bool { return load().OccupiedRuns == 0 })
-	if mode == "restart" {
+	if mode == "restart" || mode == "missing" {
 		ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 		defer cancel()
 		if err := e.Drain(ctx); err != nil {
@@ -71,6 +74,22 @@ func checkNestedApproval(t *testing.T, mode string) {
 				t.Error(err)
 			}
 		})
+	}
+	if mode == "missing" {
+		if err := e.Cancel(leaf); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.DeleteRun(leaf); err != nil {
+			t.Fatal(err)
+		}
+		e.ResumeInterruptedRuns()
+		got := waitRun(t, s, middle, 4*time.Second, func(r domain.Run) bool {
+			return r.Status == "failed" || r.Nodes["sub"].ChildRunID != leaf
+		})
+		if got.Status != "failed" || childRunsOf(s, middle) != 0 || got.Nodes["sub"].ChildRunID != leaf {
+			t.Fatal("missing child was silently replaced during recovery")
+		}
+		return
 	}
 	if err := s.PutRun(domain.Run{ID: "other", Status: "running"}); err != nil {
 		t.Fatal(err)

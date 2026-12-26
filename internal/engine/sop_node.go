@@ -17,6 +17,12 @@ const maxSOPNesting = 6
 
 var errSOPArtifactWrite = errors.New("保存子 LOOP 产物失败")
 
+// Losing a child record gives no evidence that its work did not execute.
+// Preserve the original link for reconciliation instead of retrying it.
+type unavailableSOPChild string
+
+func (err unavailableSOPChild) Error() string { return string(err) }
+
 type sopArtifactWriteError struct {
 	msg   string
 	cause error
@@ -79,11 +85,14 @@ func (e *Engine) executeSOPNode(ctx context.Context, runID string, wf domain.Wor
 				// child's work does not belong to this node any more.
 				_ = e.Cancel(prev.ID)
 			}
+		} else {
+			fail(unavailableSOPChild(lang.Text("无法读取原子流程记录，请核实原运行。", "Cannot read the original child LOOP. Check its execution record.")))
+			return
 		}
 	}
 	if child.ID == "" {
 		if parent.AdmissionState == "retained" {
-			fail(errors.New(lang.Text("待恢复的子流程已变化，请重新检查", "The child LOOP changed during recovery. Check the run again.")))
+			fail(unavailableSOPChild(lang.Text("待恢复的子流程已变化，请重新检查", "The child LOOP changed during recovery. Check the run again.")))
 			return
 		}
 		// A pool run binds its execution machine at its first non-LOOP node.
@@ -355,7 +364,7 @@ func (e *Engine) waitChildRun(ctx context.Context, parentID, childID string, lan
 		// Read without artifact bodies; the handoff reads them once.
 		child, ok := e.repo.RunProgress(childID)
 		if !ok {
-			return domain.Run{}, errors.New(lang.Text("子 LOOP 运行消失", "Child LOOP run was not found."))
+			return domain.Run{}, unavailableSOPChild(lang.Text("子 LOOP 运行消失", "Child LOOP run was not found."))
 		}
 		childParked = child.Status == "waiting" || child.AdmissionState == "retained" && child.Status == "running"
 		if present && parent.AdmissionState == "held" && childParked {
@@ -363,7 +372,7 @@ func (e *Engine) waitChildRun(ctx context.Context, parentID, childID string, lan
 		}
 		if domain.TerminalRunStatus(child.Status) {
 			if child, ok = e.repo.RunState(childID); !ok {
-				return domain.Run{}, fmt.Errorf(lang.Text("读取子 LOOP %s 的产物失败", "Could not read artifacts from child LOOP %s."), childID)
+				return domain.Run{}, unavailableSOPChild(fmt.Sprintf(lang.Text("读取子 LOOP %s 的产物失败", "Could not read artifacts from child LOOP %s."), childID))
 			}
 			return child, nil
 		}
