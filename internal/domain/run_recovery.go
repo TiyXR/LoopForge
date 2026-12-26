@@ -10,6 +10,7 @@ const (
 	RunRecoveryMissingResult      = "missing_node_result"
 	RunRecoveryRepositoryMismatch = "repository_snapshot_mismatch"
 	RunRecoveryRetryDecision      = "retry_decision_required"
+	RunRecoveryChildUnavailable   = "child_run_unavailable"
 )
 
 type runRecoveryError struct {

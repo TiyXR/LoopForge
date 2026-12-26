@@ -58,8 +58,7 @@ func shouldCommitNodeOutcome(r domain.Run, nr *domain.NodeRun, generation, attem
 
 func (e *Engine) nodeFailedAt(runID string, node domain.WorkflowNode, attempt, generation int, err error, allowReject bool) {
 	var rejectFrom NodeExpectation
-	var missingChild unavailableSOPChild
-	configurationFailure := errors.Is(err, ErrWorkspaceControlConfiguration) || errors.As(err, &missingChild)
+	configurationFailure := errors.Is(err, ErrWorkspaceControlConfiguration) || domain.RunRecoveryForError(err) == domain.RunRecoveryChildUnavailable
 	storeFailure := func(r *domain.Run) {
 		nr := r.Nodes[node.ID]
 		if !shouldCommitNodeOutcome(*r, nr, generation, attempt, false) {

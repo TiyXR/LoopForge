@@ -29,7 +29,7 @@ func checkNestedApproval(t *testing.T, mode string) {
 		{ID: "outer", Name: "Outer", Nodes: []domain.WorkflowNode{{ID: "sub", Name: "Middle", Type: "sop", SOPWorkflowID: "middle"}}},
 	} {
 		wf.SandboxProfileID = "test-native"
-		if mode == "missing" && wf.ID == "middle" {
+		if mode == "missing" && wf.ID != "leaf" {
 			wf.Nodes[0].MaxAttempts = 3
 		}
 		if err := s.PutWorkflow(wf); err != nil {
@@ -88,6 +88,13 @@ func checkNestedApproval(t *testing.T, mode string) {
 		})
 		if got.Status != "failed" || childRunsOf(s, middle) != 0 || got.Nodes["sub"].ChildRunID != leaf {
 			t.Fatal("missing child was silently replaced during recovery")
+		}
+		outer := waitRun(t, s, run.ID, 4*time.Second, func(r domain.Run) bool {
+			return r.Status == "failed" || r.Nodes["sub"].ChildRunID != middle
+		})
+		if outer.Status != "failed" || childRunsOf(s, run.ID) != 1 || outer.Nodes["sub"].ChildRunID != middle || outer.Nodes["sub"].Attempt != 1 ||
+			outer.Nodes["sub"].RecoveryState != domain.RunRecoveryChildUnavailable || got.Nodes["sub"].RecoveryState != domain.RunRecoveryChildUnavailable {
+			t.Fatal("an ancestor retried a subtree with missing execution evidence")
 		}
 		return
 	}

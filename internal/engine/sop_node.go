@@ -19,9 +19,9 @@ var errSOPArtifactWrite = errors.New("保存子 LOOP 产物失败")
 
 // Losing a child record gives no evidence that its work did not execute.
 // Preserve the original link for reconciliation instead of retrying it.
-type unavailableSOPChild string
-
-func (err unavailableSOPChild) Error() string { return string(err) }
+func unavailableSOPChild(message string) error {
+	return domain.WithRunRecovery(errors.New(message), domain.RunRecoveryChildUnavailable)
+}
 
 type sopArtifactWriteError struct {
 	msg   string
@@ -155,6 +155,13 @@ func (e *Engine) executeSOPNode(ctx context.Context, runID string, wf domain.Wor
 		return
 	}
 	if finished.Status != "succeeded" {
+		// A retry at any ancestor would also replay the missing subtree.
+		for _, step := range finished.Nodes {
+			if step.EffectiveRecoveryState() == domain.RunRecoveryChildUnavailable {
+				fail(unavailableSOPChild(lang.Text("下级流程缺少运行记录，请先核实原运行。", "A nested LOOP's execution record is unavailable. Check the original run.")))
+				return
+			}
+		}
 		fail(fmt.Errorf(lang.Text("子 LOOP %s %s", "Child LOOP %s finished with status %s."), childID, finished.Status))
 		return
 	}
