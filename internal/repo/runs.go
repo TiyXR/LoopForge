@@ -1254,7 +1254,7 @@ func (r *RunsRepo) writeRunOnce(run domain.Run, lockKey string, guard ...runWrit
 				}
 			}
 		}
-		if err := r.prepareRunAdmission(tx, &run, current, err == nil, lockKey); err != nil {
+		if err := r.prepareRunAdmission(tx, &run, current, err == nil, lockKey, len(guard) > 0); err != nil {
 			return err
 		}
 		if err := r.checkWindowsRunWrite(tx, &run, current); err != nil {

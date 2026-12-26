@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 	"time"
 
@@ -81,6 +82,10 @@ func (e *Engine) executeSOPNode(ctx context.Context, runID string, wf domain.Wor
 		}
 	}
 	if child.ID == "" {
+		if parent.AdmissionState == "retained" {
+			fail(errors.New(lang.Text("待恢复的子流程已变化，请重新检查", "The child LOOP changed during recovery. Check the run again.")))
+			return
+		}
 		// A pool run binds its execution machine at its first non-LOOP node.
 		// Bind it now so the child inherits the machine holding the shared
 		// checkout instead of picking its own.
@@ -254,13 +259,71 @@ func joinArtifactNames(contracts []domain.ArtifactContract) string {
 	return strings.Join(names, ", ")
 }
 
+// Recover the observer itself without queueing behind a different run.
+// No new branch, checkout or worker may start on this path.
+func (e *Engine) onlyReattachingChildren(parent domain.Run, ready []domain.WorkflowNode) bool {
+	if !parent.WorkspaceCleanedAt.IsZero() {
+		return false
+	}
+	for _, node := range ready {
+		nr := parent.Nodes[node.ID]
+		if node.Type != "sop" || nr == nil || nr.ChildRunID == "" || isResumePausedChildActivity(nr.Activity) {
+			return false
+		}
+		child, ok := e.repo.RunProgress(nr.ChildRunID)
+		if !ok || child.ExecutionContext.ParentRunID != parent.ID || child.WorkflowID != node.SOPWorkflowID {
+			return false
+		}
+	}
+	return true
+}
+
+// Only observers can release their slot. Unbound SOPs, ready branches and
+// any actual worker still need the slot. The store verifies the direct
+// children again under the same parent lock used by child activation.
+func (e *Engine) retainWaitingParent(parent domain.Run) {
+	wf := workflowForRun(e.repo, parent)
+	if len(readyNodes(wf, parent)) != 0 {
+		return
+	}
+	var children []string
+	for _, def := range wf.Nodes {
+		node := parent.Nodes[def.ID]
+		if node == nil || node.Status != "running" && node.Status != "pending_input" {
+			continue
+		}
+		if def.Type != "sop" || node.ChildRunID == "" || node.Status != "running" {
+			return
+		}
+		children = append(children, node.ChildRunID)
+	}
+	e.stateMu.Lock()
+	changed, err := e.repo.RetainWaitingParent(parent, children)
+	e.stateMu.Unlock()
+	if err != nil {
+		log.Printf("release idle parent %s: %v", parent.ID, err)
+	} else if changed {
+		e.publish(parent.ID)
+		e.PromoteQueuedRunsAsync()
+	}
+}
+
 func (e *Engine) waitChildRun(ctx context.Context, parentID, childID string, languages ...locale.Language) (domain.Run, error) {
 	var lang locale.Language
 	if len(languages) > 0 {
 		lang = languages[0]
 	}
-	ticker := time.NewTicker(200 * time.Millisecond)
-	defer ticker.Stop()
+	// Register before the initial read. Notifications only prompt a fresh
+	// read. A different worker can finish a child without a local event.
+	parentEvents, stopParent := e.watchRun(parentID)
+	defer stopParent()
+	childEvents, stopChild := e.watchRun(childID)
+	defer stopChild()
+	fallback := time.NewTimer(0)
+	defer fallback.Stop()
+	const initialDelay = 5 * time.Second
+	delay := initialDelay
+	childParked := false
 	for {
 		select {
 		case <-ctx.Done():
@@ -270,22 +333,39 @@ func (e *Engine) waitChildRun(ctx context.Context, parentID, childID string, lan
 				_ = e.Cancel(childID)
 			}
 			return domain.Run{}, ctx.Err()
-		case <-ticker.C:
-			if parent, ok := e.repo.RunProgress(parentID); ok && (parent.CancelRequested || parent.Status == "cancelled") {
-				_ = e.Cancel(childID)
-				return domain.Run{}, errors.New(lang.Text("父流程已取消", "Parent LOOP was canceled."))
+		case event := <-parentEvents:
+			if !event.CancelRequested && event.Status != "cancelled" && !childParked {
+				continue
 			}
-			// Poll without artifact bodies; the handoff reads them once.
-			child, ok := e.repo.RunProgress(childID)
-			if !ok {
-				return domain.Run{}, errors.New(lang.Text("子 LOOP 运行消失", "Child LOOP run was not found."))
+			delay = initialDelay
+		case event := <-childEvents:
+			if !domain.TerminalRunStatus(event.Status) && event.Status != "waiting" && event.AdmissionState != "retained" {
+				continue
 			}
-			if domain.TerminalRunStatus(child.Status) {
-				if child, ok = e.repo.RunState(childID); !ok {
-					return domain.Run{}, fmt.Errorf(lang.Text("读取子 LOOP %s 的产物失败", "Could not read artifacts from child LOOP %s."), childID)
-				}
-				return child, nil
+			delay = initialDelay
+		case <-fallback.C:
+		}
+		fallback.Reset(delay)
+		delay = min(2*delay, 5*time.Minute)
+		parent, present := e.repo.RunProgress(parentID)
+		if present && (parent.CancelRequested || parent.Status == "cancelled") {
+			_ = e.Cancel(childID)
+			return domain.Run{}, errors.New(lang.Text("父流程已取消", "Parent LOOP was canceled."))
+		}
+		// Read without artifact bodies; the handoff reads them once.
+		child, ok := e.repo.RunProgress(childID)
+		if !ok {
+			return domain.Run{}, errors.New(lang.Text("子 LOOP 运行消失", "Child LOOP run was not found."))
+		}
+		childParked = child.Status == "waiting" || child.AdmissionState == "retained" && child.Status == "running"
+		if present && parent.AdmissionState == "held" && childParked {
+			e.retainWaitingParent(parent)
+		}
+		if domain.TerminalRunStatus(child.Status) {
+			if child, ok = e.repo.RunState(childID); !ok {
+				return domain.Run{}, fmt.Errorf(lang.Text("读取子 LOOP %s 的产物失败", "Could not read artifacts from child LOOP %s."), childID)
 			}
+			return child, nil
 		}
 	}
 }

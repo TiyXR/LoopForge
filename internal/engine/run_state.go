@@ -112,9 +112,9 @@ func (e *Engine) updateRunAfterCheck(id string, settling bool, check func(domain
 	return true, nil
 }
 
-// Subscribe provides provider-neutral live run snapshots. Slow clients receive
-// the newest state rather than blocking execution workers.
-func (e *Engine) Subscribe(runID string) (<-chan domain.Run, func(), error) {
+// watchRun only registers for this engine's coalesced notifications. An
+// internal observer can share them without starting a poller per subscription.
+func (e *Engine) watchRun(runID string) (chan domain.Run, func()) {
 	ch := make(chan domain.Run, 1)
 	e.subMu.Lock()
 	if e.subs[runID] == nil {
@@ -122,9 +122,7 @@ func (e *Engine) Subscribe(runID string) (<-chan domain.Run, func(), error) {
 	}
 	e.subs[runID][ch] = struct{}{}
 	e.subMu.Unlock()
-	stop := make(chan struct{})
-	cancel := sync.OnceFunc(func() {
-		close(stop)
+	return ch, sync.OnceFunc(func() {
 		e.subMu.Lock()
 		delete(e.subs[runID], ch)
 		close(ch)
@@ -133,6 +131,14 @@ func (e *Engine) Subscribe(runID string) (<-chan domain.Run, func(), error) {
 		}
 		e.subMu.Unlock()
 	})
+}
+
+// Subscribe provides provider-neutral live run snapshots. Slow clients receive
+// the newest state rather than blocking execution workers.
+func (e *Engine) Subscribe(runID string) (<-chan domain.Run, func(), error) {
+	ch, unwatch := e.watchRun(runID)
+	stop := make(chan struct{})
+	cancel := sync.OnceFunc(func() { close(stop); unwatch() })
 	// A worker can publish during the read. Register first and coalesce
 	// under the same lock as all other sends, without locking over DB I/O.
 	current, ok := e.repo.RunStreamView(runID)

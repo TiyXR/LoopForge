@@ -140,6 +140,7 @@ func (e *Engine) execute(ctx context.Context, runID string) {
 		}
 	}()
 	orphanRunningTicks := 0
+	retryDelay := 5 * time.Second
 	for {
 		select {
 		case <-ctx.Done():
@@ -149,7 +150,7 @@ func (e *Engine) execute(ctx context.Context, runID string) {
 		default:
 		}
 		r, ok := e.repo.RunProgress(runID)
-		if !ok || domain.TerminalRunStatus(r.Status) || r.IsWorkspace() || r.HistoricalGroup() {
+		if !ok || r.Status == "queued" || domain.TerminalRunStatus(r.Status) || r.IsWorkspace() || r.HistoricalGroup() {
 			return
 		}
 		if r.CancelRequested {
@@ -225,6 +226,34 @@ func (e *Engine) execute(ctx context.Context, runID string) {
 		}
 		running := len(inflight)
 		inflightMu.Unlock()
+		// Normally the child's activation has already reclaimed the tree's
+		// slot. An independently cancelled child or a recovered scheduler can
+		// also make work ready. Re-enter before dispatching even one node.
+		if len(ready) > 0 && r.AdmissionState == "retained" && !e.onlyReattachingChildren(r, ready) {
+			r.AdmissionState = "held"
+			e.stateMu.Lock()
+			err := e.repo.PutRunSettlement(r)
+			e.stateMu.Unlock()
+			if err != nil {
+				if errors.Is(err, repo.ErrRunDecisionStale) {
+					continue
+				}
+				if errors.Is(err, repo.ErrRunLeaseLost) {
+					return
+				}
+				log.Printf("resume observing parent %s: %v", runID, err)
+				select {
+				case <-ctx.Done():
+				case <-time.After(retryDelay):
+					retryDelay = min(retryDelay*2, 5*time.Minute)
+				}
+			} else {
+				e.publish(runID)
+				e.PromoteQueuedRunsAsync()
+			}
+			continue
+		}
+		retryDelay = 5 * time.Second
 		if len(ready) == 0 && running > 0 {
 			orphanRunningTicks = 0
 			// A sibling is still running: its result may unblock more nodes, and
@@ -329,6 +358,12 @@ func (e *Engine) execute(ctx context.Context, runID string) {
 			continue
 		}
 		orphanRunningTicks = 0
+		// Only verified reattachments can reach this point while retained.
+		// Leave the shared sync.Once for the first admitted work item.
+		prepare := prepareWorkspace
+		if r.AdmissionState == "retained" {
+			prepare = nil
+		}
 		for _, node := range ready {
 			node := node
 			inflightMu.Lock()
@@ -346,7 +381,7 @@ func (e *Engine) execute(ctx context.Context, runID string) {
 					default:
 					}
 				}()
-				e.executeNode(ctx, runID, wf, node, prepareWorkspace)
+				e.executeNode(ctx, runID, wf, node, prepare)
 			}()
 		}
 	}

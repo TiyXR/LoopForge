@@ -12,6 +12,161 @@ import (
 	"agentflow/internal/runtime"
 )
 
+func TestRunAdmissionNestedApprovalReleasesAndReclaimsOneSlot(t *testing.T) {
+	for _, mode := range []string{"approve", "restart", "cancel"} {
+		t.Run(mode, func(t *testing.T) { checkNestedApproval(t, mode) })
+	}
+}
+
+func checkNestedApproval(t *testing.T, mode string) {
+	e, s := newRecoveryEngine(t)
+	if err := s.SetPlatformRunnerRunLimit(1, 1); err != nil {
+		t.Fatal(err)
+	}
+	for _, wf := range []domain.WorkflowDefinition{
+		{ID: "leaf", Name: "Gate", Nodes: []domain.WorkflowNode{{ID: "gate", Name: "Gate", Type: "approval"}}},
+		{ID: "middle", Name: "Middle", Nodes: []domain.WorkflowNode{{ID: "sub", Name: "Gate", Type: "sop", SOPWorkflowID: "leaf"}}},
+		{ID: "outer", Name: "Outer", Nodes: []domain.WorkflowNode{{ID: "sub", Name: "Middle", Type: "sop", SOPWorkflowID: "middle"}}},
+	} {
+		wf.SandboxProfileID = "test-native"
+		if err := s.PutWorkflow(wf); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run, err := e.Start("outer", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	childID := func(id string) string {
+		t.Helper()
+		return waitRun(t, s, id, 4*time.Second, func(r domain.Run) bool {
+			return r.Nodes["sub"] != nil && r.Nodes["sub"].ChildRunID != ""
+		}).Nodes["sub"].ChildRunID
+	}
+	middle := childID(run.ID)
+	leaf := childID(middle)
+	waitRun(t, s, leaf, 4*time.Second, func(r domain.Run) bool { return r.Status == "waiting" && r.OwnerInstanceID == "" })
+	load := func() domain.RunnerLoad {
+		t.Helper()
+		loads, err := s.LoadSnapshots(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return loads[repo.PlatformAdmissionBucketKey]
+	}
+	waitRun(t, s, run.ID, 3*time.Second, func(r domain.Run) bool { return load().OccupiedRuns == 0 })
+	if mode == "restart" {
+		ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+		defer cancel()
+		if err := e.Drain(ctx); err != nil {
+			t.Fatal(err)
+		}
+		host := e.workspaceHost
+		e = New(s, e.sandboxes)
+		e.ConfigureExecution("recovered", host, 5*time.Second, true)
+		t.Cleanup(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			if err := e.Drain(ctx); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	if err := s.PutRun(domain.Run{ID: "other", Status: "running"}); err != nil {
+		t.Fatal(err)
+	}
+	if other, _ := s.RunState("other"); other.Status != "running" {
+		t.Fatal("waiting subtree blocked independent work")
+	}
+	if mode == "restart" {
+		// Keep the second run owned while recovering the observers.
+		if err := s.TryAcquireRunLease("other", "independent", 1, time.Minute); err != nil {
+			t.Fatal(err)
+		}
+		if resumed := e.ResumeInterruptedRuns(); len(resumed) != 2 {
+			t.Fatalf("resumed %v", resumed)
+		}
+		for id, want := range map[string]string{run.ID: middle, middle: leaf} {
+			waitRun(t, s, id, 3*time.Second, func(r domain.Run) bool {
+				n := r.Nodes["sub"]
+				return r.Status == "running" && r.AdmissionState == "retained" && n.Status == "running" && n.ChildRunID == want
+			})
+		}
+		if got := load(); got.OccupiedRuns != 1 || got.QueuedRuns != 0 {
+			t.Fatalf("restart load: %+v", got)
+		}
+		if err := s.ReleaseRunLease("other", "independent", 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if mode == "cancel" {
+		if err := e.Cancel(leaf); err != nil {
+			t.Fatal(err)
+		}
+		waitRun(t, s, run.ID, 5*time.Second, func(r domain.Run) bool { return r.Status == "failed" })
+		if got := load(); got.OccupiedRuns != 1 || got.QueuedRuns != 0 {
+			t.Fatalf("cancel load: %+v", got)
+		}
+		return
+	}
+	before, _ := s.RunState(leaf)
+	if err := e.Approve(leaf, "gate", ""); !errors.Is(err, repo.ErrChildAdmissionFull) {
+		t.Fatalf("approval bypassed the limit: %v", err)
+	}
+	if got, _ := s.RunState(leaf); got.Revision != before.Revision || got.Status != "waiting" || got.OwnerInstanceID != "" {
+		t.Fatal("refused activation changed the waiting child")
+	}
+	other, _ := s.RunState("other")
+	other.Status = "succeeded"
+	if err := s.PutRun(other); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Approve(leaf, "gate", ""); err != nil {
+		t.Fatal(err)
+	}
+	waitRun(t, s, run.ID, 5*time.Second, func(r domain.Run) bool { return r.Status == "succeeded" })
+	if childRunsOf(s, run.ID) != 1 || childRunsOf(s, middle) != 1 {
+		t.Fatal("duplicated child")
+	}
+	if got := load(); got.OccupiedRuns != 0 || got.QueuedRuns != 0 {
+		t.Fatalf("load after handoff: %+v", got)
+	}
+}
+
+func TestRunAdmissionObservingParentKeepsSlotForActiveSibling(t *testing.T) {
+	e, s := newRecoveryEngine(t)
+	parent := domain.Run{ID: "observer", Status: "running", WorkflowSnapshot: domain.WorkflowDefinition{ID: "root",
+		Nodes: []domain.WorkflowNode{{ID: "watch", Type: "sop"}, {ID: "work", Type: "command"}}}, Nodes: map[string]*domain.NodeRun{
+		"watch": {NodeID: "watch", Status: "running", ChildRunID: "gate"}, "work": {NodeID: "work", Status: "running"}}}
+	if err := s.PutRun(parent); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.TryAcquireRunLease(parent.ID, "worker", 1, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PutRun(domain.Run{ID: "gate", Status: "waiting", ExecutionContext: domain.TelemetryContext{ParentRunID: parent.ID}}); err != nil {
+		t.Fatal(err)
+	}
+	parent, _ = s.RunState(parent.ID)
+	e.retainWaitingParent(parent)
+	got, _ := s.RunState(parent.ID)
+	if got.AdmissionState != "held" {
+		t.Fatal("running sibling lost its slot")
+	}
+	got.Nodes["work"].Status = "succeeded"
+	if err := s.PutRunSettlement(got); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := s.RetainWaitingParent(parent, []string{"gate"}); ok || err != nil {
+		t.Fatalf("stale parent: %v %v", ok, err)
+	}
+	got, _ = s.RunState(parent.ID)
+	e.retainWaitingParent(got)
+	if current, _ := s.RunState(parent.ID); current.AdmissionState != "retained" {
+		t.Fatal("idle tree did not release after sibling finished")
+	}
+}
+
 func TestFailedRunWakesQueueBeforeWorkspaceCleanup(t *testing.T) {
 	e, s := newRecoveryEngine(t)
 	if err := s.SetPlatformRunnerRunLimit(1, 1); err != nil {

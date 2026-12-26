@@ -249,6 +249,7 @@ func (s *admissionScope) loadSnapshots(keys []string) (map[string]domain.RunnerL
 		"CASE WHEN quota_bucket IS NULL OR quota_bucket = '' OR quota_parent_run_id IS NULL THEN execution_context END AS execution_context").
 		Where("("+buckets+" OR quota_bucket IS NULL OR quota_bucket = '' OR quota_parent_run_id <> '')", args...).
 		Where("status IN ?", []string{"running", "queued"}).
+		Where("status = 'queued' OR admission_state IS NULL OR admission_state <> 'retained'").
 		Where("(kind IS NULL OR kind <> ?) AND (workflow_id IS NULL OR workflow_id <> ?)", domain.RunKindWorkspace, domain.FreeCollaborationWorkflowID)
 	if err := q.Find(&rows).Error; err != nil {
 		return nil, err
@@ -404,8 +405,12 @@ func queuedMessage(key string) string {
 // prepareRunAdmission freezes the run's quota identity and decides whether a
 // running write claims a slot. lockedKey is the bucket lock held by the
 // caller's transaction ("" for none).
-func (r *RunsRepo) prepareRunAdmission(tx *gorm.DB, run *domain.Run, current runRow, exists bool, lockedKey string) error {
+func (r *RunsRepo) prepareRunAdmission(tx *gorm.DB, run *domain.Run, current runRow, exists bool, lockedKey string, guarded bool) error {
 	s := newAdmissionScope(tx)
+	// A live scheduler may only be following parked children. Observation
+	// writes do not reactivate it. Re-entry is an explicit guarded decision.
+	observer := current.Status == "running" && current.AdmissionState == "retained"
+	reenter := guarded && run.AdmissionState == "held"
 	if exists {
 		cur := runFromRow(current)
 		if cur.ExecutionContext.ExecutionPool == domain.ExecutionPoolProjectAuto {
@@ -474,11 +479,14 @@ func (r *RunsRepo) prepareRunAdmission(tx *gorm.DB, run *domain.Run, current run
 		markRunQueued(run, time.Now().UTC())
 		return nil
 	}
+	if observer && !reenter {
+		return nil
+	}
 	run.AdmissionState = "held"
 	if strings.TrimSpace(run.ExecutionContext.ParentRunID) != "" {
-		return r.checkParentAdmission(s, run, lockedKey, current.Status == "running")
+		return r.checkParentAdmission(s, run, lockedKey, current.Status == "running" && !observer)
 	}
-	if exists && current.Status == "running" {
+	if exists && current.Status == "running" && !observer {
 		return nil
 	}
 	key := runAdmissionBucketKey(*run)
@@ -502,7 +510,7 @@ func (r *RunsRepo) prepareRunAdmission(tx *gorm.DB, run *domain.Run, current run
 		// Status tracks the queue. Preserve a previous checkout separately
 		// so cancelling the retry still completes its normal cleanup.
 		if exists && current.WorkspaceCleaned == nil && current.AdmissionState != "unstarted" && current.AdmissionState != "released" &&
-			(current.Status == "failed" || current.Status == "waiting" || current.Status == "cancelled") {
+			(observer || current.Status == "failed" || current.Status == "waiting" || current.Status == "cancelled") {
 			run.AdmissionState = "retained"
 		}
 		for i := range run.Events {
@@ -593,8 +601,39 @@ func appendAdmissionRunEvent(tx *gorm.DB, runID, eventType, message string, now 
 	return tx.Create(&runEventRow{RunID: runID, Seq: seq, EventID: ev.ID, Type: ev.Type, Message: ev.Message, Payload: jsonBytes(ev), Ts: &now}).Error
 }
 
+// RetainWaitingParent keeps the lease that observes the child outcome but
+// frees capacity. Child activation takes this same parent lock, so a wake
+// cannot be lost between the direct-child check and the guarded update.
+func (r *RunsRepo) RetainWaitingParent(parent domain.Run, children []string) (bool, error) {
+	if len(children) == 0 || parent.OwnerInstanceID == "" {
+		return false, nil
+	}
+	changed := false
+	err := r.DB.Transaction(func(tx *gorm.DB) error {
+		row, err := r.takeRunForUpdate(tx, parent.ID)
+		if err != nil {
+			return err
+		}
+		if row.Status != "running" || row.AdmissionState != "held" || row.CancelRequested || row.PauseRequested ||
+			row.Generation != parent.Generation || row.Revision != parent.Revision || row.OwnerInstanceID != parent.OwnerInstanceID {
+			return nil
+		}
+		var parked int64
+		if err := tx.Model(&runRow{}).Where("quota_parent_run_id = ? AND id IN ?", parent.ID, children).
+			Where("status = 'waiting' OR (status = 'running' AND admission_state = 'retained')").Count(&parked).Error; err != nil || parked != int64(len(children)) {
+			return err
+		}
+		res := tx.Model(&runRow{}).Where("id = ? AND lease_until > ?", row.ID, time.Now().UTC()).
+			Updates(map[string]any{"admission_state": "retained", "revision": gorm.Expr("revision + 1")})
+		changed = res.RowsAffected == 1
+		return res.Error
+	})
+	return changed && err == nil, err
+}
+
 func (r *RunsRepo) checkParentAdmission(s *admissionScope, run *domain.Run, lockedKey string, continuing bool) error {
 	parentID := strings.TrimSpace(run.ExecutionContext.ParentRunID)
+	var observers []string
 	seen := map[string]bool{run.ID: true}
 	for parentID != "" {
 		if seen[parentID] {
@@ -614,8 +653,12 @@ func (r *RunsRepo) checkParentAdmission(s *admissionScope, run *domain.Run, lock
 		if parentID == run.ExecutionContext.ParentRunID && run.ExecutionContext.ExecutionPool == domain.ExecutionPoolProjectAuto {
 			run.ConcurrencyExempt = parent.QuotaExempt != nil && *parent.QuotaExempt
 		}
+		observing := parent.Status == "running" && parent.AdmissionState == "retained"
+		if observing {
+			observers = append(observers, parent.ID)
+		}
 		parentID = admissionParentID(parent)
-		if parentID != "" || continuing || parent.Status == "running" {
+		if parentID != "" || continuing || parent.Status == "running" && !observing {
 			continue
 		}
 		// A stopped parent has no reservation. A child cannot enter the
@@ -636,6 +679,11 @@ func (r *RunsRepo) checkParentAdmission(s *admissionScope, run *domain.Run, lock
 		} else if queued {
 			return ErrChildAdmissionFull
 		}
+	}
+	// Keep the same slot across a successful handoff to an observing parent.
+	// A stopped ancestor keeps its own pause or human gate.
+	if len(observers) > 0 && !continuing {
+		return s.tx.Model(&runRow{}).Where("id IN ?", observers).Update("admission_state", "held").Error
 	}
 	return nil
 }
