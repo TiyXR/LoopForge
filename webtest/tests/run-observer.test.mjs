@@ -113,6 +113,70 @@ test('subscribe before checking, ignore duplicate or mismatched events and verif
   assert.ok(f.calls.every(c=>c.method==='GET'));
 });
 
+for(const path of ['initial','event','disconnect']){
+  test('a different Windows attempt cannot complete the observed attempt on '+path,async()=>{
+    const f=fixture(),later=run(24,'succeeded');
+    later.nodes.dev.attempt=4;
+    const known=f.context.observedRunKey(run());
+    if(path==='initial')f.state.run=later;
+    const a=f.attach({known});
+    await flush();
+    if(path!=='initial'){
+      f.state.run=later;
+      if(path==='event')f.streams[0].emit(run(22,'failed'));
+      else f.streams[0].end();
+      await flush();
+      if(path==='disconnect')await f.tick(5000);
+    }
+    assert.equal(a.messages.some(m=>m.run?.revision===24||m.stop==='done'),false);
+    assert.equal(a.messages.at(-1).stop,'manual');
+    assert.equal(f.timers.size,0);
+    assert.ok(f.streams.every(stream=>stream.signal.aborted));
+  });
+}
+
+test('pending attempt zero only advances one step and needs confirmation even after a disconnect',async()=>{
+  const initial=run();
+  initial.nodes.dev={nodeId:'dev',status:'pending',attempt:0};
+  const f=fixture({initial}),a=f.attach();
+  await flush();
+  const later=run(22,'succeeded');
+  f.streams[0].emit(later);
+  await flush();
+  assert.deepEqual(f.checks(),[0]);
+  const first=run(21);
+  first.nodes.dev.attempt=1;
+  f.streams[0].emit(first);
+  await flush();
+  assert.deepEqual(f.checks(),[0,0]);
+  assert.equal(a.messages.at(-1).retryAt,5000);
+  f.state.run={...first,revision:22};
+  await f.tick(5000);
+  assert.equal(a.messages.at(-1).run.nodes.dev.attempt,1);
+  assert.equal(a.messages.at(-1).authority,true);
+  a.detach();
+});
+
+test('a valid Windows retry can be confirmed by recovery and ordinary workflow retries still advance',async()=>{
+  for(const windows of [true,false]){
+    const initial=run(),later=run(22,'succeeded');
+    if(windows)initial.nodes.dev={nodeId:'dev',status:'pending',attempt:1};
+    else{
+      delete initial.executionContext.windowsCodex;
+      delete later.executionContext.windowsCodex;
+      later.nodes.dev.attempt=3;
+    }
+    const f=fixture({initial}),a=f.attach();
+    await flush();
+    f.state.run=later;
+    f.streams[0].end();
+    await flush();
+    await f.tick(5000);
+    assert.equal(a.messages.at(-2).run.revision,22);
+    assert.equal(a.messages.at(-1).stop,'done');
+  }
+});
+
 test('stream rejection shares the actual Retry-After header across a late tab and the original observer',async()=>{
   const f=fixture();
   f.state.streamFailure=()=>new Response('',{status:429,headers:{'Retry-After':'90'}});

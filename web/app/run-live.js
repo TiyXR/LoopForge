@@ -26,14 +26,17 @@ function watchRun(id,receive){
   const known=active?.id===id?observedRunKey(active):{id};
   const current=active?.id===id?active:state.data.runs?.find(run=>run.id===id);
   const request={id,lang:window.lfLang?.()||'zh',known,minimum:current?.status?runWaitFloor(current):0,pause:runPause(id)};
-  let closed=false,worker,local;
+  let closed=false,confirmed=false,worker,local;
   const deliver=message=>{
     if(closed)return;
     if(message.run){
       if(!matchesObservedRun(known,message.run))return;
       if(state.activeRun?.id===id&&state.activeRun.revision>message.run.revision)return;
       Object.assign(known,observedRunKey(message.run));
+      confirmed=message.authority&&runWatchFinished(message.run);
     }
+    // A port attached to a shared worker may be watching another attempt.
+    if(message.stop==='done'&&!confirmed)message={stop:'manual'};
     if(message.retryAt||message.run&&message.authority)runPause(id,message);
     receive(message);
     if(message.stop)close();

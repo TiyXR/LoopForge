@@ -47,7 +47,7 @@ function observedRunKey(run){
     pending:Object.keys(run.nodes||{}).filter(key=>run.nodes[key]?.status==='pending'),
     attempts:Object.fromEntries(Object.entries(run.nodes||{}).map(([key,node])=>[key,node?.attempt||0]))};
 }
-function matchesObservedRun(previous,run,event=false){
+function matchesObservedRun(previous,run){
   if(!run||run.id!==previous.id||!run.status)return false;
   const next=observedRunKey(run);
   if(['workflow','project','task','binding','version','requirement','requirementRevision','owner'].some(key=>previous[key]&&next[key]!==previous[key]))return false;
@@ -55,11 +55,12 @@ function matchesObservedRun(previous,run,event=false){
   if(previous.generation&&!(next.generation>=previous.generation))return false;
   return Object.entries(previous.attempts||{}).every(([id,attempt])=>{
     const node=run.nodes?.[id];
-    // Windows retry initially leaves the old attempt on the pending step.
-    // A single advance is a wake-up only. The detail read must corroborate it.
-    if(event&&previous.version&&attempt&&node?.attempt!==attempt&&
-       !(previous.pending?.includes(id)&&node?.attempt===attempt+1&&['running','succeeded','failed','cancelled','canceled'].includes(node.status)))return false;
-    return (!node?.nodeId||node.nodeId===id)&&(!attempt||node?.attempt>=attempt);
+    if(node?.nodeId&&node.nodeId!==id)return false;
+    if(!previous.version)return !attempt||node?.attempt>=attempt;
+    // Windows leaves the last attempt on a pending step until it starts.
+    // Apply the same fence to events, detail reads and late worker ports.
+    return node?.attempt===attempt||previous.pending?.includes(id)&&node?.attempt===attempt+1&&
+      ['running','succeeded','failed','cancelled','canceled'].includes(node.status);
   });
 }
 function runWatchFinished(run){
@@ -161,7 +162,12 @@ function observeRun({id,lang,known={id},minimum=0,pause},notify,shared){
   }
   async function verify(){
     const run=await get(base);
-    if(!matchesObservedRun(current,run)||watermark&&!(run.revision>=watermark)||
+    const matches=matchesObservedRun(current,run);
+    // A newer attempt cannot resolve this watch. Leave the last verified
+    // snapshot in place until the user explicitly opens the latest detail.
+    if(!matches&&current.version&&run?.id===id&&run.revision>=watermark&&
+       Object.entries(current.attempts).some(([key,n])=>run.nodes?.[key]?.attempt>n))return stop('manual');
+    if(!matches||watermark&&!(run.revision>=watermark)||
        advanced.some(([key,attempt])=>run.nodes?.[key]?.attempt!==attempt+1))throw new Error('Unrelated or stale run');
     advanced=[];
     return accept(run);
@@ -241,12 +247,12 @@ function observeRun({id,lang,known={id},minimum=0,pause},notify,shared){
         }
         if(type!=='run')return;
         const payload=JSON.parse(data),run=payload.run;
-        if(!matchesObservedRun(current,run,true)||!Number.isSafeInteger(run.revision)||String(run.revision)!==revision)return;
+        if(!matchesObservedRun(current,run)||!Number.isSafeInteger(run.revision)||String(run.revision)!==revision)return;
         received=true;
         guard();
         if(run.revision<=watermark)return;
         watermark=run.revision;
-        advanced=current.version?Object.entries(current.attempts||{}).filter(([key,n])=>n&&run.nodes[key].attempt!==n):[];
+        advanced=current.version?Object.entries(current.attempts||{}).filter(([key,n])=>run.nodes[key].attempt!==n):[];
         if(runWatchFinished(run)||advanced.length)await verify();
         else await accept(run,payload);
       });

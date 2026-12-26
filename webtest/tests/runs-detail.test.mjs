@@ -1131,6 +1131,24 @@ test('run detail knowledge citations handle stripped artifacts, attempt isolatio
   assert.match(enCard.textContent, /Used in answer/);
 });
 
+test('a late tab with a different Windows attempt never forwards the shared completion',async t=>{
+  const app=await loadApp();
+  t.after(app.close);
+  const received=app.evaluate(`
+    window.SharedWorker=class {port={postMessage(){},close(){}};constructor(){window.testPort=this.port}};
+    state.activeRun={id:'tracked',status:'running',revision:20,
+      executionContext:{windowsCodex:{workflowRevision:3}},
+      nodes:{dev:{nodeId:'dev',status:'running',attempt:2}}};
+    const received=[];
+    watchRun('tracked',message=>received.push(message));
+    testPort.onmessage({data:{authority:true,run:{...state.activeRun,status:'succeeded',revision:24,
+      nodes:{dev:{nodeId:'dev',status:'succeeded',attempt:4}}}}});
+    testPort.onmessage({data:{stop:'done'}});
+    received;
+  `);
+  assert.deepEqual(structuredClone(received),[{stop:'manual'}]);
+});
+
 test('server backoff persists across page state resets and contains only timing values',async t=>{
   const app=await loadApp();
   t.after(app.close);
