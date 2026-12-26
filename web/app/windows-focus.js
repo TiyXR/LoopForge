@@ -24,8 +24,8 @@ function windowsFocusFresh(run){
 function windowsFocusCanCancel(run){
   const owner=run?.executionContext?.windowsCodex?.ownerUserId;
   return !!owner&&owner===state.currentUser?.id&&!run.cancelRequested&&
-    Number.isInteger(run.revision)&&run.windowsFocus?.revision===run.revision&&
-    (run.status==='queued'||windowsFocusFresh(run));
+    Number.isSafeInteger(run.revision)&&run.revision>0&&run.windowsFocus?.revision===run.revision&&
+    ['queued','running','waiting'].includes(run.status)&&runFailurePhase(run)!=='settling';
 }
 function windowsFocusBlocked(run){
   const view=run.windowsFocus,owner=run.executionContext.windowsCodex.ownerUserId;
