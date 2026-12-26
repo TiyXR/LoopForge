@@ -88,11 +88,11 @@ func (e *Engine) CancelAtRevision(runID string, revision int) error {
 	if cancelled {
 		e.publish(runID)
 		e.PromoteQueuedRunsAsync()
-		if run, ok := e.repo.RunState(runID); ok && run.AdmissionState == "retained" {
+		if run, ok := e.repo.RunState(runID); ok && (run.AdmissionState == "retained" || len(childRunIDs(run)) != 0) {
 			if err := e.cancelRunDependents(run); err != nil {
 				return err
 			}
-			if e.executes() {
+			if e.executes() && run.AdmissionState == "retained" {
 				e.cleanupWorkspace(run, time.Now().UTC())
 			}
 		}
@@ -584,9 +584,6 @@ func (e *Engine) retryContext(ctx context.Context, runID, nodeID, reason, humanC
 	if e.executes() && e.workspaceBlocked(r) {
 		return fmt.Errorf("run %s 的工作区绑定在 %s:%s，请在绑定实例上重试（或清理该 run 的 workspace 绑定后重试）", runID, r.WorkspaceHost, r.WorkspaceRoot)
 	}
-	if windows && (expected[0].Revision != r.Revision || r.Status != "failed" || !r.WorkspaceCleanedAt.IsZero()) {
-		return repo.ErrRunDecisionStale
-	}
 	if err := checkNodeExpectation(r, expected); err != nil {
 		return err
 	}
@@ -690,7 +687,7 @@ func (e *Engine) retryContext(ctx context.Context, runID, nodeID, reason, humanC
 			reason = "从中断处继续"
 		}
 	}
-	if !windows && e.executes() && !deferRestore && wholeWorkflow {
+	if !windows && e.executes() && !cleaned && wholeWorkflow {
 		// Replaying the whole LOOP against the previous attempt's container
 		// inherits whatever that attempt broke or filled up, and the container
 		// would otherwise survive until the run finally succeeds. Dropping the

@@ -260,7 +260,7 @@ func (r *RunsRepo) promoteBucket(key string, plans queuedAutoPlans, eval *AutoAs
 		}
 		occupied := 0
 		if limit > 0 {
-			if occupied, err = s.occupied(key, ""); err != nil || occupied >= limit {
+			if occupied, err = s.occupied(key); err != nil || occupied >= limit {
 				return err
 			}
 		}

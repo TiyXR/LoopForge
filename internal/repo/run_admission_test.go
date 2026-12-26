@@ -113,7 +113,7 @@ func TestReleasedOutcomesFreeSlotsAndRejoinTheQueue(t *testing.T) {
 			t.Fatalf("release %s: %v, %v", status, released, err)
 		}
 	}
-	if occupied, err := newAdmissionScope(s.DB).occupied(PlatformAdmissionBucketKey, ""); err != nil || occupied != 0 {
+	if occupied, err := newAdmissionScope(s.DB).occupied(PlatformAdmissionBucketKey); err != nil || occupied != 0 {
 		t.Fatalf("released outcomes occupy %d slots, err=%v", occupied, err)
 	}
 	for i := range ProjectRunLimit {
@@ -973,10 +973,22 @@ func TestRetainedRootCannotDiscardActiveChild(t *testing.T) {
 		t.Fatal(err)
 	}
 	p, _ := s.RunState(parent.ID)
-	if err := s.ClaimWorkspaceDeletion(p.ID, "delete", p.Revision, p.Generation, time.Now().UTC()); !errors.Is(err, ErrWorkspaceInUse) {
+	now := time.Now().UTC()
+	token, err := s.BeginWorkspaceUse(p.ID, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ClaimWorkspaceDeletion(p.ID, token, p.Revision, p.Generation, now); !errors.Is(err, ErrWorkspaceInUse) {
 		t.Fatalf("allowed workspace deletion with an active child: %v", err)
 	}
 	if err := s.DeleteRun(parent.ID); !errors.Is(err, ErrWorkspaceInUse) {
 		t.Fatalf("allowed deleting root of active tree: %v", err)
+	}
+	child.Status = "succeeded"
+	if err := s.PutRun(child); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ClaimWorkspaceDeletion(p.ID, token, p.Revision, p.Generation, now); err != nil {
+		t.Fatalf("finished child still prevents deletion: %v", err)
 	}
 }

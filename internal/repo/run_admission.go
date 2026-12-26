@@ -234,7 +234,7 @@ func (s *admissionScope) admissionRoot(row runRow, rows map[string]runRow) (runR
 
 // Read active work and queues together. A retained checkout (including an
 // older stopped row marked held) never occupies an execution slot.
-func (s *admissionScope) loadSnapshots(keys []string, exclude string) (map[string]domain.RunnerLoad, error) {
+func (s *admissionScope) loadSnapshots(keys []string) (map[string]domain.RunnerLoad, error) {
 	s.active = make(map[string]bool)
 	loads := make(map[string]domain.RunnerLoad, len(keys))
 	for _, key := range keys {
@@ -250,9 +250,6 @@ func (s *admissionScope) loadSnapshots(keys []string, exclude string) (map[strin
 		Where("("+buckets+" OR quota_bucket IS NULL OR quota_bucket = '' OR quota_parent_run_id <> '')", args...).
 		Where("status IN ?", []string{"running", "queued"}).
 		Where("(kind IS NULL OR kind <> ?) AND (workflow_id IS NULL OR workflow_id <> ?)", domain.RunKindWorkspace, domain.FreeCollaborationWorkflowID)
-	if exclude != "" {
-		q = q.Where("id <> ?", exclude)
-	}
 	if err := q.Find(&rows).Error; err != nil {
 		return nil, err
 	}
@@ -289,9 +286,9 @@ func (s *admissionScope) loadSnapshots(keys []string, exclude string) (map[strin
 	return loads, nil
 }
 
-func (s *admissionScope) occupied(key, exclude string) (int, error) {
+func (s *admissionScope) occupied(key string) (int, error) {
 	key = canonicalAdmissionBucketKey(key)
-	loads, err := s.loadSnapshots([]string{key}, exclude)
+	loads, err := s.loadSnapshots([]string{key})
 	return loads[key].OccupiedRuns, err
 }
 
@@ -302,7 +299,7 @@ func (r *RunsRepo) LoadSnapshots(runnerIDs []string) (map[string]domain.RunnerLo
 	for _, id := range runnerIDs {
 		keys = append(keys, runnerAdmissionBucketKey(id))
 	}
-	return newAdmissionScope(r.DB).loadSnapshots(keys, "")
+	return newAdmissionScope(r.DB).loadSnapshots(keys)
 }
 
 func (r *RunsRepo) RunnerLoadSnapshots(ids []string) (map[string]domain.RunnerLoad, error) {
@@ -310,7 +307,7 @@ func (r *RunsRepo) RunnerLoadSnapshots(ids []string) (map[string]domain.RunnerLo
 	for _, id := range ids {
 		keys = append(keys, runnerAdmissionBucketKey(id))
 	}
-	loads, err := newAdmissionScope(r.DB).loadSnapshots(keys, "")
+	loads, err := newAdmissionScope(r.DB).loadSnapshots(keys)
 	if err != nil {
 		return nil, err
 	}
@@ -325,7 +322,7 @@ func (r *RunsRepo) RunnerLoadSnapshots(ids []string) (map[string]domain.RunnerLo
 // goes behind existing waiters, even while a limit increase is taking effect.
 func (s *admissionScope) wouldQueue(key, rootID string, limit int) (bool, error) {
 	key = canonicalAdmissionBucketKey(key)
-	loads, err := s.loadSnapshots([]string{key}, "")
+	loads, err := s.loadSnapshots([]string{key})
 	if err != nil || s.active[rootID] {
 		return false, err
 	}
@@ -387,6 +384,9 @@ func (r *RunsRepo) RunWouldQueueOnAdmission(run domain.Run) (bool, error) {
 	limit, err := s.limit(key)
 	if err != nil {
 		return false, err
+	}
+	if run.ExecutionContext.ParentRunID != "" {
+		return s.wouldQueue(key, row.ID, limit)
 	}
 	return s.restartWouldQueue(key, row.ID, limit)
 }

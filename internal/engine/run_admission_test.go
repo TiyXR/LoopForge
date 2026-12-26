@@ -37,7 +37,7 @@ func TestFailedRunWakesQueueBeforeWorkspaceCleanup(t *testing.T) {
 	}
 }
 
-func queuedRetainedParent(t *testing.T) (*Engine, *repo.Store, string, string, func()) {
+func queuedRetainedParent(t *testing.T, archived bool) (*Engine, *repo.Store, string, string, func()) {
 	t.Helper()
 	e, s := newRecoveryEngine(t)
 	ec := domain.TelemetryContext{ProjectID: "p", ExecutionMode: domain.ExecutionModeCloud}
@@ -53,6 +53,11 @@ func queuedRetainedParent(t *testing.T) (*Engine, *repo.Store, string, string, f
 	if err := s.PutRun(parent); err != nil {
 		t.Fatal(err)
 	}
+	if archived {
+		if err := s.DB.Table("runs").Where("id = ?", parent.ID).Updates(map[string]any{"workspace_cleaned_at": time.Now().UTC(), "admission_state": "released"}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
 	free := putSOPSlotHolders(t, s, ec, repo.ProjectRunLimit)
 	before, _ := s.RunState(child.ID)
 	if err := e.ResumePaused(child.ID, ""); !errors.Is(err, repo.ErrChildAdmissionFull) {
@@ -61,7 +66,11 @@ func queuedRetainedParent(t *testing.T) (*Engine, *repo.Store, string, string, f
 	if err := e.ResumePaused(parent.ID, ""); err != nil {
 		t.Fatal(err)
 	}
-	if got, _ := s.RunState(parent.ID); got.Status != "queued" || got.AdmissionState != "retained" || got.OwnerInstanceID != "" ||
+	want := "retained"
+	if archived {
+		want = "queued"
+	}
+	if got, _ := s.RunState(parent.ID); got.Status != "queued" || got.AdmissionState != want || got.OwnerInstanceID != "" ||
 		!isResumePausedChildActivity(got.Nodes["work"].Activity) {
 		t.Fatalf("parent activation was not durably queued: %+v", got)
 	}
@@ -73,7 +82,7 @@ func queuedRetainedParent(t *testing.T) (*Engine, *repo.Store, string, string, f
 }
 
 func TestCancelQueuedRetainedParentSettlesChild(t *testing.T) {
-	e, s, parent, child, free := queuedRetainedParent(t)
+	e, s, parent, child, free := queuedRetainedParent(t, false)
 	if err := e.Cancel(parent); err != nil {
 		t.Fatal(err)
 	}
@@ -91,7 +100,7 @@ func TestCancelQueuedRetainedParentSettlesChild(t *testing.T) {
 }
 
 func TestRetainedParentQueuesBeforeChildAndChildCannotTakeBusySlot(t *testing.T) {
-	e, s, parent, _, free := queuedRetainedParent(t)
+	e, s, parent, _, free := queuedRetainedParent(t, false)
 	free()
 	e.promoteQueuedRuns()
 	if got, _ := s.RunState(parent); got.Status != "running" || got.AdmissionState != "held" {
@@ -189,4 +198,14 @@ func TestQueuedSOPAutomaticallyStartsAfterSuccess(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.Drain(context.Background())
+}
+
+func TestCancelQueuedArchivedParentSettlesChild(t *testing.T) {
+	e, s, parent, child, _ := queuedRetainedParent(t, true)
+	if err := e.Cancel(parent); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := s.RunState(child); got.Status != "cancelled" {
+		t.Fatalf("archived parent left child %s", got.Status)
+	}
 }
