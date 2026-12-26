@@ -11,9 +11,13 @@ import (
 	"agentflow/internal/domain"
 )
 
-const focusText = "private 第一行\n第二行  "
+const (
+	focusText    = "private 第一行\n第二行  "
+	focusJSON    = `["private \u7b2c\u4e00\u884c","\u7b2c\u4e8c\u884c  "]`
+	focusWrapper = `"C:\\Program Files\\PowerShell\\7\\pwsh.exe" -NoProfile -Command "`
+)
 
-func focusCheckout(t *testing.T, target string) (*checkoutFixture, *WindowsCodex) {
+func focusCheckout(t *testing.T, target, text string) (*checkoutFixture, *WindowsCodex) {
 	t.Helper()
 	f := newCheckoutFixture(t, "development", "change", checkoutBase)
 	b, err := domain.ParseWindowsDesignBrief(f.task.Prompt)
@@ -22,7 +26,7 @@ func focusCheckout(t *testing.T, target string) (*checkoutFixture, *WindowsCodex
 	}
 	b.Focus = &domain.WindowsFocus{Version: 1, NonGoals: []string{"other"}, StopWhen: []string{"done"},
 		Supersedes: []string{}, References: []string{}, Read: &domain.WindowsFocusRead{
-			Role: target, Path: "docs/private [测]'试.txt", StartLine: 3, EndLine: 4, SHA256: WorkspaceContentSHA(focusText),
+			Role: target, Path: "docs/private [测]'试.txt", StartLine: 3, EndLine: 3 + strings.Count(text, "\n"), SHA256: WorkspaceContentSHA(text),
 		}}
 	raw, err := json.Marshal(b)
 	if err != nil {
@@ -51,26 +55,30 @@ func focusFrames(command, output string, exit int) string {
 }
 
 func TestWindowsCodexFocusRead(t *testing.T) {
-	_, other := focusCheckout(t, "review")
+	_, other := focusCheckout(t, "review", focusText)
 	if other.role.read != nil || strings.Contains(other.role.localContext, "readCommand") {
 		t.Fatal("read instruction escaped to another role")
 	}
-	f, s := focusCheckout(t, "development")
-	command := "Get-Content -LiteralPath '" + strings.ReplaceAll(filepath.Join(f.c.ServicePath, "docs/private [测]'试.txt"), "'", "''") +
-		"' -Encoding UTF8 | Select-Object -Skip 2 -First 2"
+	f, s := focusCheckout(t, "development", focusText)
+	command := "Get-Content -LiteralPath '" + strings.ReplaceAll(filepath.ToSlash(f.c.ServicePath), "'", "''") +
+		"/docs/private [测]''试.txt' -Encoding UTF8 | Select-Object -Skip 2 -First 2" +
+		" | ConvertTo-Json -AsArray -Compress -EscapeHandling EscapeNonAscii"
 	var refs struct{ ReadCommand string }
 	context := s.role.localContext
 	if json.Unmarshal([]byte(context[strings.LastIndex(context, "\n")+1:]), &refs) != nil || refs.ReadCommand != command ||
 		strings.Contains(context, "第一行") || strings.Contains(strings.Join(s.command.Argv, " "), "private [测]") {
 		t.Fatal("missing exact reference or disclosed content")
 	}
-	valid := focusFrames(command, focusText, 0)
-	const wrapper = `"C:\Program Files\PowerShell\7\pwsh.exe" -NoProfile -Command "`
+	valid := focusFrames(command, focusJSON, 0)
+	wrapped := focusWrapper + command + `"`
 	verify := func(frames, decision string) *windowsTurn {
 		gate := strings.ReplaceAll(roleGateEvents, "pass", decision)
 		return simulateRoleTurn(t, *s.role, frames+gate, roleAnswer("development", ""), 0)
 	}
-	for _, frames := range []string{valid, focusFrames(wrapper+command+"\"", strings.ReplaceAll(focusText, "\n", "\r\n")+"\r\n", 0)} {
+	for _, frames := range []string{
+		valid, focusFrames(wrapped, focusJSON+"\r\n", 0),
+		focusFrames(strings.ReplaceAll(wrapped, `\\`, `\`), focusJSON+"\n", 0),
+	} {
 		turn := verify(frames, "pass")
 		if _, err := turn.result(); err != nil || !turn.role.readVerified {
 			t.Fatal("unrecognized read", err)
@@ -84,16 +92,23 @@ func TestWindowsCodexFocusRead(t *testing.T) {
 		"wrong-path":      strings.ReplaceAll(valid, "试.txt", "试.txt.bak"),
 		"wrong-start":     strings.ReplaceAll(valid, "-Skip 2", "-Skip 1"),
 		"wrong-end":       strings.ReplaceAll(valid, "-First 2", "-First 3"),
-		"extra":           focusFrames(command+" | Write-Output", focusText, 0),
-		"suffix":          focusFrames(wrapper+command+"\"; other", focusText, 0),
-		"failed":          focusFrames(command, focusText, 2),
+		"backslash-path":  focusFrames(focusWrapper+strings.ReplaceAll(command, "/", `\\`)+`"`, focusJSON, 0),
+		"wrong-pipeline":  strings.ReplaceAll(valid, " -AsArray", ""),
+		"extra":           focusFrames(command+" | Write-Output", focusJSON, 0),
+		"suffix":          focusFrames(wrapped+"; other", focusJSON, 0),
+		"failed":          focusFrames(command, focusJSON, 2),
 		"missing":         strings.Replace(valid, "aggregated_output", "other", 1),
-		"invalid-utf8":    strings.Replace(valid, "第一行", "\xff", 1),
+		"invalid-utf8":    strings.Replace(valid, "7b2c", "\xff", 1),
 		"empty":           focusFrames(command, "", 0),
-		"truncated":       focusFrames(command, "private 第一行", 0),
-		"trailing-space":  focusFrames(command, strings.TrimSpace(focusText), 0),
-		"extra-line":      focusFrames(command, focusText+"\n\n", 0),
-		"wrong-value":     focusFrames(command, "private 第一行\n其他行  ", 0),
+		"raw-text":        focusFrames(command, focusText, 0),
+		"non-ascii":       focusFrames(command, `["private 第一行","第二行  "]`, 0),
+		"truncated":       focusFrames(command, focusJSON[:len(focusJSON)-1], 0),
+		"trailing-space":  focusFrames(command, strings.Replace(focusJSON, "  ", "", 1), 0),
+		"extra-line":      focusFrames(command, focusJSON+"\r\n\r\n", 0),
+		"extra-space":     focusFrames(command, focusJSON+" ", 0),
+		"extra-output":    focusFrames(command, focusJSON+"tail", 0),
+		"second-array":    focusFrames(command, focusJSON+focusJSON, 0),
+		"wrong-value":     focusFrames(command, strings.Replace(focusJSON, "4e8c", "4e09", 1), 0),
 	} {
 		if _, err := verify(frames, "pass").result(); err == nil {
 			t.Fatalf("%s passed", name)
@@ -104,23 +119,50 @@ func TestWindowsCodexFocusRead(t *testing.T) {
 			t.Fatal("lost diagnostic", err)
 		}
 	}
-	for _, text := range []string{"  \n  ", "private 第一行"} {
-		s.role.read.SHA256 = WorkspaceContentSHA(text)
-		if _, err := verify(focusFrames(command, text, 0), "pass").result(); !errors.Is(err, errWindowsRead) {
-			t.Fatal("matching digest bypassed nonblank or line count check")
+	for _, tc := range []struct{ output, text string }{
+		{`["  ","\t"]`, "  \n\t"}, {`["one"]`, "one"}, {`["a","b","c"]`, "a\nb\nc"},
+		{`["a",null]`, "a\n"}, {`["a",1]`, "a\n1"}, {`["a",true]`, "a\ntrue"},
+		{`["a\nb","c"]`, "a\nb\nc"}, {`["a","b\rc"]`, "a\nb\rc"},
+	} {
+		s.role.read.SHA256 = WorkspaceContentSHA(tc.text)
+		if _, err := verify(focusFrames(command, tc.output, 0), "pass").result(); !errors.Is(err, errWindowsRead) {
+			t.Fatalf("matching digest bypassed line validation for %s", tc.output)
 		}
 	}
 }
 
+func TestWindowsCodexFocusEmptyLines(t *testing.T) {
+	const text = "\nprivate 中文\t\n\n"
+	_, s := focusCheckout(t, "development", text)
+	command := s.role.readCommand
+	if !strings.Contains(command, "-Skip 2 -First 4 |") {
+		t.Fatal("wrong read range")
+	}
+	frames := focusFrames(command, `["","private \u4e2d\u6587\t","",""]`+"\r\n", 0)
+	turn := simulateRoleTurn(t, *s.role, frames+roleGateEvents, roleAnswer("development", ""), 0)
+	if _, err := turn.result(); err != nil || !turn.role.readVerified {
+		t.Fatal("lost empty lines", err)
+	}
+}
+
 func TestWindowsCodexFocusReceipt(t *testing.T) {
-	_, s := focusCheckout(t, "development")
+	// A 24-byte UTF-8 line arrives as 36 ASCII bytes including CRLF.
+	const text = "private marker 01 中文"
+	const single = `["private marker 01 \u4e2d\u6587"]` + "\r\n"
+	_, s := focusCheckout(t, "development", text)
+	if !strings.Contains(s.role.readCommand, "-Skip 2 -First 1 |") {
+		t.Fatal("wrong single-line read range")
+	}
 	const home = `D:\private\.codex-home-123456`
 	const thread = "11111111-2222-4333-8444-555555555555"
 	warning := "\u05b8" + strings.Repeat("\ufffd", 12) + "\u013f\u00bc \"" + home + `\tmp\Packages\sandbox.{` + thread +
 		`}\AC\Temp\` + "\" " + strings.Repeat("\ufffd", 5) + "\u06a3" + strings.Repeat("\ufffd", 12) + "\u013c\ufffd\ufffd\u0421\ufffd\r\n"
-	command := `"C:\Program Files\PowerShell\7\pwsh.exe" -NoProfile -Command "` + s.role.readCommand + "\""
-	output := warning + strings.ReplaceAll(focusText, "\n", "\r\n") + "\r\n"
-	for _, body := range []string{output, strings.Replace(output, "123456", "654321", 1), "", "private unrelated"} {
+	command := focusWrapper + s.role.readCommand + `"`
+	output := warning + single
+	for _, body := range []string{
+		output, strings.Replace(output, "123456", "654321", 1), warning + output,
+		warning + `"private marker 01 \u4e2d\u6587"`, "", "private unrelated",
+	} {
 		var attrs map[string]any
 		turn := newWindowsTurn("", "", func(e domain.TelemetryEvent) {
 			if e.Name == "codex.command" {
@@ -139,9 +181,9 @@ func TestWindowsCodexFocusReceipt(t *testing.T) {
 			t.Fatal("lost command result or identity")
 		}
 		if body == output {
-			if !role.readVerified || attrs["readBytes"] != len(focusText) || attrs["readSHA256"] != role.read.SHA256 ||
-				attrs["readPathSHA256"] != WorkspaceContentSHA(role.read.Path) || attrs["readStartLine"] != 3 || attrs["readEndLine"] != 4 {
-				t.Fatal("missing normalized read proof")
+			if !role.readVerified || attrs["readBytes"] != len(text) || attrs["readSHA256"] != WorkspaceContentSHA(text) ||
+				attrs["readPathSHA256"] != WorkspaceContentSHA(role.read.Path) || attrs["readStartLine"] != 3 || attrs["readEndLine"] != 3 {
+				t.Fatal("missing decoded read proof")
 			}
 		} else if role.readVerified || attrs["readSHA256"] != nil {
 			t.Fatal("uncertified body became read proof")
@@ -155,9 +197,9 @@ func TestWindowsCodexFocusReceipt(t *testing.T) {
 
 func TestWindowsCodexFocusFinish(t *testing.T) {
 	for _, read := range []bool{false, true} {
-		f, s := focusCheckout(t, "development")
+		f, s := focusCheckout(t, "development", focusText)
 		if read {
-			turn := simulateRoleTurn(t, *s.role, focusFrames(s.role.readCommand, focusText, 0)+roleGateEvents, roleAnswer("development", ""), 0)
+			turn := simulateRoleTurn(t, *s.role, focusFrames(s.role.readCommand, focusJSON, 0)+roleGateEvents, roleAnswer("development", ""), 0)
 			s.role = turn.role
 		}
 		f.status = " M " + checkoutFile + "\x00"

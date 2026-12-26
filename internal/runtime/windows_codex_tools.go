@@ -1,8 +1,10 @@
 package runtime
 
 import (
+	"encoding/json"
 	"slices"
 	"strings"
+	"unicode"
 
 	"agentflow/internal/domain"
 )
@@ -51,15 +53,46 @@ func (t *windowsTurn) verifyRead(command, output string, attrs map[string]any) {
 	if body, ok := t.stripTempWarning(command, output); ok {
 		output = body
 	}
-	text := normalizedMaterial(output)
-	if strings.TrimSpace(text) == "" || strings.ContainsRune(text, '\r') ||
-		strings.Count(text, "\n") != r.read.EndLine-r.read.StartLine || WorkspaceContentSHA(text) != r.read.SHA256 {
+	text, ok := windowsReadText(output, r.read.EndLine-r.read.StartLine+1)
+	if !ok || WorkspaceContentSHA(text) != r.read.SHA256 {
 		return
 	}
 	r.readVerified = true
 	attrs["readPathSHA256"] = WorkspaceContentSHA(r.read.Path)
 	attrs["readStartLine"], attrs["readEndLine"] = r.read.StartLine, r.read.EndLine
 	attrs["readBytes"], attrs["readSHA256"] = len(text), r.read.SHA256
+}
+
+// Only the shell's line terminator is optional. Each element represents
+// exactly one selected line. Decode into pointers to distinguish null from "".
+func windowsReadText(output string, count int) (string, bool) {
+	if line, ok := strings.CutSuffix(output, "\n"); ok {
+		output = strings.TrimSuffix(line, "\r")
+	}
+	if strings.TrimSpace(output) != output {
+		return "", false
+	}
+	for _, c := range output {
+		if c < ' ' || c > unicode.MaxASCII {
+			return "", false
+		}
+	}
+	var lines []*string
+	if json.Unmarshal([]byte(output), &lines) != nil || len(lines) != count {
+		return "", false
+	}
+	var b strings.Builder
+	for i, line := range lines {
+		if line == nil || strings.ContainsAny(*line, "\r\n") {
+			return "", false
+		}
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString(*line)
+	}
+	text := b.String()
+	return text, strings.TrimSpace(text) != ""
 }
 
 type windowsPatchChange struct{ Path, Kind string }

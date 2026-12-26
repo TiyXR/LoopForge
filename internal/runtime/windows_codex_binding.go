@@ -63,8 +63,11 @@ func (s *WindowsCodex) bindRole(task domain.RunnerTask, r *windowsRoleTurn) erro
 	}
 	if f := brief.Focus; f != nil && f.Read != nil && f.Read.Role == r.Key {
 		r.read = f.Read
-		path := filepath.Join(c.ServicePath, filepath.FromSlash(r.read.Path))
-		r.readCommand = fmt.Sprintf("Get-Content -LiteralPath '%s' -Encoding UTF8 | Select-Object -Skip %d -First %d",
+		// Slashes survive CLI quoting. ASCII JSON preserves UTF-8 lines across
+		// PowerShell's console code page, including a final empty line.
+		path := filepath.ToSlash(filepath.Join(c.ServicePath, filepath.FromSlash(r.read.Path)))
+		r.readCommand = fmt.Sprintf("Get-Content -LiteralPath '%s' -Encoding UTF8 | Select-Object -Skip %d -First %d"+
+			" | ConvertTo-Json -AsArray -Compress -EscapeHandling EscapeNonAscii",
 			strings.ReplaceAll(path, "'", "''"), r.read.StartLine-1, r.read.EndLine-r.read.StartLine+1)
 		references["readCommand"] = r.readCommand
 	}
