@@ -52,7 +52,7 @@ test('a shared read-only workflow offers to copy into the selected project in th
   assert.equal(copy.hidden, true);
 });
 
-test('draft configuration locates its gate and the AI drawer fits the workflow and restores the viewport', async t => {
+test('draft configuration locates its gate and the AI drawer fits the workflow and restores the viewport', {timeout:15000}, async t => {
   const app = await loadApp();
   t.after(app.close);
   app.router.post('/api/runs/preflight', call => ({
@@ -79,8 +79,20 @@ test('draft configuration locates its gate and the AI drawer fits the workflow a
   assert.equal(app.router.calls.some(call => call.method === 'PUT' && call.path === '/api/workflows'), false);
   const gate = app.document.querySelector('[data-check-node="gate"]');
   assert.match(gate.closest('.flow-check-item').textContent, /上游连接Plan.*确认后继续Deliver/s);
+  // The inspector reveals the node after its transition. Wait for that
+  // operation to finish before setting an independent viewport to restore.
+  const revealed = app.evaluate(`new Promise(resolve => {
+    const reveal = flowViewport.reveal;
+    flowViewport.reveal = id => {
+      reveal(id);
+      if (id === 'gate') {
+        flowViewport.reveal = reveal;
+        resolve();
+      }
+    };
+  })`);
   gate.click();
-  await settle(6);
+  await revealed;
   assert.equal(app.evaluate('state.selectedNode'), 'gate');
   assert.ok(app.evaluate('flowViewport.zoom >= .7'));
   assert.match(app.document.querySelector('#properties .flow-gate-connections').textContent, /Plan.*Deliver/s);

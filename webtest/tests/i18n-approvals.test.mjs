@@ -199,7 +199,7 @@ test('sending a run back prompts and toasts in English, with the step name as ty
   await new Promise(r => setTimeout(r, 50));
   const last = [...app.document.querySelectorAll('.toast-item-msg')].pop();
   assert.ok(last, 'no toast after rejecting');
-  assert.equal(last.textContent, 'Sent back to “开发实现”. Rerunning downstream');
+  assert.equal(last.textContent, 'Sent back to “开发实现”. Work resumes when a slot is available.');
   assert.ok(last.hasAttribute('data-i18n-data'), 'toast message must not be re-translated piecewise');
   const call = app.router.calls.find(c => c.path === '/api/runs/run-gate/reject');
   assert.equal(call?.body?.targetId, 'implement');

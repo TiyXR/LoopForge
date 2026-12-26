@@ -11,7 +11,7 @@
 #
 # 可选参数：
 #   --name <名称>          机器显示名（默认主机名）
-#   --concurrency <N>      平台机器或旧服务端的备用任务并发数（默认 1）。个人机器跟随「最多同时运行」
+#   --concurrency <N>      平台机器或旧服务端的备用任务并发数（默认 5）。个人机器跟随「最多同时运行」
 #   --workspace <目录>     工作区根目录（绝对路径，默认 ~/.agentflow-runner/workspace）
 #   --bin-dir <目录>       二进制安装目录（默认 ~/.local/bin）
 #   --from <文件>          使用本地已编译的 agentflow-runner 二进制
@@ -51,7 +51,7 @@ while [[ $# -gt 0 ]]; do
     --server) SERVER="${2:-}"; shift 2 ;;
     --token) TOKEN="${2:-}"; shift 2 ;;
     --name) NAME="${2:-}"; shift 2 ;;
-    --concurrency) CONCURRENCY="${2:-1}"; shift 2 ;;
+    --concurrency) CONCURRENCY="${2:-5}"; shift 2 ;;
     --workspace)
       if [[ "${2:-}" != /* || "${2:-}" == *[[:cntrl:]]* ]]; then
         echo "[bind-cli] 错误: --workspace 需要执行机器上的绝对路径" >&2

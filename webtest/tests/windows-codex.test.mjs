@@ -695,6 +695,31 @@ test('focus cancellation is bound to the active revision and only requests a sto
   assert.equal(get('[data-cancel-run]').disabled,true);
 });
 
+test('the owner can remove a queued run after a draft edit with the exact run revision',async t=>{
+  const {app,get}=await setupRoles(t);
+  const {windowsFocus}=focusedRun(app);
+  const view={...windowsFocus,current:false,currentRevision:0,retryTargets:[]};
+  const queued={status:'queued',windowsFocus:view};
+  const button=()=>get('[data-cancel-run]');
+  focusedRun(app,{...queued,windowsFocus:{...view,revision:11}});
+  assert.equal(button().disabled,true);
+  app.evaluate('state.currentUser={id:2}');
+  focusedRun(app,queued);
+  assert.equal(button().disabled,true);
+  app.evaluate('state.currentUser={id:1}');
+  const run=focusedRun(app,queued);
+  const path='/api/runs/role-run';
+  app.router.post(path+'/cancel',{ok:true});
+  app.router.get(path,{...run,revision:13,status:'cancelled',windowsFocus:{...view,revision:13}});
+  assert.equal(button().disabled,false);
+  assert.equal(app.evaluate('windowsFocusFresh(state.activeRun)'),false);
+  button().click();
+  get('#confirmOkBtn').click();
+  await settle(6);
+  assert.deepEqual(app.router.calls.filter(c=>c.path===path+'/cancel').map(c=>c.body),[{expected:{revision:12}}]);
+  assert.equal(button(),null);
+});
+
 test('a pending reset does not inherit the previous attempt evidence until history is selected',async t=>{
   const {app,get,set}=await setupRoles(t);
   const {nodes}=renderRoleFailure(app,4);

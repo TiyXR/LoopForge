@@ -19,6 +19,14 @@ function windowsFocusFresh(run){
   const view=run.windowsFocus;
   return !!view&&view.revision===run.revision&&view.current===true&&view.currentRevision===windowsFocusBrief(run)?.revision;
 }
+// Cancellation stops this exact run even if a new workflow draft exists.
+// Reactivation still requires the current published brief.
+function windowsFocusCanCancel(run){
+  const owner=run?.executionContext?.windowsCodex?.ownerUserId;
+  return !!owner&&owner===state.currentUser?.id&&!run.cancelRequested&&
+    Number.isInteger(run.revision)&&run.windowsFocus?.revision===run.revision&&
+    (run.status==='queued'||windowsFocusFresh(run));
+}
 function windowsFocusBlocked(run){
   const view=run.windowsFocus,owner=run.executionContext.windowsCodex.ownerUserId;
   if(!windowsFocusBrief(run))return lfT('缺少本次简报，请机主核对发布版本。','Brief missing. Ask the owner to check the published version.');
@@ -166,7 +174,7 @@ function windowsFocusHTML(run,selectedAttempt){
 function paintWindowsFocus(host,run){
   if(!windowsFocusRun(run))return;
   const cancel=host.querySelector('[data-cancel-run]');
-  if(cancel)cancel.disabled=focusCancelPending.has(run.id)||!windowsFocusFresh(run)||run.cancelRequested||run.executionContext.windowsCodex.ownerUserId!==state.currentUser?.id;
+  if(cancel)cancel.disabled=focusCancelPending.has(run.id)||!windowsFocusCanCancel(run);
   let panel=host.querySelector('[data-windows-focus]');
   if(!panel){
     panel=document.createElement('section');
@@ -268,7 +276,7 @@ function promptWindowsCorrection(run,target,options){
 const focusCancelPending=new Set();
 async function cancelWindowsFocus(run,button){
   const {id,revision}=run;
-  if(button.disabled||focusCancelPending.has(id)||!windowsFocusFresh(run))return;
+  if(button.disabled||focusCancelPending.has(id)||!windowsFocusCanCancel(run))return;
   focusCancelPending.add(id);
   button.disabled=true;
   try{
@@ -278,8 +286,7 @@ async function cancelWindowsFocus(run,button){
       danger:true,confirmText:lfT('请求取消','Request cancellation')
     });
     if(!confirmed||state.selectedRun!==id)return;
-    if(button.isConnected&&state.activeRun?.revision===revision&&windowsFocusFresh(state.activeRun)&&
-       state.activeRun.executionContext.windowsCodex.ownerUserId===state.currentUser?.id){
+    if(button.isConnected&&state.activeRun?.id===id&&state.activeRun.revision===revision&&windowsFocusCanCancel(state.activeRun)){
       try{
         await api(`/api/runs/${encodeURIComponent(id)}/cancel`,{method:'POST',body:JSON.stringify({expected:{revision}})});
       }catch(error){if(state.selectedRun===id)toast(error.message,'err')}
