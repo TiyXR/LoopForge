@@ -861,12 +861,26 @@ func (r *RunnersRepo) ClaimRunnerTask(runnerID string, providers []string, now t
 
 // StartRunnerTask moves a leased task into running.
 func (r *RunnersRepo) StartRunnerTask(id, runnerID string, now time.Time) error {
+	// Only replay the transaction MySQL rolled back, never the runner request.
+	attempt := -1
+	return RetryDeadlock(func() error { return r.startRunnerTask(id, runnerID, now, &attempt) })
+}
+
+func (r *RunnersRepo) startRunnerTask(id, runnerID string, now time.Time, attempt *int) error {
 	var refused bool
 	err := r.DB.Transaction(func(tx *gorm.DB) error {
-		row, ok := r.takeRunnerTaskForLease(tx, id, runnerID)
+		row, err := r.takeRunnerTaskForLease(tx, id, runnerID)
+		if err != nil {
+			return err
+		}
+		// Between transactions the same runner may claim a new attempt.
+		if *attempt >= 0 && *attempt != row.Attempt {
+			return ErrRunnerTaskLeaseLost
+		}
+		*attempt = row.Attempt
 		// Preparing the sandbox may take longer than a cancellation. Keep
 		// the lease for completion, but do not authorize a late launch.
-		if !ok || row.DesiredState == domain.RunnerTaskDesiredCancel {
+		if row.DesiredState == domain.RunnerTaskDesiredCancel {
 			return ErrRunnerTaskLeaseLost
 		}
 		task, generation := decodeRunnerTask(row)
@@ -884,6 +898,9 @@ func (r *RunnersRepo) StartRunnerTask(id, runnerID string, now time.Time) error 
 				return err
 			}
 			if err := r.checkWindowsLease(tx, runner, task, generation, now); err != nil {
+				if isMySQLDeadlock(err) {
+					return err
+				}
 				refused = true
 				return failQueuedTask(tx, task, err, now)
 			}
@@ -905,14 +922,15 @@ func (r *RunnersRepo) StartRunnerTask(id, runnerID string, now time.Time) error 
 }
 
 // takeRunnerTaskForLease loads a task that must currently be leased by runnerID.
-func (r *RunnersRepo) takeRunnerTaskForLease(tx *gorm.DB, id, runnerID string) (runnerTaskRow, bool) {
+func (r *RunnersRepo) takeRunnerTaskForLease(tx *gorm.DB, id, runnerID string) (runnerTaskRow, error) {
 	var row runnerTaskRow
-	if err := r.locking(tx).
+	err := r.locking(tx).
 		Where("id = ? AND lease_owner = ? AND status IN ?", id, runnerID, []string{domain.RunnerTaskLeased, domain.RunnerTaskRunning}).
-		Take(&row).Error; err != nil {
-		return runnerTaskRow{}, false
+		Take(&row).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		err = ErrRunnerTaskLeaseLost
 	}
-	return row, true
+	return row, err
 }
 
 // RenewRunnerTaskLease extends the lease and returns the desired state so a
@@ -920,9 +938,9 @@ func (r *RunnersRepo) takeRunnerTaskForLease(tx *gorm.DB, id, runnerID string) (
 func (r *RunnersRepo) RenewRunnerTaskLease(id, runnerID string, ttl time.Duration, now time.Time) (string, error) {
 	var desired string
 	err := r.DB.Transaction(func(tx *gorm.DB) error {
-		row, ok := r.takeRunnerTaskForLease(tx, id, runnerID)
-		if !ok {
-			return ErrRunnerTaskLeaseLost
+		row, err := r.takeRunnerTaskForLease(tx, id, runnerID)
+		if err != nil {
+			return err
 		}
 		// A delayed heartbeat cannot revive an unstarted Windows lease while
 		// waiting for the periodic expiry scan. Running jobs keep their
@@ -949,9 +967,9 @@ func (r *RunnersRepo) CompleteRunnerTask(id, runnerID, status string, exitCode *
 		return fmt.Errorf("invalid final task status %q", status)
 	}
 	return r.DB.Transaction(func(tx *gorm.DB) error {
-		row, ok := r.takeRunnerTaskForLease(tx, id, runnerID)
-		if !ok {
-			return ErrRunnerTaskLeaseLost
+		row, err := r.takeRunnerTaskForLease(tx, id, runnerID)
+		if err != nil {
+			return err
 		}
 		task := runnerTaskFromRow(row)
 		task.Status = status
@@ -1037,14 +1055,52 @@ func (r *RunnersRepo) CancelRunnerTask(id string, now time.Time) error {
 // back to QUEUED; exhausted tasks fail. Returns the recovered tasks for
 // observability.
 func (r *RunnersRepo) ExpireRunnerTasks(now time.Time) ([]domain.RunnerTask, error) {
-	const queuedOfflineGrace = 2 * time.Minute
 	var recovered []domain.RunnerTask
-	err := r.DB.Transaction(func(tx *gorm.DB) error {
-		var rows []runnerTaskRow
-		if err := r.locking(tx).
-			Where("status IN ? AND lease_until IS NOT NULL AND lease_until < ?", []string{domain.RunnerTaskLeased, domain.RunnerTaskRunning}, now).
-			Find(&rows).Error; err != nil {
-			return err
+	err := RetryDeadlock(func() error {
+		var err error
+		recovered, err = r.expireRunnerTasks(now)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return recovered, nil
+}
+
+func (r *RunnersRepo) expireRunnerTasks(now time.Time) ([]domain.RunnerTask, error) {
+	const queuedOfflineGrace = 2 * time.Minute
+	// A locking scan of the lease index can wait for a primary key held by
+	// StartRunnerTask, which needs the index to change status. Discover IDs
+	// without locks or a transaction snapshot, then recheck under each PK.
+	const eligible = "((status IN ? AND lease_until < ?) OR (status = ? AND runner_id <> '' AND updated_at < ?))"
+	args := []any{[]string{domain.RunnerTaskLeased, domain.RunnerTaskRunning}, now, domain.RunnerTaskQueued, now.Add(-queuedOfflineGrace)}
+	var ids []string
+	// Leave online backlogs alone. Check offline machines again after taking
+	// the task locks in case they reconnected during discovery.
+	online := r.DB.Model(&runnerRow{}).Select("id").Where("status = ?", domain.RunnerStatusOnline)
+	err := r.DB.Model(&runnerTaskRow{}).Where(eligible, args...).
+		Where("(status <> ? OR runner_id NOT IN (?))", domain.RunnerTaskQueued, online).
+		Order("id").Pluck("id", &ids).Error
+	if err != nil || len(ids) == 0 {
+		return nil, err
+	}
+	var recovered []domain.RunnerTask
+	err = r.DB.Transaction(func(tx *gorm.DB) error {
+		var rows, queuedRows []runnerTaskRow
+		for _, id := range ids {
+			var row runnerTaskRow
+			err := r.locking(tx).Where("id = ?", id).Where(eligible, args...).Take(&row).Error
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			if row.Status == domain.RunnerTaskQueued {
+				queuedRows = append(queuedRows, row)
+			} else {
+				rows = append(rows, row)
+			}
 		}
 		for _, row := range rows {
 			task := runnerTaskFromRow(row)
@@ -1074,13 +1130,6 @@ func (r *RunnersRepo) ExpireRunnerTasks(now time.Time) ([]domain.RunnerTask, err
 		}
 		// Fail queued non-cleanup tasks whose assigned runner is offline/missing
 		// past the grace period so awaitRunnerTask does not hang forever with no logs.
-		var queuedRows []runnerTaskRow
-		cutoff := now.Add(-queuedOfflineGrace)
-		if err := r.locking(tx).
-			Where("status = ? AND runner_id <> '' AND updated_at < ?", domain.RunnerTaskQueued, cutoff).
-			Find(&queuedRows).Error; err != nil {
-			return err
-		}
 		if len(queuedRows) > 0 {
 			runnerIDs := make([]string, 0, len(queuedRows))
 			seen := map[string]bool{}

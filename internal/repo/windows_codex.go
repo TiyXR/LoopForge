@@ -59,8 +59,11 @@ func (r *RunnersRepo) checkWindowsLease(tx *gorm.DB, runner domain.Runner, task 
 // while the model was running. Check the same attempt and current catalog.
 func (r *RunnersRepo) CheckWindowsCommit(id, runnerID string) error {
 	return r.DB.Transaction(func(tx *gorm.DB) error {
-		row, ok := r.takeRunnerTaskForLease(tx, id, runnerID)
-		if !ok || row.Status != domain.RunnerTaskRunning || row.DesiredState != "" {
+		row, err := r.takeRunnerTaskForLease(tx, id, runnerID)
+		if err != nil {
+			return err
+		}
+		if row.Status != domain.RunnerTaskRunning || row.DesiredState != "" {
 			return ErrRunnerTaskLeaseLost
 		}
 		task, generation := decodeRunnerTask(row)

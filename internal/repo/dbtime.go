@@ -63,6 +63,11 @@ func retryBotDeadlock(transaction func() error) error {
 	return RetryDeadlock(transaction)
 }
 
+func isMySQLDeadlock(err error) bool {
+	var sqlErr *mysqldriver.MySQLError
+	return errors.As(err, &sqlErr) && sqlErr.Number == 1213
+}
+
 // RetryDeadlock reruns a write that MySQL rolled back as a deadlock victim
 // (error 1213), up to six attempts with 5–160ms backoff. Other errors return
 // immediately.
@@ -70,8 +75,7 @@ func RetryDeadlock(transaction func() error) error {
 	var err error
 	for attempt := 0; attempt < 6; attempt++ {
 		err = transaction()
-		var sqlErr *mysqldriver.MySQLError
-		if !errors.As(err, &sqlErr) || sqlErr.Number != 1213 || attempt == 5 {
+		if err == nil || !isMySQLDeadlock(err) || attempt == 5 {
 			return err
 		}
 		time.Sleep(time.Duration(1<<attempt) * 5 * time.Millisecond)
