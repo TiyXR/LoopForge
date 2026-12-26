@@ -39,8 +39,12 @@ function fixture({host='127.0.0.1',initial=run()}={}){
       assert.equal(url.pathname,'/api/runs/tracked/wait');
       const duration=Number(headers['X-LoopForge-Wait-Ms']);
       assert.ok(duration>=5000&&duration<=300000);
-      const elected=state.elect?.(now,duration)||'leader';
-      return new Response(null,{status:204,headers:{'X-LoopForge-Run-Observer':elected}});
+      const claim=headers['X-LoopForge-Wait-Claim'];
+      const backoff=Number(headers['X-LoopForge-Backoff-Ms']||0);
+      if(claim&&state.loseReceipt)throw new Error('No coordinator');
+      const elected=state.elect?.(now,duration,claim,backoff)||(claim?'recorded':'leader');
+      return new Response(null,{status:204,headers:{'X-LoopForge-Run-Observer':elected,
+        'X-LoopForge-Wait-Claim':'1'}});
     }
     if(url.pathname.endsWith('/stream')){
       assert.equal(headers['X-LoopForge-Watch'],'1');
@@ -192,7 +196,7 @@ test('stream rejection shares the actual Retry-After header across a late tab an
   f.state.run=run(24,'failed');
   await f.tick(1);
   assert.deepEqual(f.checks(),[90000]);
-  assert.equal(f.calls.at(-2).path,'/api/runs/tracked/stream');
+  assert.equal(f.calls.filter(c=>c.method==='GET').at(-2).path,'/api/runs/tracked/stream');
   assert.equal(late.messages.at(-2).run.status,'failed');
   assert.equal(late.messages.at(-1).stop,'done');
   assert.equal(f.timers.size,0);
@@ -448,10 +452,72 @@ test('unavailable SSE still permits an authoritative read after the initial dela
   assert.equal(f.timers.size,0);
 });
 
+for(const limited of [false,true]){
+  test('staggered browsers respect the next shared deadline, limited='+limited,async()=>{
+    const a=fixture(),b=fixture();
+    let until=0,held=false;
+    a.state.elect=b.state.elect=(now,delay,claim,backoff)=>{
+      if(claim){
+        assert.ok(held);
+        held=false;
+        until=Math.max(until,now+backoff);
+        return 'recorded';
+      }
+      if(held||now<until)return 'follower';
+      held=true;
+      until=now+delay;
+      return 'leader';
+    };
+    const first=a.attach();
+    await flush();
+    a.streams[0].end();
+    await flush();
+    await b.tick(1000);
+    const second=b.attach();
+    await flush();
+    a.state.streamFailure=b.state.streamFailure=()=>new Response('',{status:503});
+    if(limited)a.state.statusFailure=()=>new Response('',{status:429,headers:{'Retry-After':'420'}});
+    await a.tick(8000);
+    await b.tick(7000);
+    b.streams[0].end();
+    await flush();
+    await a.tick(5000);
+    await b.tick(5000);
+    const expected=limited?425000:15000;
+    assert.equal(held,false);
+    assert.equal(until,expected);
+    assert.deepEqual(a.checks(),[0,5000]);
+    assert.deepEqual(b.checks(),[1000]);
+    assert.equal(second.messages.at(-1).stop,'manual');
+    a.state.statusFailure=null;
+    await a.tick(expected-13001);
+    assert.deepEqual(a.checks(),[0,5000]);
+    await a.tick(1);
+    assert.deepEqual(a.checks(),[0,5000,expected]);
+    assert.equal(until,expected+20000);
+    first.detach();
+    assert.equal(a.timers.size+b.timers.size,0);
+  });
+}
+
+test('losing the recovery receipt stops automatic reads',async()=>{
+  const f=fixture(),a=f.attach();
+  await flush();
+  f.state.loseReceipt=true;
+  f.streams[0].end();
+  await flush();
+  await f.tick(5000);
+  assert.equal(a.messages.at(-1).stop,'manual');
+  await f.tick(600000);
+  assert.deepEqual(f.checks(),[0,5000]);
+  assert.equal(f.timers.size,0);
+});
+
 test('independent browsers losing successive leader streams do not both poll',async()=>{
   const a=fixture(),b=fixture();
   let until=0;
-  a.state.elect=b.state.elect=(now,delay)=>{
+  a.state.elect=b.state.elect=(now,delay,claim,backoff)=>{
+    if(claim){until=Math.max(until,now+backoff);return 'recorded'}
     if(now<until)return 'follower';
     until=now+delay;
     return 'leader';
@@ -477,7 +543,8 @@ for(const first of [true,false]){
   test('a progress update respects the previous slot before shortening the delay, cold='+first,async()=>{
     const f=fixture();
     let next=0;
-    f.state.elect=(now,delay)=>{
+    f.state.elect=(now,delay,claim,backoff)=>{
+      if(claim){next=Math.max(next,now+backoff);return 'recorded'}
       if(now<next)return 'follower';
       next=now+delay;
       return 'leader';

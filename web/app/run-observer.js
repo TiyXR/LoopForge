@@ -1,5 +1,5 @@
-// This script also runs as a same-origin SharedWorker. Only GETs and the
-// platform's two independent stream cursors live here. Commands stay in the UI.
+// This script also runs as a same-origin SharedWorker. Only GETs, HEAD
+// coordination and stream cursors live here. Commands stay in the UI.
 const runObserverSource=typeof document==='undefined'?null:document.currentScript?.src||'/app/run-observer.js';
 
 // Both LoopForge streams emit blank-line delimited UTF-8 frames. Fetch exposes
@@ -140,7 +140,7 @@ function observeRun({id,lang,known={id},minimum=0,pause},notify,shared){
     logsAfter=logs.cursor;
     return {telemetryDelta:telemetry.items,logDelta:run.executionContext?.windowsCodex?[]:logs.items};
   }
-  async function accept(run,payload){
+  async function accept(run,payload,record){
     const terminal=runWatchFinished(run);
     // No live subscription or extra status request survives a confirmed end.
     // If history is unavailable, keep that result and disclose the gap.
@@ -155,12 +155,17 @@ function observeRun({id,lang,known={id},minimum=0,pause},notify,shared){
     current=observedRunKey(run);
     floor=Math.max(floor,runWaitFloor(run));
     if(changed)delay=floor;
+    else if(record)delay=Math.min(300000,Math.max(delay,floor)*2);
+    if(record){
+      await record(0,terminal);
+      if(closed)return;
+    }
     latest=payload?{...run,windowsFocus:latest?.windowsFocus}:run;
     notify({run:latest,authority:!payload,...delta});
     if(terminal)stop('done');
     return changed;
   }
-  async function verify(){
+  async function verify(record){
     const run=await get(base);
     const matches=matchesObservedRun(current,run);
     // A newer attempt cannot resolve this watch. Leave the last verified
@@ -170,7 +175,7 @@ function observeRun({id,lang,known={id},minimum=0,pause},notify,shared){
     if(!matches||watermark&&!(run.revision>=watermark)||
        advanced.some(([key,attempt])=>run.nodes?.[key]?.attempt!==attempt+1))throw new Error('Unrelated or stale run');
     advanced=[];
-    return accept(run);
+    return accept(run,null,record);
   }
   function schedule(since,until){
     clearTimeout(retryTimer);
@@ -201,33 +206,47 @@ function observeRun({id,lang,known={id},minimum=0,pause},notify,shared){
     const since=Date.now();
     schedule(since,since+(error.retry||0));
   }
+  async function recover(){
+    const duration=Math.min(300000,Math.max(floor,delay));
+    const coordinate=extra=>fetch(base+'/wait',{method:'HEAD',signal:connection.signal,cache:'no-store',redirect:'error',
+      headers:{...headers,'X-LoopForge-Wait-Ms':String(duration),...extra}});
+    let claim;
+    try{
+      const slot=await coordinate();
+      if(closed)return;
+      if(!slot.ok)throw Object.assign(new Error('Observer unavailable'),{
+        status:slot.status,retry:runRetryDelay(slot.headers.get('Retry-After'))});
+      claim=slot.headers.get('X-LoopForge-Wait-Claim');
+      if(!claim||slot.headers.get('X-LoopForge-Run-Observer')!=='leader')return stop('manual');
+      await verify(record);
+    }catch(error){
+      delay=Math.min(300000,Math.max(delay,floor)*2);
+      if(claim&&!closed)await record(error.retry||0);
+      throw error;
+    }
+    // Only the holder can replace the in-flight reservation. HEAD sends
+    // timing to the coordinator, never a retry of a rate-limited detail GET.
+    async function record(retry,terminal=false){
+      const wait=Math.max(duration,delay,floor,retry);
+      try{
+        const receipt=await coordinate({'X-LoopForge-Wait-Claim':claim,'X-LoopForge-Backoff-Ms':String(wait)});
+        if(!receipt.ok||receipt.headers.get('X-LoopForge-Run-Observer')!=='recorded')throw new Error('Unconfirmed recovery');
+        windowEnd=Date.now()+wait;
+      }catch{
+        if(!terminal)stop('manual');
+      }
+    }
+  }
   async function check(){
     if(closed)return;
     connection=new AbortController();
     guard();
     try{
-      // The stream leader may already be offline when a second browser
-      // subscribes. Ask the same platform for the recovery window without
-      // reading the task. Only one browser proceeds to the detail endpoint.
-      const duration=Math.min(300000,Math.max(floor,delay));
-      const slot=await fetch(base+'/wait',{method:'HEAD',signal:connection.signal,cache:'no-store',redirect:'error',
-        headers:{...headers,'X-LoopForge-Wait-Ms':String(duration)}});
+      await recover();
       if(closed)return;
-      if(!slot.ok)throw Object.assign(new Error('Observer unavailable'),{
-        status:slot.status,retry:runRetryDelay(slot.headers.get('Retry-After'))});
-      if(slot.headers.get('X-LoopForge-Run-Observer')!=='leader')return stop('manual');
-      // Progress can shorten the next delay, but it cannot shorten the
-      // slot already granted by the platform. Count from the response.
-      windowEnd=Date.now()+duration;
-      const changed=await verify();
-      if(closed)return;
-      if(!changed)delay=Math.min(300000,Math.max(delay,floor)*2);
       disconnect();
       void subscribe(false);
-    }catch(error){
-      delay=Math.min(300000,Math.max(delay,floor)*2);
-      retry(error);
-    }
+    }catch(error){retry(error)}
   }
   async function subscribe(initial,resuming=false){
     connection=new AbortController();
@@ -235,7 +254,10 @@ function observeRun({id,lang,known={id},minimum=0,pause},notify,shared){
     try{
       const response=await get(`${base}/stream?after=${after}&logsAfter=${logsAfter}`,true);
       connected=true;
-      if(initial)await verify();
+      if(initial){
+        if(resuming)await recover();
+        else await verify();
+      }
       if(closed)return;
       let received=false;
       guard();

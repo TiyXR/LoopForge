@@ -136,25 +136,50 @@ func TestWindowsFocusStaggeredBrowserRecovery(t *testing.T) {
 		h := &streamHandlers{}
 		g := gin.New()
 		g.HEAD("/api/runs/:id/wait", h.runObserverWindow)
-		check := func(id, delay, want string, code int) {
+		check := func(id, delay, want string, code int, receipt ...string) string {
 			t.Helper()
 			r := httptest.NewRequest(http.MethodHead, "/api/runs/"+id+"/wait", nil)
 			r.Header.Set("X-LoopForge-Wait-Ms", delay)
+			if len(receipt) == 2 {
+				r.Header.Set("X-LoopForge-Wait-Claim", receipt[0])
+				r.Header.Set("X-LoopForge-Backoff-Ms", receipt[1])
+			}
 			w := httptest.NewRecorder()
 			g.ServeHTTP(w, r)
 			if w.Code != code || w.Body.Len() != 0 || w.Header().Get("X-LoopForge-Run-Observer") != want {
 				t.Fatalf("observer: %d %v", w.Code, w.Header())
 			}
+			return w.Header().Get("X-LoopForge-Wait-Claim")
 		}
 		check("a", "4999", "", 400)
-		check("a", "5000", "leader", 204)
+		first := check("a", "5000", "leader", 204)
+		if first == "" {
+			t.Fatal("missing claim")
+		}
 		time.Sleep(time.Second)
 		check("a", "5000", "follower", 204)
-		check("b", "60000", "leader", 204)
+		build := check("b", "60000", "leader", 204)
+		check("b", "60000", "recorded", 204, build, "5000")
 		time.Sleep(4 * time.Second)
 		synctest.Wait()
-		check("a", "5000", "leader", 204)
+		// A slow read is still outstanding after the original five seconds.
+		check("a", "5000", "follower", 204)
+		check("a", "5000", "recorded", 204, first, "10000")
+		time.Sleep(8 * time.Second)
+		check("a", "5000", "follower", 204)
+		time.Sleep(2 * time.Second)
+		second := check("a", "5000", "leader", 204)
+		check("a", "5000", "", 409, first, "5000")
+		check("a", "5000", "recorded", 204, second, "420000")
 		check("b", "60000", "follower", 204)
+		time.Sleep(420*time.Second - time.Millisecond)
+		check("a", "5000", "follower", 204)
+		time.Sleep(time.Millisecond)
+		check("a", "5000", "leader", 204)
+		check("a", "5000", "follower", 204)
+		time.Sleep(6 * time.Hour)
+		synctest.Wait()
+		check("a", "5000", "leader", 204)
 	})
 }
 
