@@ -9,7 +9,7 @@ const runner = {
   id: 'runner-mac', name: 'mac-mini', ownerUserId: 1, status: 'online', os: 'darwin', arch: 'arm64',
   runnerVersion: '0.9.0', runLimit: 10, lastSeenAt: new Date().toISOString(), canUseInProject: true,
   allowPrivilegedSandbox: false, sharedProjectIds: ['p1'],
-  load: { runningRuns: 1, occupiedRuns: 2, queuedRuns: 1 },
+  load: { runningRuns: 1, occupiedRuns: 1, queuedRuns: 1 },
   runtimes: [
     { provider: 'codex', status: 'online', authMode: 'local', version: '1.0' },
     { provider: 'opencode', status: 'online', authMode: 'personal', version: '0.5' },
@@ -17,7 +17,7 @@ const runner = {
 };
 const offline = { ...runner, id: 'runner-old', name: 'old-box', status: 'offline', runnerVersion: '0.1.0', runtimes: [], sharedProjectIds: [] };
 const shared = { ...runner, id: 'runner-team', name: 'team-box', ownerUserId: 2, runtimes: [runner.runtimes[0]] };
-const platformRunner = { name: '平台执行机器（云端）', status: 'online', runLimit: 10, canEditLimit: true, allowPrivilegedSandbox: true, load: { runningRuns: 0, occupiedRuns: 1 } };
+const platformRunner = { name: '平台执行机器（云端）', status: 'online', runLimit: 5, canEditLimit: true, allowPrivilegedSandbox: true, load: { runningRuns: 0, occupiedRuns: 0 } };
 
 async function runnersPage(lang, defaults) {
   const app = await loadApp({ lang });
@@ -77,8 +77,9 @@ test('English 执行机器 page renders whole English phrases, not mixed fragmen
   assert.deepEqual([...limit.childNodes].filter(n => n.nodeType === 3).map(n => n.nodeValue), ['Max concurrent', 'runs']);
   assert.equal(limit.querySelector('input').placeholder, 'Unlimited');
   assert.match(document.querySelector('#runnersList .runner-run-limit .runner-tip').dataset.tip, /same limit for concurrent local tasks/);
-  assert.match(document.querySelector('.runner-platform-card .runner-tip').dataset.tip, /^Defaults to 10, shared by every project on the platform\. .*Enter 0 or leave blank for no limit\.$/);
-  assert.equal(document.querySelector('.runner-platform-card .runner-load').textContent, 'Running 0 · Occupied 1 / 10');
+  assert.match(document.querySelector('.runner-platform-card .runner-tip').dataset.tip, /^Defaults to 5, shared by every project on the platform\. .*Retained workspaces use no slots.*rejoin the queue.*Enter 0 or leave blank for no limit\.$/);
+  assert.equal(document.querySelector('.runner-platform-card .runner-load').textContent, 'Running 0 / 5');
+  assert.equal(document.querySelector('#runnersList .runner-load').textContent, 'Running 1 / 10 · Queued 1');
   assert.equal(document.querySelector('.runner-platform-card .runner-card-name b').textContent, 'Platform runner (cloud)');
   assert.equal(document.querySelector('#runnerPoolStatus').textContent, 'Personal default · mac-mini');
   assert.equal(app.evaluate(`runnerConcurrencyLabel({runLimit:1})`), 'Up to 1 concurrent run');
@@ -162,7 +163,7 @@ test('Chinese 执行机器 page keeps its Chinese copy', async (t) => {
   assert.equal(document.documentElement.dataset.lang, 'zh');
   const limit = document.querySelector('.runner-platform-card .runner-run-limit label');
   assert.deepEqual([...limit.childNodes].filter(n => n.nodeType === 3).map(n => n.nodeValue), ['最多同时运行', '条']);
-  assert.equal(document.querySelector('.runner-platform-card .runner-load').textContent, '运行中 0 · 已占 1 / 10');
+  assert.equal(document.querySelector('.runner-platform-card .runner-load').textContent, '运行中 0 / 5');
   assert.equal(document.querySelector('#runnerPoolStatus').textContent, '个人默认 · mac-mini');
   assert.match(document.querySelector('#runnersList').textContent, /还没有机器|mac-mini/);
   assert.equal(app.evaluate(`runnerConcurrencyLabel({runLimit:3})`), '最多同时运行 3 条');

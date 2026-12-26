@@ -178,8 +178,16 @@ async function main() {
   assert.deepEqual(machinePaths,['/api/runners?projectId=group%2Fone']);
   assert.equal(machine.state.runners[0].id,'m','detail metadata does not replace the settings list');
   assert.match(machine.runExecutionChipHTML(auto),/自动分配 · 等待可用机器/);
-  assert.match(machine.queuedRunCalloutHTML(auto),/兼容且有空余名额.*空闲 1 小时后归档并释放名额/);
-  assert.match(machine.queuedRunCalloutHTML({status:'queued'}),/平台所有项目共用名额，默认 10 条/);
+  assert.match(machine.queuedRunCalloutHTML(auto),/兼容且有空余名额.*保留工作区不占名额.*重新排队/);
+  assert.match(machine.queuedRunCalloutHTML({status:'queued'}),/平台所有项目共用名额，默认 5 条/);
+  assert.match(machine.queuedRunCalloutHTML({status:'queued',concurrencyExempt:true}),/机主可调整上限.*重新排队/);
+  machine.lfT=(_,en)=>en;
+  for(const queued of [auto,{status:'queued'},{status:'queued',concurrencyExempt:true}]){
+    const hint=machine.queuedRunCalloutHTML(queued);
+    assert.doesNotMatch(hint,/[㐀-鿿]/);
+    assert.match(hint,/Retained workspaces use no slots.*rejoin the queue/);
+  }
+  machine.lfT=zh=>zh;
   auto.status='running';
   auto.executionContext.executionMode='cloud';
   assert.match(machine.runExecutionChipHTML(auto),/自动分配 · 平台服务端执行/);
@@ -190,12 +198,13 @@ async function main() {
   auto.concurrencyExempt=true;
   assert.match(machine.runExecutionChipHTML(auto),/自动分配 · 自托管 Runner · Team machine/);
 
-  const limitUI=load({escapeHTML:s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))},['platformRunnerLabel','runnerRunLimitHTML']);
+  const limitUI=load({state:{currentUser:{id:9}},escapeHTML:s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))},['platformRunnerLabel','runnerCanEditLimit','runnerRunLimitHTML']);
   assert.equal(limitUI.runnerRunLimitHTML({id:'cloud',ownerUserId:0}),'','platform machines have no per-machine limit');
   const unlimited=limitUI.runnerRunLimitHTML({id:'m',name:'mac',ownerUserId:9});
   assert.match(unlimited,/placeholder="不限" value=""/);
-  assert.match(unlimited,/class="runner-tip" tabindex="0"[^>]*data-tip="[^"]*默认 10 条[^"]*共享项目共用机器名额/,'run limit rules stay in a focusable tip');
-  assert.match(unlimited,/失败、暂停、待确认.*空闲 1 小时.*回收工作区，释放名额。继续或重试时自动恢复工作区/);
+  assert.match(unlimited,/class="runner-tip" tabindex="0"[^>]*data-tip="[^"]*默认 5 条[^"]*共享项目共用机器名额/,'run limit rules stay in a focusable tip');
+  assert.match(unlimited,/只计算运行中的顶层 LOOP.*保留工作区不占名额.*重新排队.*调低上限不会中断运行/);
+  assert.equal(limitUI.runnerRunLimitHTML({id:'shared',ownerUserId:8,runLimit:5}),'');
   assert.match(limitUI.runnerRunLimitHTML({id:'m',ownerUserId:9,runLimit:10}),/value="10"/);
   assert.equal(limitUI.runnerRunLimitHTML({name:'Platform',runLimit:10,canEditLimit:false},true),'');
   assert.match(limitUI.runnerRunLimitHTML({name:'Platform',runLimit:10,canEditLimit:true},true),/data-platform-run-limit/);
@@ -203,14 +212,14 @@ async function main() {
   assert.doesNotMatch(limitUI.runnerRunLimitHTML({id:'"><img src=x onerror=alert(1)>',ownerUserId:9}),/<img/,'runner id is escaped');
 
   const saves=[],notes=[];let refreshed=0,rendered=0;
-  const saver={state:{runners:[{id:'m',ownerUserId:9}]},api:async(path,opts)=>{saves.push([path,opts.method,JSON.parse(opts.body)]);return{id:'m',ownerUserId:9,runLimit:JSON.parse(opts.body).runLimit}},toast:m=>notes.push(m),refreshRunners:()=>refreshed++,renderRunnersView:()=>rendered++};
-  load(saver,['saveRunnerRunLimit']);
+  const saver={state:{currentUser:{id:9},runners:[{id:'m',ownerUserId:9}]},runnerLimitPending:new Map(),api:async(path,opts)=>{saves.push([path,opts.method,JSON.parse(opts.body)]);return{id:'m',ownerUserId:9,runLimit:JSON.parse(opts.body).runLimit}},toast:m=>notes.push(m),refreshRunners:()=>refreshed++,renderRunnersView:()=>rendered++};
+  load(saver,['runnerCanEditLimit','saveRunnerRunLimit']);
   await saver.saveRunnerRunLimit('m','250');
   await saver.saveRunnerRunLimit('m','  ');
   assert.deepEqual(saves,[['/api/runners/m/run-limit','PUT',{runLimit:250}],['/api/runners/m/run-limit','PUT',{runLimit:0}]]);
   assert.equal(saver.state.runners[0].runLimit,0);assert.match(notes[0],/250 条/);assert.match(notes[1],/不限/);
-  for (const bad of ['0.5','-2',String(Number.MAX_SAFE_INTEGER+1),'abc']) await saver.saveRunnerRunLimit('m',bad);
-  assert.equal(saves.length,2,'invalid values are not sent');assert.equal(refreshed,6);
+  for (const bad of ['0.5','-2',String(Number.MAX_SAFE_INTEGER+1),'abc','2e2',NaN]) await saver.saveRunnerRunLimit('m',bad);
+  assert.equal(saves.length,2,'invalid values are not sent');assert.equal(refreshed,2);assert.equal(rendered,8);
 
   let issueRunStatus = 'queued';
   const nodes = load({issueExecution:() => ({run:{status:issueRunStatus,nodes:{old:{status:'failed'}}}})}, ['normalizeRunStatus','currentRunNode']);

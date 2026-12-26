@@ -12,9 +12,10 @@ const HAN = /[㐀-鿿]/;
 // English mode (Runs, Projects, Sandboxes, Knowledge, AI schedules, Assistant,
 // Access keys, Approvals and Requirements).
 const COPY = [
-  '平台所有项目共用执行名额，默认 10 条顶层 LOOP，平台管理员可在「执行机器」调整。个人和共享机器按各自上限计数。',
+  '平台所有项目共用执行名额，默认 5 条顶层 LOOP，平台管理员可在「执行机器」调整。个人和共享机器的上限由机主设置。',
+  '平台默认同时运行 5 条顶层 LOOP。保留工作区不占名额。可在「执行机器」调整上限。',
   '超出名额后按排队顺序启动。开启自动分配的 LOOP 等待兼容的执行机器，子 LOOP 共用父流程名额。',
-  '失败、暂停、待确认的 LOOP 默认空闲 1 小时后自动归档工作区并释放名额，继续或重试时自动恢复。已开始的 LOOP 取消后，工作区清理完成即释放名额。',
+  '只计算运行中的顶层 LOOP。失败、暂停或等待确认后，保留工作区不占名额。继续或重试时重新排队，调低上限不会中断运行。',
   '暂无进行中的运行',
   '换个关键词，或到需求列表查看对应需求的执行结果。',
   '项目是需求、仓库、团队和默认 LOOP 的统一边界。点击项目进入详情配置。',
@@ -73,7 +74,7 @@ test('English mode translates copy split by inline markup as one sentence', asyn
   const { window } = dom;
   const { document } = window;
   document.body.innerHTML = `
-    <div id="tip"><b>平台所有项目共用执行名额</b>，默认 10 条顶层 LOOP，平台管理员可在「执行机器」调整。个人和共享机器按各自上限计数。</div>
+    <div id="tip"><b>平台所有项目共用执行名额</b>，默认 5 条顶层 LOOP，平台管理员可在「执行机器」调整。个人和共享机器的上限由机主设置。</div>
     <p id="split">打开后 AI 助手会更主动地把事情交给角色或 LOOP。<strong><em>派角色不需要确认</em></strong>；<span>走 LOOP 在「请求批准」下先征求同意，「帮我批准」下由 AI 审查直接裁决，「完全权限」下直接启动。</span></p>
     <div id="data" class="issue-title-cell"><b>UI 走查：parse_amount 应拒绝 "1.2.3" 这类非法金额。</b></div>`;
   const tip = document.getElementById('tip');
@@ -89,6 +90,7 @@ test('English mode translates copy split by inline markup as one sentence', asyn
   assert.ok(!/[㐀-鿿]/.test(split.textContent), `split still Chinese: ${split.textContent}`);
   assert.equal(tip.querySelector('b'), limit);
   assert.equal(limit.textContent, 'Execution slots are shared by all projects');
+  assert.match(tip.textContent, /default is 5 top-level LOOPs.*Owners set limits/);
   assert.equal(split.querySelector('strong > em'), emphasis);
   assert.equal(emphasis.textContent, 'Assigning a role needs no confirmation');
   assert.match(split.textContent, /more eagerly\. Assigning a role needs no confirmation; for LOOPs/);

@@ -223,6 +223,84 @@ test('Windows run detail shows evidence and the blocker without recovery actions
 
 const rolesMachine = { ...runner, runnerVersion: '0.13.12',
   runtimes: [{ ...runner.runtimes[0], capabilities: ['windows_codex_loop_v2'] }] };
+const parallelMachine = { ...runner, runnerVersion: '0.13.13', runLimit: 5,
+  runtimes: [{ ...runner.runtimes[0], capabilities: ['windows_codex_loop_v3'] }] };
+
+test('only a v3 owner can edit Windows concurrency, including before probing or while offline', async t => {
+  const { app, get } = await setup(t, parallelMachine);
+  const machines = [
+    { ...runner, id: 'v1' }, { ...rolesMachine, id: 'v2' }, { ...parallelMachine, id: 'shared', ownerUserId: 2 },
+    { ...parallelMachine, id: 'offline', status: 'offline', runtimes: [] },
+    { ...parallelMachine, id: 'fresh', runtimes: [{ provider: 'codex', status: 'offline', authMode: 'local' }] },
+  ];
+  app.evaluate(`state.runners=${JSON.stringify(machines)};renderRunnersView()`);
+  assert.deepEqual([...app.document.querySelectorAll('[data-runner-run-limit]')].map(el => el.dataset.runnerRunLimit), ['offline', 'fresh']);
+  const labels = [...app.document.querySelectorAll('.runner-limit-label')].map(el => el.textContent);
+  assert.equal(labels.filter(label => /最多同时运行 1 条.*升级至 Runner 0\.13\.13/.test(label)).length, 2);
+  assert.ok(labels.includes('最多同时运行 5 条'));
+  assert.equal(get('[data-runner-run-limit="offline"]').value, '5');
+  assert.match(get('#runnersList').textContent, /尚不可执行/);
+  for (const id of ['v1','v2','shared']) await app.evaluate(`saveRunnerRunLimit('${id}','9')`);
+  assert.equal(app.router.calls.filter(c => c.path.endsWith('/run-limit')).length, 0);
+});
+
+test('v3 edits survive a late refresh and one pending save, then restore server values on failure', async t => {
+  const machine = { ...parallelMachine, load: { runningRuns: 2, occupiedRuns: 2, queuedRuns: 1 } };
+  const { app, get, set } = await setup(t, machine);
+  const endpoint = '/api/runners/windows/run-limit', list = '/api/runners?projectId=one';
+  const input = '[data-runner-run-limit="windows"]';
+  const saves = () => app.router.calls.filter(c => c.path === endpoint && c.method === 'PUT').map(c => c.body.runLimit);
+  app.router.get('/api/runners/default?projectId=one', {});
+  app.evaluate(`state.runnerBindCode={code:'fixture',expiresAt:'2099-01-01T00:00:00Z'}`);
+  await app.evaluate('refreshRunners()');
+  assert.equal(get(input).value, '5');
+  assert.equal(get('#runnersList .runner-load').textContent, '运行中 2 / 5 · 排队 1');
+  const refresh = Promise.withResolvers(), save = Promise.withResolvers();
+  app.router.get(list, () => refresh.promise);
+  const loading = app.evaluate('refreshRunners(true)');
+  get(input).focus();
+  set(input, '1');
+  refresh.resolve([machine]);
+  await loading;
+  assert.equal(get(input).value, '1');
+  assert.equal(app.document.activeElement, get(input));
+  app.router.get(list, () => [machine]);
+  app.router.put(endpoint, () => save.promise);
+  set(input, '1', 'change');
+  app.evaluate('renderRunnersView()');
+  assert.equal(get(input).disabled, true);
+  assert.equal(get(input).value, '1');
+  set(input, '8', 'change');
+  assert.deepEqual(saves(), [1]);
+  machine.runLimit = 1;
+  save.resolve(machine);
+  await settle(5);
+  assert.equal(get(input).disabled, false);
+  assert.equal(get(input).value, '1');
+  assert.equal(get('#runnersList .runner-load').textContent, '运行中 2 / 1 · 排队 1');
+  set(input, '0.5', 'change');
+  assert.deepEqual(saves(), [1]);
+  assert.equal(get(input).value, '1');
+  app.router.put(endpoint, ({ body }) => {
+    machine.runLimit = body.runLimit;
+    return machine;
+  });
+  for (const value of ['0', '4', '']) {
+    set(input, value, 'change');
+    await settle(5);
+    assert.equal(get(input).value, value === '4' ? '4' : '');
+  }
+  assert.deepEqual(saves(), [1,0,4,0]);
+  app.router.put(endpoint, { status: 409, body: { error: 'binding changed' } });
+  machine.runLimit = 3;
+  set(input, '9', 'change');
+  await settle(5);
+  assert.equal(get(input).value, '3');
+  assert.equal(get(input).disabled, false);
+  assert.match(get('#toastContainer').textContent, /并发上限保存失败.*binding changed/);
+  assert.deepEqual(saves(), [1,0,4,0,9]);
+});
+
 const roles = ['requirements', 'design', 'development', 'review', 'test'].map((key, i) => ({
   key, nodeId: `step-${i}`, agentId: `private-${key}`, agentVersion: i + 4,
 }));
@@ -232,8 +310,8 @@ const published = { ...selection, runnerVersion: rolesMachine.runnerVersion, nod
   baselineSha: 'e'.repeat(40), model: 'gpt-6.3-astra', effort: 'high' };
 delete published.materialPath;
 
-async function setupRoles(t) {
-  const fixture = await setup(t, rolesMachine);
+async function setupRoles(t, machine = rolesMachine) {
+  const fixture = await setup(t, machine);
   fixture.app.evaluate(`
     state.data.projects[0].defaultRepositoryId='other';
     state.data.repositories=[{id:'other',projectId:'one',name:'Project default'}];
@@ -287,9 +365,11 @@ test('a Windows role keeps its imported schema verbatim and supports a multi-ste
   assert.ok(get('#flowExecutionRunner option[value="windows"]'));
 });
 
-test('Windows roles omit the default repository and submit one reviewed choice without free input', async t => {
-  const { app, get } = await setupRoles(t);
-  app.router.post('/api/runs/preflight', { workflowId: 'flow-1', target: 'runner', windowsCodex: published, repositories: [] });
+for (const machine of [rolesMachine, parallelMachine]) test(`Windows ${machine.runnerVersion} roles omit the default repository and submit one reviewed choice without free input`, async t => {
+  const { app, get } = await setupRoles(t, machine);
+  assert.equal(app.evaluate(`flowAllowsWindows(state.workflow.nodes[0],${JSON.stringify(machine)})`), true);
+  const choice = { ...published, runnerVersion: machine.runnerVersion };
+  app.router.post('/api/runs/preflight', { workflowId: 'flow-1', target: 'runner', windowsCodex: choice, repositories: [] });
   app.router.post('/api/runs', { status: 409, body: { error: 'binding changed' } });
   app.evaluate("openRunModal('flow-1',{projectId:'one'})");
   await settle(5);
@@ -313,7 +393,7 @@ test('Windows roles omit the default repository and submit one reviewed choice w
   await settle(5);
   const posts = app.router.calls.filter(c => c.path === '/api/runs' && c.method === 'POST');
   assert.equal(posts.length, 1);
-  assert.deepEqual(posts[0].body, { projectId: 'one', workflowId: 'flow-1', windowsCodex: published });
+  assert.deepEqual(posts[0].body, { projectId: 'one', workflowId: 'flow-1', windowsCodex: choice });
   assert.equal(start.disabled, true);
   assert.equal(get('#windowsConfirmSelection').disabled, true);
 });

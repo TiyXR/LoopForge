@@ -89,7 +89,7 @@ function windowsMaterialEntryHTML(s){
 }
 function windowsCodexSelectionCurrent(s){
   if(!s.ownerUserId||s.ownerUserId!==state.currentUser?.id||s.workflowId!==$('#runWorkflowChoice').value||s.projectId!==state.runModalProjectId)return false;
-  if(s.roleSetSHA256)return s.runnerVersion==='0.13.12'&&s.roles?.length===5&&(!s.requirementId||s.roles.every(role=>role.agentVersion===2)&&s.requirementRevision>0)&&s.repositoryId&&s.taskBranch&&s.service&&s.baselineSha&&
+  if(s.roleSetSHA256)return windowsCodexSupportsRoles(s.runnerVersion)&&s.roles?.length===5&&(!s.requirementId||s.roles.every(role=>role.agentVersion===2)&&s.requirementRevision>0)&&s.repositoryId&&s.taskBranch&&s.service&&s.baselineSha&&
     !s.materialPath&&!s.materialSHA256&&/^[a-f0-9]{64}$/.test(s.roleSetSHA256);
   return !$('#runRepositoryChoice').value&&!!s.materialPath&&!!s.materialSHA256&&s.materialSHA256===$('#windowsMaterialSHA256')?.value.trim().toLowerCase();
 }
@@ -171,6 +171,7 @@ const runnerAuthChanges=new Map();
 const runnerMaintenancePending=new Set();
 const runnerWorkspaceRootPending=new Set();
 const runnerRenamePending=new Set();
+const runnerLimitPending=new Map();
 const runnerPrivilegedSandboxPending=new Map();
 let runnerRuntimeMenu=null,runnerRuntimeTrigger=null;
 async function refreshRunners(silent){
@@ -211,35 +212,57 @@ function runnerConcurrencyLabel(runner){
   const limit=Number(runner?.runLimit)||0;
   return limit>0?lfT(`最多同时运行 ${limit} 条`,`Up to ${limit} concurrent ${limit===1?'run':'runs'}`):lfT('不限同时运行数','No concurrency limit');
 }
+function runnerCanEditLimit(runner,platform=false){
+  if(platform)return !!runner?.canEditLimit;
+  return runner?.ownerUserId>0&&runner.ownerUserId===state.currentUser?.id&&
+    (runner.os!=='windows'||windowsCodexCapability(runner.runnerVersion)==='windows_codex_loop_v3');
+}
 function runnerRunLimitHTML(runner,platform=false){
-  if(platform?!runner.canEditLimit:!(Number(runner?.ownerUserId)>0))return '';
+  if(!runnerCanEditLimit(runner,platform))return '';
   const limit=Number(runner?.runLimit)||0;
   const scope=platform
-    ?lfT('默认 10 条，平台所有项目共用此名额。按顶层 LOOP 计数。','Defaults to 10, shared by every project on the platform. Counts top-level LOOPs. ')
-    :lfT('新绑定机器默认 10 条。按顶层 LOOP 计数，共享项目共用机器名额。Runner 0.13.7 及以上版本的本机任务并发数也遵循此上限。','Defaults to 10 top-level LOOPs across all shared projects. Runner 0.13.7 and later use the same limit for concurrent local tasks. ');
-  const tip=scope+lfT('超出名额后排队。失败、暂停、待确认的 LOOP 默认空闲 1 小时后自动归档并回收工作区，释放名额。继续或重试时自动恢复工作区。输入 0 或留空表示不限。','Runs over the limit queue. Failed, paused and awaiting-confirmation LOOPs default to a 1-hour idle limit before archiving and freeing their slots. Continuing or retrying restores the workspace. Enter 0 or leave blank for no limit.');
+    ?lfT('默认 5 条，平台所有项目共用此名额。','Defaults to 5, shared by every project on the platform. ')
+    :lfT('新绑定机器默认 5 条，共享项目共用机器名额。Runner 0.13.7 及以上版本的本机任务并发数也遵循此上限。','New runners default to 5 across all shared projects. Runner 0.13.7 and later use the same limit for concurrent local tasks. ');
+  const tip=scope+lfT('只计算运行中的顶层 LOOP。保留工作区不占名额，继续或重试需重新排队。调低上限不会中断运行。输入 0 或留空表示不限。','Only running top-level LOOPs count. Retained workspaces use no slots. Resumes and retries rejoin the queue. Lowering the limit does not interrupt active runs. Enter 0 or leave blank for no limit.');
   const id=platform?'runLimit-platform-runner':`runLimit-${escapeHTML(runner.id)}`;
   const control=platform?'data-platform-run-limit':`data-runner-run-limit="${escapeHTML(runner.id)}"`;
   return `<div class="runner-run-limit"><label for="${id}">${lfT('最多同时运行','Max concurrent')}<input id="${id}" type="number" inputmode="numeric" min="0" step="1" placeholder="${lfT('不限','Unlimited')}" value="${limit>0?limit:''}" ${control} data-i18n-data aria-label="${escapeHTML(platform?platformRunnerLabel():runner.name||runner.id)} ${lfT('最多同时运行条数','max concurrent runs')}">${lfT('条','runs')}</label><span class="runner-tip" tabindex="0" role="note" aria-label="${tip}" data-tip="${tip}">?</span></div>`;
 }
 async function saveRunnerRunLimit(runnerId,raw,platform=false){
-  const text=String(raw??'').trim();
-  const value=text===''?0:Number(text);
-  if(!Number.isSafeInteger(value)||value<0){toast(lfT('请输入非负整数，0 或留空表示不限','Enter a non-negative integer; 0 or blank means no limit'));refreshRunners(true);return}
+  const key=platform?'platform':runnerId;
+  if(runnerLimitPending.has(key))return;
+  const current=platform?state.platformRunner:state.runners?.find(r=>r.id===runnerId);
+  if(!runnerCanEditLimit(current,platform)){renderRunnersView();return}
+  const text=String(raw??'').trim(),value=Number(text);
+  if(!/^\d*$/.test(text)||!Number.isSafeInteger(value)){
+    toast(lfT('请输入非负整数，0 或留空表示不限','Enter a non-negative integer. Use 0 or leave blank for no limit.'),'err');
+    renderRunnersView();
+    return;
+  }
+  runnerLimitPending.set(key,value);
   try{
     const target=platform?'platform':encodeURIComponent(runnerId);
     const projectId=platform?currentProject()?.id||'':'';
     const query=projectId?`?projectId=${encodeURIComponent(projectId)}`:'';
     const runner=await api(`/api/runners/${target}/run-limit${query}`,{method:'PUT',body:JSON.stringify({runLimit:value})});
+    if(!Number.isSafeInteger(runner?.runLimit)||runner.runLimit<0||(!platform&&runner.id!==runnerId)){
+      throw new Error(lfT('未收到有效的执行机器配置。','The runner returned an invalid configuration.'));
+    }
     if(platform){
       if(state.runnerProjectId===projectId)state.platformRunner=runner;
     }else{
       const i=(state.runners||[]).findIndex(r=>r.id===runnerId);
-      if(i>=0&&runner?.id)state.runners[i]={...state.runners[i],...runner};
+      if(i>=0)state.runners[i]={...state.runners[i],...runner};
     }
-    toast(value>0?lfT(`已设置：最多同时运行 ${value} 条`,`Saved: up to ${value} concurrent ${value===1?'run':'runs'}`):lfT('已设为不限','Set to unlimited'),'ok');renderRunnersView();
+    const saved=runner.runLimit;
+    toast(saved>0?lfT(`已设置：最多同时运行 ${saved} 条`,`Saved: up to ${saved} concurrent ${saved===1?'run':'runs'}`):lfT('已设为不限','Set to unlimited'),'ok');
+  }catch(err){
+    toast(lfT('并发上限保存失败。','Could not save the concurrency limit. ')+err.message,'err');
+  }finally{
+    runnerLimitPending.delete(key);
+    renderRunnersView();
     void refreshRunners(true);
-  }catch(err){toast(err.message);refreshRunners(true)}
+  }
 }
 function runnerPrivilegedSandboxHTML(runner,canEdit,platform=false){
   const allowed=runner.allowPrivilegedSandbox;
@@ -280,8 +303,8 @@ function runnerLoadHTML(runner){
   const parts=[];
   const limit=Number(runner.runLimit)||0;
   if(runner.load){
-    parts.push(`${lfT('运行中','Running')} ${Number(runner.load.runningRuns)||0}`);
-    parts.push(limit>0?`${lfT('已占','Occupied')} ${Number(runner.load.occupiedRuns)||0} / ${limit}`:lfT('不限','Unlimited'));
+    const running=Number(runner.load.runningRuns)||0;
+    parts.push(`${lfT('运行中','Running')} ${running} / ${limit>0?limit:lfT('不限','Unlimited')}`);
     if(runner.load.queuedRuns>0)parts.push(`${lfT('排队','Queued')} ${Number(runner.load.queuedRuns)}`);
   }
   if(runner.cloudPool)parts.push(lfT(`云端池 ${Number(runner.cloudPoolOnline)||0} 台在线`,`Cloud pool: ${Number(runner.cloudPoolOnline)||0} online`));
@@ -336,7 +359,12 @@ function windowsCodexOwner(r){
 function windowsCodexCapability(version){
   if(version==='0.13.10')return 'windows_codex_loop_v1';
   if(version==='0.13.12')return 'windows_codex_loop_v2';
+  if(version==='0.13.13')return 'windows_codex_loop_v3';
   return '';
+}
+function windowsCodexSupportsRoles(version){
+  const capability=windowsCodexCapability(version);
+  return capability==='windows_codex_loop_v2'||capability==='windows_codex_loop_v3';
 }
 function canProbeWindowsCodex(r){
   const rt=r?.runtimes?.[0],capability=windowsCodexCapability(r?.runnerVersion);
@@ -355,7 +383,7 @@ async function workflowUsesWindowsRoles(workflow,projectId){
   if(!projectId||!runnerId||nodes.length<2||!nodes.every(n=>n.executionRunnerId===runnerId))return false;
   const cached=state.runnerProjectId===projectId&&state.runners?.find(r=>r.id===runnerId);
   const machine=cached||(await api(`/api/runners?projectId=${encodeURIComponent(projectId)}`,{silent:true}))?.find(r=>r.id===runnerId);
-  return machine?.os==='windows'&&machine.runnerVersion==='0.13.12';
+  return machine?.os==='windows'&&windowsCodexSupportsRoles(machine.runnerVersion);
 }
 async function probeWindowsCodex(runner){
   if(!canProbeWindowsCodex(runner))return;
@@ -380,7 +408,7 @@ function runnerRuntimeHTML(runner,runtime,shared){
     const busy=runnerRuntimeTests.has(runner.id+'|codex');
     const ready=owner&&!busy&&windowsCodexReady(runner);
     const status=!ready?lfT('已发现，尚不可执行','Detected, execution unavailable'):
-      runner.runnerVersion==='0.13.12'?lfT('本机登录 · 支持多角色','Local login · multi-role workflows'):
+      windowsCodexSupportsRoles(runner.runnerVersion)?lfT('本机登录 · 支持多角色','Local login · multi-role workflows'):
       lfT('本机登录 · 仅限单次只读','Local login · one read-only run');
     const canProbe=canProbeWindowsCodex(runner);
     return `<div class="runner-runtime-row windows-codex-runtime ${ready?'':'off'}">
@@ -539,6 +567,13 @@ function platformRunnerCardHTML(runner,isDefault,canSetDefault){
 }
 function renderRunnersView(){
   const list=$('#runnersList');if(!list)return;
+  // A refresh started before focus can finish while an owner is typing.
+  const active=document.activeElement;
+  if(active?.matches('[data-runner-run-limit]:enabled,[data-platform-run-limit]:enabled')&&state.runnerProjectId===(currentProject()?.id||'')){
+    const platform=active.hasAttribute('data-platform-run-limit');
+    const runner=platform?state.platformRunner:state.runners?.find(r=>r.id===active.dataset.runnerRunLimit);
+    if(runnerCanEditLimit(runner,platform))return;
+  }
   const origin=location.origin.replaceAll("'", "'\"'\"'");
   const installerURL=`${origin}/runners/install.sh`;
   const bindInstallURL=$('#bindInstallURL'),bindServerURL=$('#bindServerURL');
@@ -663,8 +698,10 @@ function renderRunnersView(){
     const checking=runnerMaintenancePending.has(r.id);
     const name=escapeHTML(r.name||r.id);
     const rename=shared?'':`<button class="runner-card-rename" type="button" data-runner-rename="${escapeHTML(r.id)}" data-i18n-data title="${lfT('重命名','Rename')}" aria-label="${escapeHTML(lfT(`重命名 ${r.name||r.id}`,`Rename ${r.name||r.id}`))}" aria-haspopup="dialog">${huiIcon('edit')}</button>`;
+    const upgrade=!shared&&r.os==='windows'&&!runnerCanEditLimit(r)
+      ?lfT(' · 升级至 Runner 0.13.13 可调整',' · Upgrade to Runner 0.13.13 to edit'):'';
     const settingsItems=[
-      shared||r.os==='windows'?`<span class="runner-limit-label">${runnerConcurrencyLabel(r)}</span>`:runnerRunLimitHTML(r),
+      runnerRunLimitHTML(r)||`<span class="runner-limit-label">${runnerConcurrencyLabel(r)}${upgrade}</span>`,
       r.os==='windows'?'':runnerPrivilegedSandboxHTML(r,!shared)
     ].filter(Boolean).join('');
     const toolButtons=[
@@ -734,7 +771,16 @@ function renderRunnersView(){
   });
   for(const scope of [platformHost,list]){
     scope?.querySelectorAll('[data-runner-run-limit],[data-platform-run-limit]').forEach(input=>{
-      input.onchange=()=>saveRunnerRunLimit(input.dataset.runnerRunLimit,input.value,input.hasAttribute('data-platform-run-limit'));
+      const platform=input.hasAttribute('data-platform-run-limit'),runnerId=input.dataset.runnerRunLimit;
+      const pending=runnerLimitPending.get(platform?'platform':runnerId);
+      if(pending!==undefined){input.disabled=true;input.value=pending||''}
+      input.onchange=()=>{
+        if(input.disabled)return;
+        // Incomplete numbers can expose an empty value. Only a deliberate blank means unlimited.
+        const raw=input.validity.valid?input.value:NaN;
+        input.disabled=true;
+        return saveRunnerRunLimit(runnerId,raw,platform);
+      };
       input.onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();input.blur()}};
     });
     scope?.querySelectorAll('[data-runner-privileged-sandbox]').forEach(input=>{

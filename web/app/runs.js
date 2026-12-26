@@ -4316,10 +4316,11 @@ function runExecutionChipHTML(r){
 }
 function queuedRunCalloutHTML(r){
   const ec=r.executionContext||{};
-  let queue='平台所有项目共用名额，默认 10 条，平台管理员可调整。';
-  if(ec.executionPool==='project-auto'&&!ec.executionMode)queue='系统会选择兼容且有空余名额的执行机器。';
-  else if(r.concurrencyExempt)queue='此机器的所有共享项目共用本机名额。';
-  return `<div class="approval-callout queued-run-callout"><b>排队中，获得运行名额后自动启动</b><p>${queue}失败、暂停、待确认的 LOOP 默认空闲 1 小时后归档并释放名额。排队期间可以取消运行。</p></div>`;
+  let queue=lfT('平台所有项目共用名额，默认 5 条，平台管理员可调整。','All projects share 5 platform slots by default. Platform admins can change the limit. ');
+  if(ec.executionPool==='project-auto'&&!ec.executionMode)queue=lfT('系统会选择兼容且有空余名额的执行机器。','The system selects a compatible runner with a free slot. ');
+  else if(r.concurrencyExempt)queue=lfT('共享这台机器的项目共用本机名额，机主可调整上限。','Projects sharing this runner share its slots. The owner can change the limit. ');
+  const help=lfT('保留工作区不占名额，继续或重试时重新排队。排队期间可以取消运行。','Retained workspaces use no slots. Resumes and retries rejoin the queue. You can cancel while queued.');
+  return `<div class="approval-callout queued-run-callout"><b>${lfT('排队中，获得运行名额后自动启动','Queued. Starts automatically when a slot is free.')}</b><p>${queue}${help}</p></div>`;
 }
 async function deleteRun(id){
   if(!id)return;

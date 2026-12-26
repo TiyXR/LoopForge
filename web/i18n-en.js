@@ -1333,10 +1333,10 @@ Object.assign(window.LF_I18N_EN, {
 // Access keys, Approvals and Requirements pages.
 Object.assign(window.LF_I18N_EN, {
   "并发规则": "Concurrency rules",
-  "平台所有项目共用执行名额，默认 10 条顶层 LOOP，平台管理员可在「执行机器」调整。个人和共享机器按各自上限计数。": "Execution slots are shared by all projects: 10 top-level LOOPs by default; platform admins can adjust this in Runners. Personal and shared runners count against their own limits.",
+  "平台所有项目共用执行名额，默认 5 条顶层 LOOP，平台管理员可在「执行机器」调整。个人和共享机器的上限由机主设置。": "Execution slots are shared by all projects. The default is 5 top-level LOOPs. Platform admins can change this in Runners. Owners set limits for personal and shared runners.",
   "超出名额后按排队顺序启动。开启自动分配的 LOOP 等待兼容的执行机器，子 LOOP 共用父流程名额。": "Runs beyond the limit start in queue order. LOOPs with auto-assignment wait for a compatible runner, and sub-LOOPs share the parent run's slot.",
-  "失败、暂停、待确认的 LOOP 默认空闲 1 小时后自动归档工作区并释放名额，继续或重试时自动恢复。已开始的 LOOP 取消后，工作区清理完成即释放名额。": "A failed, paused or pending-confirmation LOOP archives its workspace and frees its slot after 1 hour idle by default, and restores it on resume or retry. A cancelled LOOP frees its slot once workspace cleanup finishes.",
-  "平台执行机器默认同时运行 10 条顶层 LOOP，所有项目共用，平台管理员可调整。": "Platform runners run 10 top-level LOOPs at a time by default, shared by all projects and adjustable by platform admins.",
+  "只计算运行中的顶层 LOOP。失败、暂停或等待确认后，保留工作区不占名额。继续或重试时重新排队，调低上限不会中断运行。": "Only running top-level LOOPs count. Workspaces retained after failure, pause or a wait for confirmation use no slots. Resumes and retries rejoin the queue. Lowering the limit does not interrupt active runs.",
+  "平台默认同时运行 5 条顶层 LOOP。保留工作区不占名额。可在「执行机器」调整上限。": "The platform runs up to 5 top-level LOOPs by default. Retained workspaces use no slots. Change the limit in Runners.",
   "暂无进行中的运行": "No runs in progress",
   "实时更新中": "Live updates",
   "换个关键词，或到需求列表查看对应需求的执行结果。": "Try another keyword, or open Requirements to see the result of each requirement.",
@@ -1560,10 +1560,6 @@ Object.assign(window.LF_I18N_EN, {
   // Queued run detail: cancel button, confirmation and the waiting callout.
   "取消排队": "Remove from queue",
   "确定取消排队？此运行将不会启动，之后可删除记录。": "Remove this run from the queue? It will not start, and you can delete the record afterwards.",
-  "排队中，获得运行名额后自动启动": "Queued. Starts automatically when a run slot frees up",
-  "平台所有项目共用名额，默认 10 条，平台管理员可调整。失败、暂停、待确认的 LOOP 默认空闲 1 小时后归档并释放名额。排队期间可以取消运行。": "All projects on the platform share the run slots, 10 by default, adjustable by platform admins. Failed, paused and awaiting-review LOOPs are archived after 1 hour idle by default and free their slots. You can cancel the run while it is queued.",
-  "系统会选择兼容且有空余名额的执行机器。失败、暂停、待确认的 LOOP 默认空闲 1 小时后归档并释放名额。排队期间可以取消运行。": "The system picks a compatible execution machine with a free slot. Failed, paused and awaiting-review LOOPs are archived after 1 hour idle by default and free their slots. You can cancel the run while it is queued.",
-  "此机器的所有共享项目共用本机名额。失败、暂停、待确认的 LOOP 默认空闲 1 小时后归档并释放名额。排队期间可以取消运行。": "All projects shared on this machine use its run slots. Failed, paused and awaiting-review LOOPs are archived after 1 hour idle by default and free their slots. You can cancel the run while it is queued.",
 });
 
 Object.assign(window.LF_I18N_EN, {
@@ -1786,7 +1782,7 @@ Object.assign(window.LF_I18N_EN, {
 // the translated text nodes so emphasis, listeners and other markup survive.
 window.LF_I18N_INLINE_EN = {
   "平台所有项目共用执行名额": "Execution slots are shared by all projects",
-  "，默认 10 条顶层 LOOP，平台管理员可在「执行机器」调整。个人和共享机器按各自上限计数。": ": 10 top-level LOOPs by default. Platform admins can adjust this in Runners. Personal and shared runners count against their own limits.",
+  "，默认 5 条顶层 LOOP，平台管理员可在「执行机器」调整。个人和共享机器的上限由机主设置。": ". The default is 5 top-level LOOPs. Platform admins can change this in Runners. Owners set limits for personal and shared runners.",
   "打开后 AI 助手会更主动地把事情交给角色或 LOOP。": "When on, the AI assistant hands work to roles or LOOPs more eagerly. ",
   "；": "; ",
   "。": ".",
@@ -3769,7 +3765,6 @@ window.LF_I18N_EXACT_EN = {
   "天内最多": " days, max ",
   "天权重减半，返工按半次计。": " days older halves the weight; rework counts as half a run.",
   "天，包含这些资产的所有报错，不限于选中的类别。": " d, covering all errors of these assets, not only the selected class.",
-  "失败、暂停、待确认的": " failed, paused or awaiting confirmation ",
   "失败只能打回到上游节点，「": "Failures can only be sent back to upstream nodes; \"",
   "失败明细": "Failure details",
   "失败案例": "Failure cases",
@@ -3822,7 +3817,6 @@ window.LF_I18N_EXACT_EN = {
   "将读取当前最新正文，重新生成修改稿并执行历史验证，不直接使用旧修改稿。": "Will read the latest body, regenerate the revision and run historical verification; the old revision is not reused.",
   "将逐条批准这": "Will approve each of the ",
   "小时。": " h.",
-  "小时后归档并释放名额。排队期间可以取消运行。": " h before archiving and freeing the slot. Runs can be canceled while queued.",
   "小范围试用": "Small-scale trial",
   "小范围试用中": "In small-scale trial",
   "尚无历史运行验证结果。": "No historical run verification results yet.",
@@ -3917,7 +3911,6 @@ window.LF_I18N_EXACT_EN = {
   "已重置账号": "Account reset",
   "已钉为回归样本": "Pinned as regression sample",
   "已预选": "Preselected",
-  "平台所有项目共用名额，默认 10 条，平台管理员可调整。": "All platform projects share slots; default 10, adjustable by platform admins.",
   "平台执行机器（云端）": "Platform executor machines (cloud)",
   "平台查询": "Platform query",
   "平台版": "Platform version",
@@ -4347,7 +4340,6 @@ window.LF_I18N_EXACT_EN = {
   "此前已有结束的提案，新运行累计达到": " A previous proposal ended; once new runs reach ",
   "此对象有并行修改。": "This object has parallel revisions.",
   "此执行器可读取模型目录，请发起一次对话验证模型服务。": "This executor can read the model catalog; start a conversation to verify the model service.",
-  "此机器的所有共享项目共用本机名额。": "All shared projects of this machine share its local slots.",
   "此类型请下载后查看。": "This type must be downloaded to view.",
   "此项目": "this project",
   "步可展开": " steps expandable",
@@ -4483,7 +4475,6 @@ window.LF_I18N_EXACT_EN = {
   "筛选条件已变化，请重新选择需求": "The filters changed; re-select the issues",
   "类个人凭据": " personal credential types",
   "粘贴": "Paste ",
-  "系统会选择兼容且有空余名额的执行机器。": "The system picks a compatible executor machine with free slots.",
   "索引中": "Indexing",
   "累计调用": "Total calls",
   "纯规则": "Rules only",
@@ -4792,7 +4783,6 @@ window.LF_I18N_EXACT_EN = {
   "验证证据 · 新旧对比": "Verification evidence · Old vs new",
   "验证连接。": "",
   "默认分支；": "default branch; ",
-  "默认空闲": "Default idle ",
   "（不在上游，请改选）": " (not upstream; choose another)",
   "（共": " (",
   "（单用户保留最近": " (kept per user: last ",
@@ -5450,7 +5440,7 @@ Object.assign(window.LF_I18N_EXACT_EN, {
   "回滚到此版": "Roll back to this version",
   "当前正文不在版本记录里（在进化流程外被修改过）；下次发布或回滚前会先补记为「手动修改」版本。": "The current body is not in version history (it was edited outside the evolution flow). Before the next publish or rollback it is recorded as a manual edit.",
   "平台所有项目共用执行名额": "All projects on the platform share the execution slots",
-  "，默认 10 条顶层 LOOP，平台管理员可在「执行机器」调整。个人和共享机器按各自上限计数。": ". The default is 10 top-level LOOPs. A platform admin can change it under Runners. Personal and shared machines count against their own limits.",
+  "，默认 5 条顶层 LOOP，平台管理员可在「执行机器」调整。个人和共享机器的上限由机主设置。": ". The default is 5 top-level LOOPs. Platform admins can change this in Runners. Owners set limits for personal and shared runners.",
   "切换到具体项目后，可以为本项目指定来源": "Switch to a specific project to choose sources for it",
   "当前项目还没有可开启的角色": "This project has no roles that can be turned on",
   "这是运行产出的候选。加入审核后可以编辑标题、来源和路径。": "This is a candidate produced by a run. After it enters review you can edit the title, source, and path.",
@@ -6202,5 +6192,5 @@ window.LF_I18N_PRODUCT_ONLY = {
   "，请用同一模型评测两侧运行。": true,
   "，部分历史发言人未记录": true,
   "，需要有权限的成员确认": true,
-  "，默认 10 条顶层 LOOP，平台管理员可在「执行机器」调整。个人和共享机器按各自上限计数。": true
+  "，默认 5 条顶层 LOOP，平台管理员可在「执行机器」调整。个人和共享机器的上限由机主设置。": true
 };
