@@ -183,6 +183,44 @@ func TestWindowsFocusStaggeredBrowserRecovery(t *testing.T) {
 	})
 }
 
+func TestWindowsFocusSharedRecoveryLimit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := &streamHandlers{}
+		g := gin.New()
+		g.HEAD("/api/runs/:id/wait", h.runObserverWindow)
+		request := func(ms, claim, backoff, want string) http.Header {
+			t.Helper()
+			req := httptest.NewRequest(http.MethodHead, "/api/runs/a/wait", nil)
+			req.Header.Set("X-LoopForge-Wait-Ms", ms)
+			req.Header.Set("X-LoopForge-Wait-Claim", claim)
+			req.Header.Set("X-LoopForge-Backoff-Ms", backoff)
+			w := httptest.NewRecorder()
+			g.ServeHTTP(w, req)
+			if w.Code != 204 || w.Header().Get("X-LoopForge-Run-Observer") != want {
+				t.Fatalf("unexpected recovery %d %v", w.Code, w.Header())
+			}
+			return w.Header()
+		}
+		request("5000", "", "420000", "recorded")
+		time.Sleep(4 * time.Second)
+		request("5000", "", "5000", "recorded")
+		request("5000", "", "", "follower")
+		time.Sleep(416 * time.Second)
+		claim := request("5000", "", "", "leader").Get("X-LoopForge-Wait-Claim")
+		request("5000", "", "480000", "recorded")
+		time.Sleep(10 * time.Second)
+		if request("10000", claim, "10000", "recorded").Get("Retry-After") != "470" {
+			t.Fatal("in-flight status lost the stream limit")
+		}
+		time.Sleep(469 * time.Second)
+		request("5000", "", "", "follower")
+		time.Sleep(time.Second)
+		if request("5000", "", "", "leader").Get("X-LoopForge-Wait-Ms") != "10000" {
+			t.Fatal("successor failed to inherit the previous backoff")
+		}
+	})
+}
+
 func TestWindowsFocusLongBuildSummary(t *testing.T) {
 	st, err := repo.OpenTest()
 	if err != nil {

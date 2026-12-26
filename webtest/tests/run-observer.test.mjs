@@ -42,9 +42,9 @@ function fixture({host='127.0.0.1',initial=run()}={}){
       const claim=headers['X-LoopForge-Wait-Claim'];
       const backoff=Number(headers['X-LoopForge-Backoff-Ms']||0);
       if(claim&&state.loseReceipt)throw new Error('No coordinator');
-      const elected=state.elect?.(now,duration,claim,backoff)||(claim?'recorded':'leader');
+      const elected=state.elect?.(now,duration,claim,backoff)||(backoff?'recorded':'leader');
       return new Response(null,{status:204,headers:{'X-LoopForge-Run-Observer':elected,
-        'X-LoopForge-Wait-Claim':'1'}});
+        'X-LoopForge-Wait-Claim':'1','X-LoopForge-Wait-Ms':String(state.inherited||duration)}});
     }
     if(url.pathname.endsWith('/stream')){
       assert.equal(headers['X-LoopForge-Watch'],'1');
@@ -191,7 +191,7 @@ test('stream rejection shares the actual Retry-After header across a late tab an
   original.detach();
   await f.tick(59999);
   assert.deepEqual(f.checks(),[]);
-  assert.equal(f.calls.length,1);
+  assert.equal(f.calls.filter(c=>c.method==='GET').length,1);
   f.state.streamFailure=null;
   f.state.run=run(24,'failed');
   await f.tick(1);
@@ -381,7 +381,7 @@ test('unknown connection starts at 60s and closing the last tab preserves a 429 
   const b=f.attach({pause});
   await flush();
   await f.tick(199999);
-  assert.equal(f.calls.length,2);
+  assert.equal(f.calls.filter(c=>c.method==='GET').length,2);
   f.state.streamFailure=null;
   f.state.run=run(25,'failed');
   await f.tick(1);
@@ -511,6 +511,116 @@ test('losing the recovery receipt stops automatic reads',async()=>{
   await f.tick(600000);
   assert.deepEqual(f.checks(),[0,5000]);
   assert.equal(f.timers.size,0);
+});
+
+for(const channel of ['subscription','opening','event']){
+  test('a service limit on '+channel+' reaches other browsers before recovery',async()=>{
+    const a=fixture(),b=fixture();
+    let until=0;
+    a.state.elect=b.state.elect=(now,duration,claim,backoff)=>{
+      if(backoff){until=Math.max(until,now+backoff);return 'recorded'}
+      return now<until?'follower':'leader';
+    };
+    const first=a.attach();
+    await flush();
+    a.streams[0].end();
+    await flush();
+    await b.tick(1000);
+    const limited=()=>new Response('',{status:429,headers:{'Retry-After':'420'}});
+    if(channel==='subscription')b.state.streamFailure=limited;
+    if(channel==='opening')b.state.statusFailure=limited;
+    const second=b.attach();
+    await flush();
+    if(channel==='event'){
+      b.state.statusFailure=limited;
+      b.streams[0].emit(run(21,'failed'));
+      await flush();
+    }
+    assert.equal(second.messages.at(-1).retryAt,421000);
+    await a.tick(5000);
+    assert.deepEqual(a.checks(),[0]);
+    assert.equal(first.messages.at(-1).stop,'manual');
+    assert.equal(until,421000);
+    b.state.statusFailure=b.state.streamFailure=null;
+    b.state.run=run(22,'failed');
+    await b.tick(419999);
+    assert.ok(b.checks().every(t=>t===1000));
+    await b.tick(1);
+    assert.equal(b.checks().at(-1),421000);
+    assert.equal(second.messages.at(-1).stop,'done');
+    assert.equal(a.timers.size+b.timers.size,0);
+  });
+}
+
+test('a lost reservation receipt does not erase a longer service deadline on reopen',async()=>{
+  const f=fixture(),a=f.attach();
+  await flush();
+  f.state.loseReceipt=true;
+  f.state.statusFailure=()=>new Response('',{status:429,headers:{'Retry-After':'420'}});
+  f.streams[0].end();
+  await flush();
+  await f.tick(5000);
+  const pause=a.messages.findLast(m=>m.retryAt);
+  assert.equal(a.messages.at(-1).stop,'manual');
+  assert.equal(pause.retryAt,425000);
+  await f.tick(1000);
+  const b=f.attach({pause});
+  await flush();
+  await f.tick(418999);
+  assert.deepEqual(f.checks(),[0,5000]);
+  b.detach();
+});
+
+test('a mismatched attempt returns its recovery slot before stopping',async()=>{
+  const f=fixture(),a=f.attach();
+  await flush();
+  let recorded=0;
+  f.state.elect=(now,duration,claim,backoff)=>{
+    if(!claim)return 'leader';
+    recorded=now+backoff;
+    return 'recorded';
+  };
+  f.state.run=run(24,'succeeded');
+  f.state.run.nodes.dev.attempt=4;
+  f.streams[0].end();
+  await flush();
+  await f.tick(5000);
+  assert.equal(a.messages.at(-1).stop,'manual');
+  assert.equal(recorded,15000);
+  assert.equal(f.timers.size,0);
+});
+
+test('a pending Windows retry cannot run or succeed on the previous attempt',async()=>{
+  const initial=run();
+  initial.nodes.dev.status='pending';
+  const f=fixture({initial}),a=f.attach();
+  await flush();
+  for(const status of ['running','succeeded']){
+    f.state.run=run(21,status);
+    f.streams[0].emit(f.state.run);
+    await flush();
+  }
+  assert.deepEqual(f.checks(),[0]);
+  assert.equal(a.messages.length,1);
+  f.state.run=run(22,'failed');
+  f.streams[0].emit(f.state.run);
+  await flush();
+  assert.equal(a.messages.at(-2).run.status,'failed');
+  assert.equal(a.messages.at(-1).stop,'done');
+});
+
+test('a successor doubles the inherited delay when its first recovery is unchanged',async()=>{
+  const f=fixture(),a=f.attach();
+  await flush();
+  f.state.inherited=10000;
+  f.state.streamFailure=()=>new Response('',{status:503});
+  f.streams[0].end();
+  await flush();
+  await f.tick(24999);
+  assert.deepEqual(f.checks(),[0,5000]);
+  await f.tick(1);
+  assert.deepEqual(f.checks(),[0,5000,25000]);
+  a.detach();
 });
 
 test('independent browsers losing successive leader streams do not both poll',async()=>{

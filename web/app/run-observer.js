@@ -59,7 +59,9 @@ function matchesObservedRun(previous,run){
     if(!previous.version)return !attempt||node?.attempt>=attempt;
     // Windows leaves the last attempt on a pending step until it starts.
     // Apply the same fence to events, detail reads and late worker ports.
-    return node?.attempt===attempt||previous.pending?.includes(id)&&node?.attempt===attempt+1&&
+    if(!previous.pending?.includes(id))return node?.attempt===attempt;
+    if(node?.attempt===attempt)return !['running','succeeded'].includes(node.status);
+    return node?.attempt===attempt+1&&
       ['running','succeeded','failed','cancelled','canceled'].includes(node.status);
   });
 }
@@ -171,7 +173,13 @@ function observeRun({id,lang,known={id},minimum=0,pause},notify,shared){
     // A newer attempt cannot resolve this watch. Leave the last verified
     // snapshot in place until the user explicitly opens the latest detail.
     if(!matches&&current.version&&run?.id===id&&run.revision>=watermark&&
-       Object.entries(current.attempts).some(([key,n])=>run.nodes?.[key]?.attempt>n))return stop('manual');
+       Object.entries(current.attempts).some(([key,n])=>run.nodes?.[key]?.attempt>n)){
+      if(record){
+        delay=Math.min(300000,delay*2);
+        await record(0);
+      }
+      return stop('manual');
+    }
     if(!matches||watermark&&!(run.revision>=watermark)||
        advanced.some(([key,attempt])=>run.nodes?.[key]?.attempt!==attempt+1))throw new Error('Unrelated or stale run');
     advanced=[];
@@ -198,43 +206,62 @@ function observeRun({id,lang,known={id},minimum=0,pause},notify,shared){
     delay=Math.max(floor,delay);
     if(waiting)schedule(waiting.since,waiting.retryAt);
   }
-  function retry(error){
+  function coordinate(extra={}){
+    return fetch(base+'/wait',{method:'HEAD',signal:connection.signal,cache:'no-store',redirect:'error',
+      headers:{...headers,'X-LoopForge-Wait-Ms':String(Math.min(300000,Math.max(floor,delay))),...extra}});
+  }
+  // Publish the local pause first. If the coordinator is unreachable, a
+  // reopened tab must still observe the service's deadline.
+  async function recordBackoff(claim,wait,terminal=false){
+    const since=Date.now();
+    if(!terminal)notify({since,retryAt:since+wait,delay,floor});
+    try{
+      const receipt=await coordinate({'X-LoopForge-Wait-Claim':claim,'X-LoopForge-Backoff-Ms':String(wait)});
+      const limit=runRetryDelay(receipt.headers.get('Retry-After'));
+      if(closed)return;
+      if(limit>wait&&!terminal)notify({since:Date.now(),retryAt:Date.now()+limit,delay,floor});
+      if(!receipt.ok||receipt.headers.get('X-LoopForge-Run-Observer')!=='recorded')throw new Error('Unconfirmed recovery');
+      windowEnd=Date.now()+Math.max(wait,limit);
+      if(limit&&!terminal)stop('manual');
+    }catch{
+      if(!terminal)stop('manual');
+    }
+  }
+  async function retry(error){
+    if(closed)return;
+    if(!latest&&!minimum)delay=Math.max(60000,delay);
+    if(error.retry&&!error.coordinated)await recordBackoff('',Math.max(delay,error.retry));
     disconnect();
     if(closed)return;
     if([401,403,404].includes(error.status))return stop('unavailable');
-    if(!latest&&!minimum)delay=Math.max(60000,delay);
     const since=Date.now();
     schedule(since,since+(error.retry||0));
   }
   async function recover(){
-    const duration=Math.min(300000,Math.max(floor,delay));
-    const coordinate=extra=>fetch(base+'/wait',{method:'HEAD',signal:connection.signal,cache:'no-store',redirect:'error',
-      headers:{...headers,'X-LoopForge-Wait-Ms':String(duration),...extra}});
+    let duration=Math.min(300000,Math.max(floor,delay));
     let claim;
     try{
       const slot=await coordinate();
       if(closed)return;
       if(!slot.ok)throw Object.assign(new Error('Observer unavailable'),{
-        status:slot.status,retry:runRetryDelay(slot.headers.get('Retry-After'))});
+        status:slot.status,retry:runRetryDelay(slot.headers.get('Retry-After')),coordinated:true});
       claim=slot.headers.get('X-LoopForge-Wait-Claim');
       if(!claim||slot.headers.get('X-LoopForge-Run-Observer')!=='leader')return stop('manual');
+      const inherited=Number(slot.headers.get('X-LoopForge-Wait-Ms'));
+      if(inherited>duration&&inherited<=300000)duration=delay=inherited;
       await verify(record);
     }catch(error){
       delay=Math.min(300000,Math.max(delay,floor)*2);
-      if(claim&&!closed)await record(error.retry||0);
+      if(claim&&!closed){
+        error.coordinated=true;
+        await record(error.retry||0);
+      }
       throw error;
     }
     // Only the holder can replace the in-flight reservation. HEAD sends
     // timing to the coordinator, never a retry of a rate-limited detail GET.
-    async function record(retry,terminal=false){
-      const wait=Math.max(duration,delay,floor,retry);
-      try{
-        const receipt=await coordinate({'X-LoopForge-Wait-Claim':claim,'X-LoopForge-Backoff-Ms':String(wait)});
-        if(!receipt.ok||receipt.headers.get('X-LoopForge-Run-Observer')!=='recorded')throw new Error('Unconfirmed recovery');
-        windowEnd=Date.now()+wait;
-      }catch{
-        if(!terminal)stop('manual');
-      }
+    function record(retry,terminal=false){
+      return recordBackoff(claim,Math.max(duration,delay,floor,retry),terminal);
     }
   }
   async function check(){
