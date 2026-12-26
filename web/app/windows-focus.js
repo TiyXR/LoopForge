@@ -31,11 +31,17 @@ function windowsFocusBlocked(run){
   const view=run.windowsFocus,owner=run.executionContext.windowsCodex.ownerUserId;
   if(!windowsFocusBrief(run))return lfT('缺少本次简报，请机主核对发布版本。','Brief missing. Ask the owner to check the published version.');
   if(!view||view.revision!==run.revision)return lfT('证据待更新，请重新核对。','Evidence needs updating. Check the status again.');
-  if(!windowsFocusFresh(run))return lfT('当前修订已变化或未确认。请机主复核基线，重新发布并预检。','Revision changed or unconfirmed. The owner must check the baseline, republish and preflight.');
-  if(run.cancelRequested)return lfT('已请求取消，请机主核实进程退出和工作区。','Cancellation requested. The owner must check process exit and the workspace.');
-  if(runWatchFinished(run)&&!view.exitConfirmed)return lfT('退出未确认，请机主检查原任务和工作区。','Exit unconfirmed. The owner must check the original task and workspace.');
+  const revisionHint=windowsFocusFresh(run)?'':lfT('当前修订已变化或未确认。','Revision changed or unconfirmed.');
+  const finished=runWatchFinished(run),stopping=!finished&&run.cancelRequested;
+  if(stopping||(finished&&!view.exitConfirmed)){
+    const progress=stopping?
+      lfT('已请求取消，退出未确认。请机主核实进程退出和工作区。','Cancellation requested. Exit unconfirmed. The owner must check process exit and the workspace.'):
+      lfT('退出未确认，请机主检查原任务和工作区。','Exit unconfirmed. The owner must check the original task and workspace.');
+    return revisionHint?`${progress} ${revisionHint}`:progress;
+  }
+  if(revisionHint)return revisionHint+lfT('请机主复核基线，重新发布并预检。',' The owner must check the baseline, republish and preflight.');
   if(run.status==='failed'&&owner!==state.currentUser?.id)return lfT('等待机主核实反例并确认重做。','Waiting for the owner to verify the example and confirm a retry.');
-  if(run.status==='failed'&&(!view.retryTargets?.length||runWorkspaceReclaimed(run)))
+  if(run.status==='failed'&&(run.cancelRequested||!view.retryTargets?.length||runWorkspaceReclaimed(run)))
     return lfT('暂无可重做节点。请机主核对规则、候选和工作区，必要时重新预检。','No retry available. The owner must check the rules, candidate and workspace, then preflight if needed.');
   if(run.status==='failed')return lfT('核对失败反例与新依据后，可用新会话重做。','Check the counterexample and new evidence before retrying in a fresh session.');
   return '';

@@ -724,6 +724,56 @@ test(`the owner can cancel after a draft edit with the exact run revision (${sta
   assert.equal(button(),null);
 });
 
+test('focus cancellation after a draft edit stays visible until the run settles',async t=>{
+  const {app,get}=await setupRoles(t);
+  const {nodes,windowsFocus}=focusedRun(app);
+  Object.assign(nodes['step-4'],{status:'running',error:''});
+  const view={...windowsFocus,current:false,currentRevision:0,exitConfirmed:false,retryTargets:[],attempts:[]};
+  const run=focusedRun(app,{status:'running',nodes,windowsFocus:view});
+  const path='/api/runs/role-run',button=()=>get('[data-cancel-run]');
+  const notice=()=>get('[data-windows-focus] .focus-blocker')?.textContent||'';
+  const stopping={...run,revision:13,cancelRequested:true,windowsFocus:{...view,revision:13}};
+  app.router.post(path+'/cancel',{ok:true});
+  app.router.get(path,stopping);
+  assert.match(notice(),/^当前修订已变化或未确认.*重新发布/);
+  button().click();button().click();
+  get('#confirmOkBtn').click();
+  await settle(6);
+  assert.match(notice(),/^已请求取消.*退出未确认.*机主.*工作区.*当前修订已变化或未确认/);
+  assert.doesNotMatch(notice(),/重新发布|退出已确认/);
+  assert.equal(button().disabled,true);
+  button().click();
+  assert.equal(get('#confirmModal.open,[data-windows-retry],[data-resume-run]'),null);
+  app.evaluate('window.lfT=(zh,en)=>en;renderRunDetail(state.activeRun)');
+  assert.match(notice(),/^Cancellation requested.*Exit unconfirmed.*owner.*workspace.*Revision changed or unconfirmed/);
+
+  const settled={...stopping,status:'cancelled',revision:14,windowsFocus:{...view,revision:14},
+    nodes:{...nodes,'step-4':{...nodes['step-4'],status:'cancelled'}}};
+  app.router.get(path,settled);
+  await app.evaluate("loadSelectedRunDetail('role-run')");
+  assert.match(notice(),/^Exit unconfirmed.*Revision changed or unconfirmed/);
+  assert.doesNotMatch(notice(),/Cancellation requested|republish/);
+  assert.equal(get('[data-cancel-run],[data-windows-retry],[data-resume-run]'),null);
+  const writes=app.router.calls.filter(c=>c.method==='POST'&&c.path.startsWith(path+'/'));
+  assert.deepEqual(writes.map(c=>[c.path,c.body]),[[path+'/cancel',{expected:{revision:12}}]]);
+});
+
+test('focus cancellation messages require matching evidence and respect confirmed exit',async t=>{
+  const {app,get}=await setupRoles(t);
+  const {windowsFocus}=focusedRun(app);
+  const notice=(status,view)=>{
+    focusedRun(app,{status,cancelRequested:true,windowsFocus:view});
+    return get('[data-windows-focus] .focus-blocker')?.textContent||'';
+  };
+  const active={...windowsFocus,exitConfirmed:false,retryTargets:[],attempts:[]};
+  assert.match(notice('running',{...active,revision:11}),/^证据待更新/);
+  assert.match(notice('running',active),/^已请求取消.*退出未确认/);
+  assert.equal(notice('cancelled',windowsFocus),'');
+  assert.match(notice('cancelled',{...windowsFocus,current:false,currentRevision:0}),/^当前修订已变化或未确认.*重新发布/);
+  assert.match(notice('failed',windowsFocus),/^暂无可重做节点/);
+  assert.equal(get('[data-windows-retry],[data-resume-run]'),null);
+});
+
 test('focus cancellation rejects invalid revisions and rechecks the active run after confirmation',async t=>{
   const {app,get}=await setupRoles(t);
   const {nodes,windowsFocus}=focusedRun(app);
