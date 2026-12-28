@@ -9,9 +9,10 @@ import (
 )
 
 type localSandbox struct {
-	id, workspace string
-	environment   map[string]string
-	driver        string
+	id, workspace   string
+	environment     map[string]string
+	baseEnvironment []string // optional fixed desktop CLI paths, without inherited credentials
+	driver          string
 }
 
 func (s *localSandbox) ID() string        { return s.id }
@@ -35,7 +36,11 @@ func (s *localSandbox) Exec(ctx context.Context, command CommandSpec, sink Event
 		return "", fmt.Errorf("%w: %w", errProcessNotStarted, err)
 	}
 	command = prepareNativeOpenCodeCommand(ctx, nil, s.workspace, command, s.environment)
-	cmd, err := s.command(ctx, command, controlledBaseEnvironment(os.Environ()))
+	base := s.baseEnvironment
+	if base == nil {
+		base = controlledBaseEnvironment(os.Environ())
+	}
+	cmd, err := s.command(ctx, command, base)
 	if err != nil {
 		return "", fmt.Errorf("%w: %w", errProcessNotStarted, err)
 	}

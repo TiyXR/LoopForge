@@ -24,7 +24,7 @@ import (
 )
 
 func TestDesktopCodexAdmission(t *testing.T) {
-	const configured = `C:\fixture\codex.exe`
+	configured := desktopTestCLI(t, "admission")
 	sessionErr := errors.New("session unavailable")
 	task := codexFixture()
 	task.Workspace = filepath.Join(t.TempDir(), "runs", task.RunID, "workspace")
@@ -34,7 +34,7 @@ func TestDesktopCodexAdmission(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, run := range []LocalExecute{
-		NewDesktopExecutor(check, "", ready), NewDesktopExecutor(check, "codex.exe", ready), NewDesktopExecutor(check, configured, nil), NewDesktopExecutor(check, configured, func() bool { return false }),
+		NewDesktopExecutor(check, nil, ready), NewDesktopExecutor(check, configured, nil), NewDesktopExecutor(check, configured, func() bool { return false }),
 	} {
 		if r, err := run(t.Context(), task, nil); err != nil || r.Status != domain.RunnerTaskFailed {
 			t.Fatal(r, err)
@@ -56,18 +56,35 @@ func TestDesktopCodexAdmission(t *testing.T) {
 
 const desktopGate = ".agentflow/gate-results/node/attempt-1.json"
 
-// Run the test binary as the projected executor. No repository, login or model.
-func TestDesktopCodexChild(t *testing.T) {
-	mode := os.Getenv("T05_SYNTHETIC_CHILD")
-	if mode == "" {
+// The synthetic CLI has the same argv as the installed tool. Match only our
+// temporary profile and the two CLI subcommands, never a regular test run.
+func init() {
+	if len(os.Args) < 2 || (os.Args[1] != "exec" && os.Args[1] != "app-server") {
 		return
+	}
+	profile := os.Getenv("USERPROFILE")
+	mode, ok := strings.CutPrefix(filepath.Base(profile), "desktop-fixture-")
+	if !ok {
+		return
+	}
+	wantHome := filepath.Join(profile, "工具 目录")
+	if mode == "default" {
+		wantHome = ""
+	}
+	if os.Getenv("CODEX_HOME") != wantHome || os.Getenv("HOME") != profile ||
+		os.Getenv("OPENAI_API_KEY") != "" || os.Getenv("CODEX_API_KEY") != "" || os.Getenv("CODEX_REFRESH_TOKEN_URL_OVERRIDE") != "" || os.Getenv("SYNTHETIC_UNRELATED") != "" {
+		os.Exit(27)
 	}
 	hwnd, _, _ := windows.NewLazySystemDLL("kernel32.dll").NewProc("GetConsoleWindow").Call()
 	if hwnd != 0 && windows.IsWindowVisible(windows.HWND(hwnd)) {
 		os.Exit(26)
 	}
+	if os.Args[1] == "app-server" {
+		desktopProbeChild(mode)
+		os.Exit(0)
+	}
 	exe, err := os.Executable()
-	if err != nil || !strings.EqualFold(os.Args[0], exe) || len(os.Args) < 8 || !slices.Equal(os.Args[3:8], []string{"exec", "--json", "--sandbox", "workspace-write", "--skip-git-repo-check"}) {
+	if err != nil || !strings.EqualFold(os.Args[0], exe) || len(os.Args) < 6 || !slices.Equal(os.Args[1:6], []string{"exec", "--json", "--sandbox", "workspace-write", "--skip-git-repo-check"}) {
 		os.Exit(24)
 	}
 	model := slices.Index(os.Args, "--model")
@@ -109,10 +126,6 @@ func TestDesktopCodexChild(t *testing.T) {
 }
 
 func TestDesktopCodexLocalExecution(t *testing.T) {
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
 	if os.Getenv("AGENTFLOW_GATE_MCP_BINARY") == "" {
 		// Only the materialized command is needed. The child uses gatemcp.Run.
 		gate := filepath.Join(t.TempDir(), "fixture.exe")
@@ -122,9 +135,9 @@ func TestDesktopCodexLocalExecution(t *testing.T) {
 		t.Setenv("AGENTFLOW_GATE_MCP_BINARY", gate)
 	}
 	for _, mode := range []string{
-		"success", "noGate", "stale", "missing",
+		"success", "default", "noGate", "stale", "missing",
 		"lateWithdraw", "lateSession", "lateCancel",
-		"checkout", "withdraw", "login", "failure", "cancel", "disconnect", "cleanup",
+		"checkout", "withdraw", "failure", "cancel", "disconnect",
 	} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -134,8 +147,6 @@ func TestDesktopCodexLocalExecution(t *testing.T) {
 			inv := task.Invocation
 			inv.Executor.Binary = "never-run-from-claim.exe"
 			inv.Executor.Model, inv.Executor.Effort = "gpt-6.2-sol", "medium"
-			inv.Executor.Protocol = "jsonl"
-			inv.Executor.Args = []string{"-test.run=^TestDesktopCodexChild$", "--", "exec", "--json", "--sandbox", "workspace-write", "--skip-git-repo-check"}
 			// First dispatch: no previous outputs, recovery enabled for run scope.
 			inv.GateResultPath = desktopGate
 			inv.OutputFiles = []string{"check.txt", desktopGate}
@@ -145,17 +156,30 @@ func TestDesktopCodexLocalExecution(t *testing.T) {
 				t.Fatal(err)
 			}
 			failure := errors.New("fixture failure")
-			var checked, logged bool
-			var cleanups int
+			cli := desktopTestCLI(t, mode)
+			if mode == "success" || mode == "default" {
+				if err := cli.Probe(ctx); err != nil {
+					t.Fatal(err)
+				}
+				// The execution must use the same snapshot as discovery.
+				t.Setenv("CODEX_HOME", t.TempDir())
+				t.Setenv("USERPROFILE", t.TempDir())
+			}
+			var checked bool
+			var checks int
 			d := desktopExecutor{
-				codexExe: exe,
+				cli: cli,
 				checkSession: func() error {
-					if logged && mode == "lateSession" {
+					checks++
+					if checks == 2 && mode == "lateCancel" {
+						cancel()
+					}
+					if checks == 3 && mode == "lateSession" {
 						return failure
 					}
 					return nil
 				},
-				codexReady: func() bool { return !(checked && mode == "withdraw" || logged && mode == "lateWithdraw") },
+				codexReady: func() bool { return !(checked && mode == "withdraw" || checks == 3 && mode == "lateWithdraw") },
 				checkout: func(_ context.Context, w string, i *domain.RunnerInvocation, _ ...bool) error {
 					checked = true
 					if len(i.Repositories) != 1 || i.Repository != nil || w != task.Workspace {
@@ -165,25 +189,6 @@ func TestDesktopCodexLocalExecution(t *testing.T) {
 						return failure
 					}
 					return seedDesktopOutputs(w, mode)
-				},
-				login: func(sb runtime.Sandbox, provider, run, node string) (map[string]string, func() error, error) {
-					logged = true
-					if !checked || provider != "codex" || run != task.RunID || node != task.NodeID || sb.Workspace() != task.Workspace {
-						t.Fatal("login scope")
-					}
-					if mode == "login" {
-						return nil, nil, failure
-					}
-					if mode == "lateCancel" {
-						cancel()
-					}
-					return map[string]string{"T05_SYNTHETIC_CHILD": mode}, func() error {
-						cleanups++
-						if mode == "cleanup" {
-							return failure
-						}
-						return nil
-					}, nil
 				},
 			}
 			var stderr, stdout bool
@@ -202,8 +207,8 @@ func TestDesktopCodexLocalExecution(t *testing.T) {
 				}
 				return nil
 			})
-			if !checked || logged != (mode != "checkout" && mode != "withdraw") || cleanups > 1 || (cleanups == 1) != (logged && mode != "login") {
-				t.Fatalf("lifecycle %v %v %v: %+v", checked, logged, cleanups, r)
+			if !checked {
+				t.Fatal("checkout not reached")
 			}
 			if wire.Invocation.Executor.Binary != "never-run-from-claim.exe" {
 				t.Fatal("mutated claim binary")
@@ -243,7 +248,7 @@ func TestDesktopCodexLocalExecution(t *testing.T) {
 				if r.Status != domain.RunnerTaskFailed || !strings.Contains(r.Error, "unavailable") {
 					t.Fatal(r)
 				}
-			case "checkout", "login", "cleanup":
+			case "checkout":
 				if r.Status != domain.RunnerTaskFailed || !strings.Contains(r.Error, failure.Error()) {
 					t.Fatal(r)
 				}
@@ -255,7 +260,7 @@ func TestDesktopCodexLocalExecution(t *testing.T) {
 				if !stderr || r.Status != domain.RunnerTaskFailed || r.ExitCode == nil || *r.ExitCode != 23 || r.Outputs == nil || len(r.Outputs.Files) != 0 {
 					t.Fatal(r)
 				}
-			case "success", "stale", "missing", "noGate":
+			case "success", "default", "stale", "missing", "noGate":
 				if !stderr || !stdout || r.Status != domain.RunnerTaskSuccess || r.Result != "fixture result" {
 					t.Fatal(r)
 				}
@@ -300,7 +305,7 @@ func checkDesktopOutputs(t *testing.T, task domain.RunnerTask, out *domain.Runne
 		t.Errorf("unchanged output not marked stale: %v", out.FileErrors)
 	}
 	want := 0
-	if mode == "success" || mode == "noGate" {
+	if mode == "success" || mode == "default" || mode == "noGate" {
 		want = 1
 	}
 	if len(out.FreshOutputFiles) != want || (want == 1 && out.FreshOutputFiles[0] != "check.txt") {

@@ -26,7 +26,7 @@ func codexFixture() domain.RunnerTask {
 	v := fixtureTask()
 	v.Provider, v.Command, v.Prompt, v.LeaseOwner, v.MaxAttempts = "codex", "", "示例", v.RunnerID, 1
 	v.Invocation = &domain.RunnerInvocation{RunID: v.RunID, NodeID: v.NodeID, InvocationID: "once", CredentialSource: domain.RuntimeAuthLocal,
-		Executor: domain.ExecutorDefinition{Kind: "codex", Model: "fixture"}, Agent: domain.AgentDefinition{ID: "agent"},
+		Executor: domain.ExecutorDefinition{Kind: "codex", Model: "fixture", Protocol: "jsonl", Args: []string{"exec", "--json", "--sandbox", "workspace-write", "--skip-git-repo-check"}}, Agent: domain.AgentDefinition{ID: "agent"},
 		Repository:    &domain.RunnerRepository{CloneURL: "https://example.invalid/sample.git", WorkBranch: "sample"},
 		GitHTTPUserID: 7, ReportOutputs: true, ArtifactTransfer: true, GateResultPath: "gate.json", OutputFiles: []string{"gate.json"}}
 	return v
@@ -119,7 +119,6 @@ func TestDesktopCodexProjection(t *testing.T) {
 	v.Invocation.GitUserEmail = "fixture@example.invalid"
 	v.Invocation.Agent.Prompt = "role"
 	v.Invocation.Agent.Rules = []string{"rule"}
-	v.Invocation.Executor.Args = []string{"fixture"}
 	wire, err := ProjectDesktopCodexTask(v)
 	if err != nil {
 		t.Fatal(err)
@@ -131,9 +130,14 @@ func TestDesktopCodexProjection(t *testing.T) {
 		t.Fatal("unexpected desktop projection", err)
 	}
 	for name, change := range map[string]func(*domain.RunnerTask){
-		"personal": func(v *domain.RunnerTask) { v.Invocation.CredentialSource = domain.RuntimeAuthPersonal },
-		"key":      func(v *domain.RunnerTask) { v.Invocation.CodexAPIKey = "fixture" },
-		"token":    func(v *domain.RunnerTask) { v.Invocation.Repository.GitToken = "fixture" },
+		"profile": func(v *domain.RunnerTask) { v.Sandbox.Profile.Environment = map[string]string{"CoDeX_HoMe": "other"} },
+		"flags": func(v *domain.RunnerTask) {
+			v.Invocation.Executor.Args = append(v.Invocation.Executor.Args, "-c", "model_provider=other")
+		},
+		"prompt flag": func(v *domain.RunnerTask) { v.Prompt = "--profile=other" },
+		"personal":    func(v *domain.RunnerTask) { v.Invocation.CredentialSource = domain.RuntimeAuthPersonal },
+		"key":         func(v *domain.RunnerTask) { v.Invocation.CodexAPIKey = "fixture" },
+		"token":       func(v *domain.RunnerTask) { v.Invocation.Repository.GitToken = "fixture" },
 		"remote": func(v *domain.RunnerTask) {
 			v.Invocation.Repository.CloneURL = "https://user@example.invalid/sample.git"
 		},

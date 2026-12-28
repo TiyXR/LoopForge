@@ -2,7 +2,6 @@ package runner
 
 import (
 	"errors"
-	"maps"
 	"runtime"
 	"slices"
 	"strings"
@@ -36,6 +35,15 @@ func ProjectDesktopCodexTask(t domain.RunnerTask) (domain.RunnerTask, error) {
 	p := t.Sandbox.Profile
 	if p.Driver != domain.SandboxDriverWindowsDirect || p.DirectRunnerID != t.RunnerID || domain.ValidateFrozenSandbox(p) != nil {
 		return domain.RunnerTask{}, errors.New("desktop Codex requires a matching Windows direct profile")
+	}
+	// Only the built-in workspace-write invocation may use the user's CLI.
+	// Neither custom flags nor a profile environment may select another login.
+	ex := inv.Executor
+	if len(p.Environment) != 0 || ex.Protocol != "jsonl" ||
+		!slices.Equal(ex.Args, []string{"exec", "--json", "--sandbox", "workspace-write", "--skip-git-repo-check"}) ||
+		domain.ValidateCLIModelID(ex.Model) != nil || strings.HasPrefix(ex.Model, "-") || domain.ValidateAgentEffort(ex.Effort, ex.Kind) != nil ||
+		strings.HasPrefix(t.Prompt, "-") {
+		return domain.RunnerTask{}, errors.New("unsupported desktop Codex command or environment")
 	}
 	if r := t.Sandbox.Requirements; r != nil && (r.BunFS || r.RunnerLoginRelay || len(r.CLIStates) > 0) {
 		return domain.RunnerTask{}, errors.New("unsupported desktop Codex sandbox requirements")
@@ -79,7 +87,7 @@ func ProjectDesktopCodexTask(t domain.RunnerTask) (domain.RunnerTask, error) {
 	return domain.RunnerTask{
 		ID: t.ID, RunnerID: t.RunnerID, RunID: t.RunID, NodeID: t.NodeID, Attempt: 1, MaxAttempts: 1, Provider: t.Provider, Workspace: t.Workspace, Prompt: t.Prompt,
 		Sandbox: &domain.RunnerSandboxSpec{
-			Profile:      domain.SandboxProfile{ID: p.ID, ProjectID: p.ProjectID, Driver: p.Driver, DirectRunnerID: p.DirectRunnerID, Environment: maps.Clone(p.Environment)},
+			Profile:      domain.SandboxProfile{ID: p.ID, ProjectID: p.ProjectID, Driver: p.Driver, DirectRunnerID: p.DirectRunnerID},
 			Requirements: &domain.RunnerSandboxRequirements{PrivateHome: true},
 		},
 		Invocation: &domain.RunnerInvocation{

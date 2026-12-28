@@ -14,19 +14,18 @@ import (
 
 // NewDesktopExecutor runs in the scheduled user's process. The configured
 // absolute path selects development mode; never use a binary from the claim.
-func NewDesktopExecutor(checkSession func() error, codexExe string, codexReady func() bool) LocalExecute {
+func NewDesktopExecutor(checkSession func() error, cli *runtime.DesktopCodex, codexReady func() bool) LocalExecute {
 	return desktopExecutor{
-		checkSession: checkSession, codexExe: codexExe, codexReady: codexReady,
-		checkout: checkoutInvocationRepositories, login: runtime.PrepareRunnerSandboxLogin,
+		checkSession: checkSession, cli: cli, codexReady: codexReady,
+		checkout: checkoutInvocationRepositories,
 	}.execute
 }
 
 type desktopExecutor struct {
 	checkSession func() error
-	codexExe     string
+	cli          *runtime.DesktopCodex
 	codexReady   func() bool
 	checkout     func(context.Context, string, *domain.RunnerInvocation, ...bool) error
-	login        func(runtime.Sandbox, string, string, string) (map[string]string, func() error, error)
 }
 
 func (d desktopExecutor) execute(ctx context.Context, task domain.RunnerTask, emit func(domain.RunnerTaskEvent) error) (CompleteRequest, error) {
@@ -42,14 +41,14 @@ func (d desktopExecutor) execute(ctx context.Context, task domain.RunnerTask, em
 	if ctx.Err() != nil {
 		return CompleteRequest{Status: domain.RunnerTaskCanceled}, nil
 	}
-	if !desktop.ValidCodexExe(d.codexExe) || d.codexReady == nil || !d.codexReady() {
+	if d.cli == nil || !desktop.ValidCodexExe(d.cli.Binary()) || d.codexReady == nil || !d.codexReady() {
 		return backgroundFailure("desktop Codex unavailable"), nil
 	}
 	t, err := ProjectDesktopCodexTask(task)
 	if err != nil {
 		return backgroundFailure(err.Error()), nil
 	}
-	t.Invocation.Executor.Binary = d.codexExe
+	t.Invocation.Executor.Binary = d.cli.Binary()
 	return d.runCodex(ctx, t, emit)
 }
 
@@ -61,9 +60,7 @@ func (d desktopExecutor) runCodex(ctx context.Context, t domain.RunnerTask, emit
 		}
 		return backgroundFailure(fmt.Sprintf("%s: %v", stage, cause))
 	}
-	profile := t.Sandbox.Profile
-	profile.Driver = domain.SandboxDriverLocal
-	sb, err := runtime.OpenRemoteSandbox(ctx, t.ID, workspace, profile, runtime.SandboxRequirements{PrivateHome: true}, runtime.SandboxResources{})
+	sb, err := d.cli.OpenSandbox(ctx, t.ID, workspace, t.Sandbox.Profile)
 	if err != nil {
 		return fail("open desktop workspace", err), nil
 	}
@@ -122,33 +119,19 @@ func (d desktopExecutor) runCodex(ctx context.Context, t domain.RunnerTask, emit
 		return fail("prepare Git environment", err), nil
 	}
 	defer closeGit()
-	loginEnv, cleanup, err := d.login(sb, cmd.Provider, inv.RunID, inv.NodeID)
-	if err != nil {
-		return fail("prepare local login", err), nil
-	}
 	cmd = runtime.WithCommandEnvironment(cmd, gitEnv)
-	cmd = runtime.WithCommandEnvironment(cmd, loginEnv)
-	// Login preparation may block. Recheck at the launch boundary and
-	// release the prepared login even when the desktop was withdrawn.
-	var result CompleteRequest
-	started := false
+	// Check again at the launch boundary after Git preparation.
 	if ctx.Err() != nil {
-		result.Status = domain.RunnerTaskCanceled
-	} else if err = d.checkSession(); err == nil {
-		if !d.codexReady() {
-			result = backgroundFailure("desktop Codex unavailable")
-		} else {
-			started = true
-			result, err = executeDesktopCodex(ctx, sb, cmd, inv.Executor, emit)
-		}
+		return CompleteRequest{Status: domain.RunnerTaskCanceled}, nil
 	}
-	// Release the local login before collecting any workspace outputs.
-	if cleanup != nil {
-		if cleanupErr := cleanup(); cleanupErr != nil && err == nil {
-			return backgroundFailure(fmt.Sprintf("clean local login: %v", cleanupErr)), nil
-		}
+	if err := d.checkSession(); err != nil {
+		return CompleteRequest{}, err
 	}
-	if started && err == nil && result.Status != domain.RunnerTaskCanceled {
+	if !d.codexReady() {
+		return backgroundFailure("desktop Codex unavailable"), nil
+	}
+	result, err := executeDesktopCodex(ctx, sb, cmd, inv.Executor, emit)
+	if err == nil && result.Status != domain.RunnerTaskCanceled {
 		result.Outputs = collectTaskOutputs(workspace, inv, baseline)
 	}
 	return result, err

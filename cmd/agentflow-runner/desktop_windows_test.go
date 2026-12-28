@@ -10,12 +10,13 @@ import (
 	"agentflow/internal/desktop"
 	"agentflow/internal/domain"
 	"agentflow/internal/runner"
+	"agentflow/internal/runtime"
 	"golang.org/x/sys/windows"
 )
 
 func TestDesktopRechecksBeforeScript(t *testing.T) {
 	for _, want := range []error{desktop.ErrLocked, desktop.ErrElevated, desktop.ErrSession, desktop.ErrUser, nil} {
-		exec := runner.NewDesktopExecutor(func() error { return want }, "", nil)
+		exec := runner.NewDesktopExecutor(func() error { return want }, nil, nil)
 		got, err := exec(t.Context(), domain.RunnerTask{Provider: "terminal"}, nil)
 		if err != want || got.ExitCode != nil || (want == nil && got.Status != domain.RunnerTaskFailed) {
 			t.Fatal(got, err)
@@ -80,9 +81,11 @@ func TestDesktopLifecycle(t *testing.T) {
 }
 
 func TestDesktopCodexEntry(t *testing.T) {
+	t.Setenv("USERPROFILE", t.TempDir())
+	t.Setenv("CODEX_HOME", "")
 	const sid = "S-1-5-21-111-222-333-1001"
 	const exe = `C:\工具 目录\codex.exe`
-	for _, mode := range []string{"field", "ready", "unavailable", "locked", "stop"} {
+	for _, mode := range []string{"field", "ready", "unavailable", "locked", "stop", "invalidHome"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 			defer cancel()
@@ -101,6 +104,9 @@ func TestDesktopCodexEntry(t *testing.T) {
 			if mode == "field" {
 				binary = ""
 			}
+			if mode == "invalidHome" {
+				t.Setenv("CODEX_HOME", "relative")
+			}
 			started, release := make(chan struct{}), make(chan struct{})
 			var snapshot func() bool
 			client := desktopClient{
@@ -116,8 +122,8 @@ func TestDesktopCodexEntry(t *testing.T) {
 					}
 					return nil
 				},
-				probe: func(ctx context.Context, path string) bool {
-					if probes.Add(1) != 1 || path != exe {
+				probe: func(ctx context.Context, cli *runtime.DesktopCodex) bool {
+					if probes.Add(1) != 1 || cli.Binary() != exe {
 						t.Error("unexpected probe")
 						return false
 					}
@@ -138,6 +144,17 @@ func TestDesktopCodexEntry(t *testing.T) {
 						return errors.New("development on field machine")
 					}
 					snapshot = ready
+					if mode == "invalidHome" {
+						select {
+						case <-changes:
+							if ready() || probes.Load() != 0 {
+								return errors.New("invalid environment probed")
+							}
+							return nil
+						case <-ctx.Done():
+							return ctx.Err()
+						}
+					}
 					select {
 					case <-ctx.Done():
 						return ctx.Err()
@@ -183,7 +200,7 @@ func TestDesktopCodexEntry(t *testing.T) {
 				},
 			}
 			code := runDesktop(ctx, desktop.TaskArgs(sid, binary), check, client)
-			if code != 0 || ctx.Err() != nil || connections.Load() != 1 || probes.Load() > 1 || (mode == "field") != (probes.Load() == 0) || (snapshot != nil && snapshot()) {
+			if code != 0 || ctx.Err() != nil || connections.Load() != 1 || probes.Load() > 1 || (mode == "field" || mode == "invalidHome") != (probes.Load() == 0) || (snapshot != nil && snapshot()) {
 				t.Fatalf("mode=%s code=%d connections=%d probes=%d", mode, code, connections.Load(), probes.Load())
 			}
 		})

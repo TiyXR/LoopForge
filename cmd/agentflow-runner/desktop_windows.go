@@ -29,22 +29,29 @@ func desktopCLI(args []string) int {
 type desktopClient struct {
 	graphics    func(context.Context, runner.LocalExecute, func() error) error
 	development func(context.Context, runner.LocalExecute, func() error, func() bool, <-chan struct{}) error
-	probe       func(context.Context, string) bool
+	probe       func(context.Context, *runtime.DesktopCodex) bool
 }
 
-func desktopCodexAvailable(ctx context.Context, binary string) bool {
+func desktopCodexAvailable(ctx context.Context, cli *runtime.DesktopCodex) bool {
 	// Only the installed pair and the user's Git are needed alongside Codex.
 	self, err := os.Executable()
 	if err != nil {
+		fmt.Fprintln(os.Stderr, "desktop Codex: runner path unavailable")
 		return false
 	}
-	for _, tool := range []string{binary, "git.exe", filepath.Join(filepath.Dir(self), "agentflow-gate-mcp.exe")} {
-		if _, err := exec.LookPath(tool); err != nil {
+	for _, tool := range []struct{ label, path string }{
+		{"CLI", cli.Binary()}, {"Git", "git.exe"}, {"Gate", filepath.Join(filepath.Dir(self), "agentflow-gate-mcp.exe")},
+	} {
+		if _, err := exec.LookPath(tool.path); err != nil {
+			fmt.Fprintln(os.Stderr, "desktop Codex:", tool.label, "unavailable")
 			return false
 		}
 	}
-	models, err := runtime.DiscoverRunnerLoginModels(ctx, "codex", binary)
-	return err == nil && len(models) > 0
+	if err := cli.Probe(ctx); err != nil {
+		fmt.Fprintln(os.Stderr, "desktop Codex:", err)
+		return false
+	}
+	return true
 }
 
 func (c desktopClient) run(ctx context.Context, check func() error, binary string) error {
@@ -58,10 +65,11 @@ func (c desktopClient) run(ctx context.Context, check func() error, binary strin
 		return err
 	}
 	if binary == "" {
-		return c.graphics(ctx, runner.NewDesktopExecutor(checkSession, "", nil), checkSession)
+		return c.graphics(ctx, runner.NewDesktopExecutor(checkSession, nil, nil), checkSession)
 	}
 	// One query per verified session. Reconnects and task checks only sample
 	// its result. Keep graphics available while discovery runs or if it fails.
+	cli, envErr := runtime.NewDesktopCodex(binary)
 	var available atomic.Bool
 	ready := func() bool { return ctx.Err() == nil && available.Load() }
 	changes := make(chan struct{}, 1)
@@ -71,13 +79,18 @@ func (c desktopClient) run(ctx context.Context, check func() error, binary strin
 		if ctx.Err() != nil || checkSession() != nil {
 			return
 		}
-		ok := c.probe(ctx, binary)
+		ok := false
+		if envErr != nil {
+			fmt.Fprintln(os.Stderr, envErr)
+		} else {
+			ok = c.probe(ctx, cli)
+		}
 		if ctx.Err() == nil && checkSession() == nil {
 			available.Store(ok)
 			changes <- struct{}{}
 		}
 	}()
-	err := c.development(ctx, runner.NewDesktopExecutor(checkSession, binary, ready), checkSession, ready, changes)
+	err := c.development(ctx, runner.NewDesktopExecutor(checkSession, cli, ready), checkSession, ready, changes)
 	cancel()
 	<-done
 	return err

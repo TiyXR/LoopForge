@@ -87,6 +87,12 @@ func DiscoverRunnerLoginModels(ctx context.Context, provider, binary string) ([]
 		configureConsolelessCLI(cmd)
 	}
 	cmd.Dir, cmd.Env = root, environment
+	return queryLoginModels(ctx, cancel, cmd, login, false)
+}
+
+// queryLoginModels uses only the CLI's stdio protocol. Its caller chooses
+// whether to stage a sandbox login or use the verified desktop session.
+func queryLoginModels(ctx context.Context, cancel context.CancelFunc, cmd *exec.Cmd, login conversationLoginSpec, desktop bool) ([]domain.CLIModel, error) {
 	cmd.WaitDelay = time.Second
 	input, err := cmd.StdinPipe()
 	if err != nil {
@@ -107,12 +113,15 @@ func DiscoverRunnerLoginModels(ctx context.Context, provider, binary string) ([]
 	send := json.NewEncoder(input)
 	var models []domain.CLIModel
 	if login.binding == BindCodex {
-		models = codexLoginModels(send, scanner)
+		models, err = codexLoginModels(send, scanner, desktop)
 	} else {
 		models = claudeLoginModels(send, scanner)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("查询 %s 模型超时", login.label)
+	}
+	if desktop && err != nil {
+		return nil, err
 	}
 	if models == nil {
 		return nil, fmt.Errorf("%s 无法返回账号模型，请检查执行机器上的 CLI 版本和登录状态", login.label)
@@ -134,25 +143,27 @@ func antigravityLoginModels(output string) []domain.CLIModel {
 	return models
 }
 
-func codexLoginModels(send *json.Encoder, scanner *bufio.Scanner) []domain.CLIModel {
+func codexLoginModels(send *json.Encoder, scanner *bufio.Scanner, desktop bool) ([]domain.CLIModel, error) {
 	if send.Encode(map[string]any{
 		"id": 1, "method": "initialize",
 		"params": map[string]any{"clientInfo": map[string]string{"name": "loopforge", "version": "1.0.0"}},
 	}) != nil || codexLoginResult(scanner, 1) == nil {
-		return nil
+		return nil, fmt.Errorf("Codex initialize unavailable")
 	}
 	if send.Encode(map[string]string{"method": "initialized"}) != nil ||
 		send.Encode(map[string]any{"id": 2, "method": "account/read", "params": map[string]bool{"refreshToken": false}}) != nil {
-		return nil
+		return nil, fmt.Errorf("Codex account unavailable")
 	}
 	var account struct {
-		Account *struct{} `json:"account"`
+		Account *struct {
+			Type string `json:"type"`
+		} `json:"account"`
 	}
-	if json.Unmarshal(codexLoginResult(scanner, 2), &account) != nil || account.Account == nil {
-		return nil
+	if json.Unmarshal(codexLoginResult(scanner, 2), &account) != nil || account.Account == nil || (desktop && account.Account.Type != "chatgpt") {
+		return nil, fmt.Errorf("Codex account unavailable")
 	}
 	if send.Encode(map[string]any{"id": 3, "method": "model/list", "params": map[string]any{"limit": 100, "includeHidden": false}}) != nil {
-		return nil
+		return nil, fmt.Errorf("Codex models unavailable")
 	}
 	var result struct {
 		Data []struct {
@@ -164,7 +175,7 @@ func codexLoginModels(send *json.Encoder, scanner *bufio.Scanner) []domain.CLIMo
 		} `json:"data"`
 	}
 	if json.Unmarshal(codexLoginResult(scanner, 3), &result) != nil || result.Data == nil {
-		return nil
+		return nil, fmt.Errorf("Codex models unavailable")
 	}
 	models := make([]domain.CLIModel, 0, len(result.Data))
 	for _, item := range result.Data {
@@ -180,7 +191,7 @@ func codexLoginModels(send *json.Encoder, scanner *bufio.Scanner) []domain.CLIMo
 			models = append(models, model)
 		}
 	}
-	return models
+	return models, nil
 }
 
 func codexLoginResult(scanner *bufio.Scanner, id int) json.RawMessage {
