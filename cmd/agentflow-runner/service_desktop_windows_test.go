@@ -92,9 +92,15 @@ func TestServiceDesktopCodexConfig(t *testing.T) {
 		t.Fatal("accepted path without designated SID")
 	}
 	args := append(base, "-desktop-user-sid", "S-1-5-21-1-2-3-1001")
-	for _, bad := range []string{"", "codex.exe", `C:codex.exe`, `C:\agent\codex.cmd`, `\\server\bin\codex.exe`, `C:\tool" -x "codex.exe`} {
+	for _, bad := range []string{"", "codex.exe", `C:codex.exe`, `1:\Tools\codex.exe`, `_:\Tools\codex.exe`, `C:\agent\codex.cmd`, `\\server\bin\codex.exe`, `C:\tool" -x "codex.exe`} {
 		if _, ok := parseService(append(args, flag, bad)); ok {
 			t.Errorf("accepted %q", bad)
+		}
+	}
+	for _, good := range []string{testDesktopCodexExe, "c" + testDesktopCodexExe[1:]} {
+		cfg, ok := parseService(append(args, flag, good))
+		if !ok || cfg.desktopCodexExe != good {
+			t.Errorf("did not preserve %q", good)
 		}
 	}
 	if _, ok := parseService(append(args, flag, testDesktopCodexExe, flag, testDesktopCodexExe)); ok {

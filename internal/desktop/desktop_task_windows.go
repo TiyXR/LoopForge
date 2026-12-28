@@ -20,8 +20,16 @@ const CodexExeFlag = "desktop-codex-exe"
 // ValidCodexExe checks the local path syntax only. The interactive user
 // checks the installed tool after entering the designated session.
 func ValidCodexExe(path string) bool {
-	return filepath.IsAbs(path) && len(filepath.VolumeName(path)) == 2 &&
-		strings.EqualFold(filepath.Ext(path), ".exe") && !strings.ContainsAny(path, "\"\x00\r\n")
+	volume := filepath.VolumeName(path)
+	if len(volume) != 2 || volume[1] != ':' {
+		return false
+	}
+	drive := volume[0]
+	if !(drive >= 'A' && drive <= 'Z' || drive >= 'a' && drive <= 'z') {
+		return false
+	}
+	return filepath.IsAbs(path) && strings.EqualFold(filepath.Ext(path), ".exe") &&
+		!strings.ContainsAny(path, "\"\x00\r\n")
 }
 
 // TaskArgs is shared by the service command line and the scheduled action.
