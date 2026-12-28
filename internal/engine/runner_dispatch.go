@@ -476,20 +476,30 @@ func shellSingleQuote(value string) string {
 // execution machine. Repository metadata is included so a script can also be
 // the first node; subsequent shared-layout nodes reuse the same checkout and
 // its workspace-local Git index flags.
-func (e *Engine) dispatchRunnerScript(ctx context.Context, runnerID string, run domain.Run, generation int, nodeID, workspace, language, script, artifactDirectory string, artifacts []domain.ArtifactContract, sb *runEnvironment, gitToken, gitUserName, gitUserEmail string, assets domain.AgentAssetBundle, sink runtime.EventSink) (string, error) {
+func (e *Engine) dispatchRunnerScript(ctx context.Context, runnerID string, run domain.Run, generation int, nodeID, workspace, language, script, artifactDirectory string, artifacts []domain.ArtifactContract, sb *runEnvironment, gitToken, gitUserName, gitUserEmail string, assets domain.AgentAssetBundle, sink runtime.EventSink, scriptArgs ...string) (string, error) {
 	if err := e.requireRunnerRepositoryCapabilities(runnerID, run.RepositoryContexts()); err != nil {
 		return "", err
 	}
 	if err := e.requireRunnerProvider(runnerID, "terminal"); err != nil {
 		return "", err
 	}
-	command := script
-	if strings.EqualFold(strings.TrimSpace(language), "python") {
-		command = "python3 -c " + shellSingleQuote(script)
-	}
 	invocation := &domain.RunnerInvocation{
 		RunID: run.ID, NodeID: nodeID, Artifacts: artifacts, ArtifactDirectory: artifactDirectory, Assets: assets, MCPCallServers: assets.MCPServers, HumanContext: run.HumanContext}
 	bindRunnerRepositories(invocation, run, gitUserName, gitUserEmail)
+	spec, err := e.runnerSandboxSpec(run)
+	if err != nil {
+		return "", err
+	}
+	command := script
+	if spec.Profile.Driver == domain.SandboxDriverWindowsDirect {
+		if runnerID != spec.Profile.DirectRunnerID || artifactDirectory != "" {
+			return "", fmt.Errorf("invalid Windows script target")
+		}
+		invocation.DirectScriptLanguage = language
+		invocation.DirectWorkBranches = workBranchManifest(run.RepositoryContexts())
+	} else if strings.EqualFold(strings.TrimSpace(language), "python") {
+		command = "python3 -c " + shellSingleQuote(script)
+	}
 	reported := sb.reportedOutputs(nodeID)
 	e.setRunnerArtifactInputs(run, nodeID, invocation, reported)
 	if reported != nil {
@@ -509,17 +519,14 @@ func (e *Engine) dispatchRunnerScript(ctx context.Context, runnerID string, run 
 		RunnerID:    runnerID,
 		Provider:    "terminal",
 		Command:     command,
+		Args:        scriptArgs,
+		Sandbox:     spec,
 		Workspace:   workspace,
 		Status:      domain.RunnerTaskQueued,
 		MaxAttempts: 1,
 		RunID:       run.ID,
 		NodeID:      nodeID,
 		Invocation:  invocation,
-	}
-	var err error
-	task.Sandbox, err = e.runnerSandboxSpec(run)
-	if err != nil {
-		return "", err
 	}
 	task.ProjectCredentialIDs = run.WorkflowSnapshot.ProjectCredentialIDs
 	if err := validateRunnerArtifactPayload(run, task); err != nil {

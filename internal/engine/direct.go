@@ -23,6 +23,14 @@ func (e *Engine) requireDirectBinding(wf domain.WorkflowDefinition, ec domain.Te
 	if ec.WorkspaceRunID != "" || ec.ParentRunID != "" {
 		return fmt.Errorf("Windows direct execution requires a new workspace")
 	}
+	for _, node := range wf.Nodes {
+		if node.Type != "script" && node.Type != "command" {
+			continue
+		}
+		if normalizeExecutionScope(node.ExecutionScope) != domain.ExecutionScopeRun || len(routeLabels(wf, node.ID)) != 0 || node.RunOnWorkspaceRebuild {
+			return fmt.Errorf("Windows direct script %s requires run scope without routing or rebuild scripts", node.ID)
+		}
+	}
 	if err := e.requireWorkflowRunner(ec.ProjectID, ec.ResponsibleUserID, p.DirectRunnerID); err != nil {
 		return err
 	}

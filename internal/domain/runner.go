@@ -762,17 +762,21 @@ func publicRunnerRepository(repository RunnerRepository) RunnerRepository {
 // credentials are included only when the runtime selects personal credentials
 // and are scrubbed from durable storage when the task finishes.
 type RunnerInvocation struct {
-	ArchivedFiles   []WorkspaceArtifactFile `json:"archivedFiles,omitempty"`
-	RunID           string                  `json:"runId,omitempty"`
-	NodeID          string                  `json:"nodeId,omitempty"`
-	InvocationID    string                  `json:"invocationId,omitempty"`
-	Language        string                  `json:"language,omitempty"`
-	ResumeSessionID string                  `json:"resumeSessionId,omitempty"`
-	GateResultPath  string                  `json:"gateResultPath,omitempty"`
-	DisableBrowser  bool                    `json:"disableBrowser,omitempty"`
-	Executor        ExecutorDefinition      `json:"executor"`
-	Agent           AgentDefinition         `json:"agent"`
-	Assets          AgentAssetBundle        `json:"assets"`
+	// DirectScriptLanguage marks raw Windows workflow scripts. A terminal gate
+	// command has no such marker and must never be interpreted as PowerShell.
+	DirectScriptLanguage string                  `json:"directScriptLanguage,omitempty"`
+	DirectWorkBranches   string                  `json:"directWorkBranches,omitempty"`
+	ArchivedFiles        []WorkspaceArtifactFile `json:"archivedFiles,omitempty"`
+	RunID                string                  `json:"runId,omitempty"`
+	NodeID               string                  `json:"nodeId,omitempty"`
+	InvocationID         string                  `json:"invocationId,omitempty"`
+	Language             string                  `json:"language,omitempty"`
+	ResumeSessionID      string                  `json:"resumeSessionId,omitempty"`
+	GateResultPath       string                  `json:"gateResultPath,omitempty"`
+	DisableBrowser       bool                    `json:"disableBrowser,omitempty"`
+	Executor             ExecutorDefinition      `json:"executor"`
+	Agent                AgentDefinition         `json:"agent"`
+	Assets               AgentAssetBundle        `json:"assets"`
 	// Artifacts are the node's artifact contracts: the runner uploads the
 	// content of each declared path when it completes, and the engine writes
 	// them into the run workspace so verification and handoff keep working.

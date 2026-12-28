@@ -978,6 +978,14 @@ func (d *Daemon) executeTerminal(ctx context.Context, task domain.RunnerTask) ex
 		}
 	}
 	command := runtime.CommandSpec{Argv: []string{"sh", "-lc", task.Command}, Provider: "script"}
+	if runnerTaskSandboxDriver(task) == domain.SandboxDriverWindowsDirect {
+		var cleanup func()
+		command, cleanup, err = directScript(task, workspace)
+		if err != nil {
+			return execResult{status: domain.RunnerTaskFailed, exitCode: -1, errMsg: err.Error()}
+		}
+		defer cleanup()
+	}
 	if task.Invocation != nil {
 		servers := task.Invocation.MCPCallServers
 		if len(servers) == 0 {

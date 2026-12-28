@@ -12,7 +12,7 @@ import (
 func TestWindowsDirectTask(t *testing.T) {
 	d := &Daemon{cfg: Config{Direct: true, TerminalOnly: true, DefaultWorkspaceRoot: t.TempDir()}, state: daemonState{RunnerID: "win"}}
 	p := domain.SandboxProfile{Driver: domain.SandboxDriverWindowsDirect, ProjectID: "p", ID: "windows-direct-p-win", DirectRunnerID: "win"}
-	task := domain.RunnerTask{ID: "script", RunID: "r", RunnerID: "win", Provider: "terminal", Workspace: "runs/r/workspace", NodeID: "n", Command: "echo ok", Invocation: &domain.RunnerInvocation{RunID: "r", NodeID: "n"}, Sandbox: &domain.RunnerSandboxSpec{Profile: p}}
+	task := domain.RunnerTask{ID: "script", RunID: "r", RunnerID: "win", Provider: "terminal", Workspace: "runs/r/workspace", NodeID: "n", Command: "echo ok", Invocation: &domain.RunnerInvocation{DirectScriptLanguage: "powershell", RunID: "r", NodeID: "n"}, Sandbox: &domain.RunnerSandboxSpec{Profile: p}}
 	if runtime.GOOS != "windows" {
 		if d.cfg.ValidateMode() == nil || d.validateDirectTask(task) == nil {
 			t.Fatal("direct enabled outside Windows")

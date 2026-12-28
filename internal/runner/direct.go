@@ -34,9 +34,10 @@ func (d *Daemon) validateDirectTask(t domain.RunnerTask) error {
 	if t.Action == domain.RunnerTaskActionCleanupRun {
 		return nil
 	}
-	if d.cfg.TerminalOnly && (t.Action != "" || t.Provider != terminalProviderKind || t.Command == "" ||
-		t.Invocation == nil || t.Invocation.RunID != t.RunID || t.Invocation.NodeID == "" ||
-		t.Invocation.NodeID != t.NodeID || len(invocationRepositories(t.Invocation)) != 0) {
+	if t.Command != "" && (t.Provider != terminalProviderKind || t.Invocation == nil || t.Invocation.DirectScriptLanguage == "" || t.Invocation.RunID != t.RunID || t.Invocation.NodeID == "" || t.Invocation.NodeID != t.NodeID) {
+		return fmt.Errorf("Windows direct commands require a typed workflow script")
+	}
+	if d.cfg.TerminalOnly && (t.Action != "" || t.Command == "" || len(invocationRepositories(t.Invocation)) != 0) {
 		return fmt.Errorf("terminal-only accepts only repository-free workflow scripts")
 	}
 	return nil

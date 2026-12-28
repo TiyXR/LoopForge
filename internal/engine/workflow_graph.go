@@ -197,7 +197,14 @@ func validateWithStore(st *repo.Store, wf domain.WorkflowDefinition) error {
 	ids := make(map[string]bool, len(wf.Nodes))
 	for _, n := range wf.Nodes {
 		ids[n.ID] = true
-		if err := validateNode(wf.ID, n); err != nil {
+		direct := false
+		if len(n.ScriptArgs) > 0 || (n.Type == "script" && n.ScriptLanguage != "" && n.ScriptLanguage != "shell" && n.ScriptLanguage != "python") {
+			if st != nil && !wf.AutoSelectSandbox {
+				p, ok := st.WorkflowSandbox(wf.SandboxProfileID)
+				direct = ok && p.Driver == domain.SandboxDriverWindowsDirect
+			}
+		}
+		if err := validateNodeMode(wf.ID, n, direct); err != nil {
 			return err
 		}
 	}
@@ -219,6 +226,13 @@ func validateWithStore(st *repo.Store, wf domain.WorkflowDefinition) error {
 // onFailure/executionScope/retryStrategy enums and its artifact contracts.
 // workflowID guards sop nodes against referencing their own workflow.
 func validateNode(workflowID string, n domain.WorkflowNode) error {
+	return validateNodeMode(workflowID, n, false)
+}
+
+func validateNodeMode(workflowID string, n domain.WorkflowNode, direct bool) error {
+	if len(n.ScriptArgs) > 0 && (!direct || n.Type != "script") {
+		return fmt.Errorf("node %s scriptArgs require a Windows direct script", n.ID)
+	}
 	switch n.Type {
 	case "agent", "approval":
 	case "sop":
@@ -237,7 +251,7 @@ func validateNode(workflowID string, n domain.WorkflowNode) error {
 		if language == "" {
 			language = "shell"
 		}
-		if language != "shell" && language != "python" {
+		if language != "shell" && language != "python" && !(direct && (language == "powershell" || language == "pwsh" || language == "cmd")) {
 			return fmt.Errorf("node %s has invalid scriptLanguage %q", n.ID, language)
 		}
 		if strings.TrimSpace(script) == "" {

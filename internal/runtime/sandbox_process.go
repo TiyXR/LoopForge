@@ -281,7 +281,7 @@ func (s *processSandbox) command(ctx context.Context, command CommandSpec, base 
 	if command.OwnProcessGroup {
 		// A conversation CLI is stopped with its whole process group; bwrap's
 		// own PID namespace then takes every descendant down with it.
-		configureOwnedProcessGroup(cmd)
+		configureOwnedProcessGroup(cmd, command.WindowsNewConsole)
 	}
 	switch s.driver {
 	case "seatbelt":

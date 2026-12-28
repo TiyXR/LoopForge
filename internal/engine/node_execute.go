@@ -974,24 +974,36 @@ func (e *Engine) executeNode(ctx context.Context, runID string, wf domain.Workfl
 				language = "shell"
 			}
 			started := time.Now()
+			direct := profile.Driver == domain.SandboxDriverWindowsDirect
 			command := script
-			if language == "python" {
+			if direct && (language == "" || language == "shell") {
+				language = "powershell"
+			}
+			if !direct && language == "python" {
 				command = "python3 -c " + shellSingleQuote(script)
 			}
 			routeFile := ""
 			outputContracts := effectiveNode.ArtifactOutputs
 			if len(routeLabels(wf, node.ID)) > 0 {
+				if direct {
+					return "", fmt.Errorf("Windows direct script routing is unsupported")
+				}
 				routeFile = scriptRouteFile(current, node.ID, executionAttempt)
 				command = "mkdir -p " + shellSingleQuote(filepath.Dir(routeFile)) + " && rm -f " + shellSingleQuote(routeFile) + " && export LOOPFORGE_ROUTE_FILE=\"$PWD/" + routeFile + "\"\n" + command
 				outputContracts = append(append([]domain.ArtifactContract{}, outputContracts...), domain.ArtifactContract{Name: "__loopforge_route", Path: routeFile})
 			}
 			rawOutput, runErr := executeForTargets(current, node.ExecutionScope, func(target executionTarget) (string, error) {
-				bound := bindExecutionTarget(command, target)
+				bound, dispatchLanguage := command, language
+				if !direct {
+					bound, dispatchLanguage = bindExecutionTarget(command, target), "shell"
+				} else if target.Repository != nil || e.defaultExecutionRunner(current) == "" {
+					return "", fmt.Errorf("Windows direct script requires a bound runner and run scope")
+				}
 				targetSink := executionTargetSink(sink, target)
 				scriptAssets := e.resolveRunScriptMCPAssets(current)
 				if execMachine := e.defaultExecutionRunner(current); execMachine != "" {
 					workspace := runnerWorkspaceRel(current, node.ID)
-					return e.dispatchRunnerScript(ctx, execMachine, current, executionGeneration, node.ID, workspace, "shell", bound, target.directory(), outputContracts, sb, sb.credentialSnapshot().GitHTTPCredentials["github.com"].Token, sb.credentialSnapshot().GitUserName, sb.credentialSnapshot().GitUserEmail, scriptAssets, targetSink)
+					return e.dispatchRunnerScript(ctx, execMachine, current, executionGeneration, node.ID, workspace, dispatchLanguage, bound, target.directory(), outputContracts, sb, sb.credentialSnapshot().GitHTTPCredentials["github.com"].Token, sb.credentialSnapshot().GitUserName, sb.credentialSnapshot().GitUserEmail, scriptAssets, targetSink, node.ScriptArgs...)
 				}
 				if err := runtime.ProvisionMCPAssets(ctx, sb, sb.Workspace(), scriptAssets, targetSink); err != nil {
 					return "", err
@@ -1721,6 +1733,14 @@ func (e *Engine) completeSkippedPreviewBuild(runID string, node domain.WorkflowN
 }
 
 func scriptLanguageLabel(language string) string {
+	switch language {
+	case "powershell":
+		return "Windows PowerShell"
+	case "pwsh":
+		return "PowerShell"
+	case "cmd":
+		return "cmd"
+	}
 	if language == "python" {
 		return "Python"
 	}

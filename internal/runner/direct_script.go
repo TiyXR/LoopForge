@@ -1,0 +1,71 @@
+package runner
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+
+	"agentflow/internal/domain"
+	"agentflow/internal/runtime"
+)
+
+// directScript uses structured arguments and the original source. Never feed
+// commands prepared for a POSIX gate or a legacy task into a Windows shell.
+func directScript(task domain.RunnerTask, workspace string) (runtime.CommandSpec, func(), error) {
+	cmd := runtime.CommandSpec{Provider: "script", WindowsNewConsole: true}
+	cleanup := func() {}
+	inv := task.Invocation
+	env := map[string]string{"AGENTFLOW_WORKSPACE": workspace, "AGENTFLOW_EXECUTION_SCOPE": domain.ExecutionScopeRun, "AGENTFLOW_WORK_BRANCHES": inv.DirectWorkBranches}
+	switch inv.DirectScriptLanguage {
+	case "powershell", "pwsh":
+		// -Command works on Windows PowerShell without changing execution policy.
+		// Splat literal strings so argument contents cannot become expressions.
+		var code strings.Builder
+		code.WriteString("[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n$ErrorActionPreference = 'Stop'\n$lfArgs = @(\n")
+		for _, arg := range task.Args {
+			code.WriteString("'" + strings.ReplaceAll(arg, "'", "''") + "'\n")
+		}
+		code.WriteString(")\n& {\n" + task.Command + "\n} @lfArgs\nif (!$?) { if ($LASTEXITCODE) {exit $LASTEXITCODE}; exit 1 }")
+		cmd.Argv = []string{inv.DirectScriptLanguage + ".exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", code.String()}
+	case "python":
+		binary, err := exec.LookPath("python.exe")
+		if err != nil || strings.Contains(strings.ToLower(binary), `\microsoft\windowsapps\`) {
+			return cmd, cleanup, fmt.Errorf("Python interpreter python.exe not installed on this runner")
+		}
+		cmd.Argv = append([]string{binary, "-X", "utf8", "-u", "-c", task.Command}, task.Args...)
+	case "cmd":
+		// Only a generated basename is passed through /c. Batch arguments are
+		// quoted in the file, never joined onto cmd.exe's command line.
+		var args strings.Builder
+		for _, arg := range task.Args {
+			if strings.ContainsAny(arg, "\x00\r\n\"%") {
+				return cmd, cleanup, fmt.Errorf("batch argument contains a quote, percent sign, newline or NUL")
+			}
+			args.WriteString(" \"" + arg + "\"")
+		}
+		f, err := os.CreateTemp(workspace, "lf-*.cmd")
+		if err != nil {
+			return cmd, cleanup, err
+		}
+		cleanup = func() { _ = os.Remove(f.Name()) }
+		body := "@echo off\r\nchcp 65001 >nul || exit /b 1\r\n"
+		if len(task.Args) > 0 {
+			body += "call :lf_script" + args.String() + "\r\nexit /b %errorlevel%\r\n:lf_script\r\n"
+		}
+		_, err = f.WriteString(body + strings.ReplaceAll(strings.ReplaceAll(task.Command, "\r\n", "\n"), "\n", "\r\n") + "\r\n")
+		closeErr := f.Close()
+		if err == nil {
+			err = closeErr
+		}
+		if err != nil {
+			cleanup()
+			return cmd, func() {}, err
+		}
+		cmd.Argv = []string{"cmd.exe", "/d", "/v:off", "/c", filepath.Base(f.Name())}
+	default:
+		return cmd, cleanup, fmt.Errorf("unsupported direct script language %q", inv.DirectScriptLanguage)
+	}
+	return runtime.WithCommandEnvironment(cmd, env), cleanup, nil
+}
