@@ -13,6 +13,13 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+func TestSingleConsole(t *testing.T) {
+	if singleConsole(0, 7) != 0 || singleConsole(0x100, 0) != 0 || singleConsole(0x100, ^uint32(0)) != 0 ||
+		singleConsole(0x110, 7) != 7 {
+		t.Fatal("invalid physical console selection")
+	}
+}
+
 func TestSelectActive(t *testing.T) {
 	list := []windows.WTS_SESSION_INFO{{SessionID: 0}, {SessionID: 1}, {SessionID: 2, State: windows.WTSDisconnected}, {SessionID: 3}, {SessionID: 4}}
 	for _, tc := range []struct {

@@ -66,7 +66,7 @@ func TestDesktopLifecycle(t *testing.T) {
 				return desktop.Session{ID: 2}, nil
 			}
 			return desktop.Session{ID: 1}, nil
-		}, desktopClient{graphics: func(ctx context.Context, _ runner.LocalExecute) error {
+		}, desktopClient{graphics: func(ctx context.Context, _ runner.LocalExecute, _ func() error) error {
 			called <- true
 			cancel()
 			<-ctx.Done()
@@ -104,14 +104,14 @@ func TestDesktopCodexEntry(t *testing.T) {
 			started, release := make(chan struct{}), make(chan struct{})
 			var snapshot func() bool
 			client := desktopClient{
-				graphics: func(ctx context.Context, execute runner.LocalExecute) error {
+				graphics: func(ctx context.Context, execute runner.LocalExecute, recheck func() error) error {
 					connections.Add(1)
-					if mode != "field" {
+					if mode != "field" || recheck() != nil {
 						return errors.New("missing development path")
 					}
 					locked.Store(true)
 					_, err := execute(ctx, domain.RunnerTask{Provider: domain.WindowsDesktopProvider}, nil)
-					if !errors.Is(err, desktop.ErrLocked) {
+					if !errors.Is(err, desktop.ErrLocked) || ctx.Err() == nil {
 						return errors.New("script did not recheck session")
 					}
 					return nil
@@ -132,7 +132,7 @@ func TestDesktopCodexEntry(t *testing.T) {
 					}
 					return mode != "unavailable"
 				},
-				development: func(ctx context.Context, execute runner.LocalExecute, ready func() bool, changes <-chan struct{}) error {
+				development: func(ctx context.Context, execute runner.LocalExecute, recheck func() error, ready func() bool, changes <-chan struct{}) error {
 					connections.Add(1)
 					if mode == "field" {
 						return errors.New("development on field machine")

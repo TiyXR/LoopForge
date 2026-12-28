@@ -113,6 +113,37 @@ func TestServiceDesktopCodexConfig(t *testing.T) {
 	}
 }
 
+func TestConsoleActivation(t *testing.T) {
+	p := desktopPresence{DesktopConfigured: true, DesktopCode: 11, DesktopStage: "session_enumerate", DesktopWin32: 259}
+	calls := 0
+	start := func(_ context.Context, _, _ string, console uint32) (desktop.Session, error) {
+		calls++
+		if console != 7 {
+			t.Fatal("wrong console")
+		}
+		return desktop.Session{ID: console}, nil
+	}
+	activate := func() int { return activateDesktop(t.Context(), serviceConfig{}, p, start) }
+	if activate() != 11 || calls != 0 {
+		t.Fatal("scheduled without listener")
+	}
+	p.ConsoleCandidate = 7
+	if activate() != 0 || calls != 1 || readiness("ready", presence{Online: true, desktopPresence: p}, true) != 11 {
+		t.Fatal("activation must not imply readiness")
+	}
+	for _, wrong := range []desktop.Session{{ID: 8}, {ID: 7, Protocol: 2}} {
+		if activateDesktop(t.Context(), serviceConfig{}, p, func(context.Context, string, string, uint32) (desktop.Session, error) {
+			return wrong, nil
+		}) != 11 {
+			t.Fatal("wrong activation target")
+		}
+	}
+	p.DesktopStage = "pipe_console_peer"
+	if activate() != 11 || calls != 1 {
+		t.Fatal("schedule after peer failure")
+	}
+}
+
 func TestServiceDesktopActivation(t *testing.T) {
 	for _, tc := range []struct {
 		err  error
@@ -126,7 +157,7 @@ func TestServiceDesktopActivation(t *testing.T) {
 	}
 	calls := 0
 	cfg := serviceConfig{desktopSID: "fixture", desktopCodexExe: testDesktopCodexExe}
-	start := func(ctx context.Context, sid, codexExe string) (desktop.Session, error) {
+	start := func(ctx context.Context, sid, codexExe string, console uint32) (desktop.Session, error) {
 		calls++
 		if sid != "fixture" || codexExe != testDesktopCodexExe {
 			t.Fatal("wrong target")
@@ -239,7 +270,7 @@ func TestServiceDesktopHostEvents(t *testing.T) {
 					return desktop.Session{}, ctx.Err()
 				}
 			}
-			host.listen = func(c context.Context, sid string, id uint32) (*runner.LocalEndpoint, error) {
+			host.listen = func(c context.Context, sid string, id uint32, console bool) (*runner.LocalEndpoint, error) {
 				if sid != "fixture" || id == 0 {
 					return nil, desktop.ErrSession
 				}
@@ -501,7 +532,7 @@ func TestServiceDesktopListenerDiagnostic(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		host := newDesktopHost(ctx, "private fixture")
 		host.selectSession = func(string) (desktop.Session, error) { return desktop.Session{ID: 7}, nil }
-		host.listen = func(context.Context, string, uint32) (*runner.LocalEndpoint, error) { return nil, err }
+		host.listen = func(context.Context, string, uint32, bool) (*runner.LocalEndpoint, error) { return nil, err }
 		updates := make(chan desktopPresence, 1)
 		go observeDesktop(ctx, host, nil, updates)
 		var sample desktopPresence

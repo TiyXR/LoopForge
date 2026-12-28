@@ -27,8 +27,8 @@ func desktopCLI(args []string) int {
 }
 
 type desktopClient struct {
-	graphics    func(context.Context, runner.LocalExecute) error
-	development func(context.Context, runner.LocalExecute, func() bool, <-chan struct{}) error
+	graphics    func(context.Context, runner.LocalExecute, func() error) error
+	development func(context.Context, runner.LocalExecute, func() error, func() bool, <-chan struct{}) error
 	probe       func(context.Context, string) bool
 }
 
@@ -48,12 +48,8 @@ func desktopCodexAvailable(ctx context.Context, binary string) bool {
 }
 
 func (c desktopClient) run(ctx context.Context, check func() error, binary string) error {
-	if binary == "" {
-		return c.graphics(ctx, runner.NewDesktopExecutor(check, "", nil))
-	}
-	// One query per verified session. Reconnects and task checks only sample
-	// its result. Keep graphics available while discovery runs or if it fails.
 	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	checkSession := func() error {
 		err := check()
 		if err != nil {
@@ -61,6 +57,11 @@ func (c desktopClient) run(ctx context.Context, check func() error, binary strin
 		}
 		return err
 	}
+	if binary == "" {
+		return c.graphics(ctx, runner.NewDesktopExecutor(checkSession, "", nil), checkSession)
+	}
+	// One query per verified session. Reconnects and task checks only sample
+	// its result. Keep graphics available while discovery runs or if it fails.
 	var available atomic.Bool
 	ready := func() bool { return ctx.Err() == nil && available.Load() }
 	changes := make(chan struct{}, 1)
@@ -76,7 +77,7 @@ func (c desktopClient) run(ctx context.Context, check func() error, binary strin
 			changes <- struct{}{}
 		}
 	}()
-	err := c.development(ctx, runner.NewDesktopExecutor(checkSession, binary, ready), ready, changes)
+	err := c.development(ctx, runner.NewDesktopExecutor(checkSession, binary, ready), checkSession, ready, changes)
 	cancel()
 	<-done
 	return err

@@ -18,6 +18,7 @@ const (
 type desktopPresence struct {
 	DesktopConfigured   bool
 	DesktopSession      uint32
+	ConsoleCandidate    uint32 // private activation hint, never a verified session
 	DesktopConnected    bool
 	DesktopAdapterReady bool
 	CodexReady          bool
@@ -80,7 +81,15 @@ func desktopInstallResult(err error) int {
 }
 
 // Installer only. A scheduling request does not prove that the pipe is ready.
-func activateDesktop(ctx context.Context, cfg serviceConfig, p desktopPresence, start func(context.Context, string, string) (desktop.Session, error)) int {
+func activateDesktop(ctx context.Context, cfg serviceConfig, p desktopPresence, start func(context.Context, string, string, uint32) (desktop.Session, error)) int {
+	if p.ConsoleCandidate != 0 && !p.DesktopConnected && p.DesktopSession == 0 &&
+		p.DesktopCode == desktopUnconfirmed && p.DesktopStage == "session_enumerate" && p.DesktopWin32 == uint32(windows.ERROR_NO_MORE_ITEMS) {
+		session, err := start(ctx, cfg.desktopSID, cfg.desktopCodexExe, p.ConsoleCandidate)
+		if err == nil && (session.ID != p.ConsoleCandidate || session.Protocol != 0) {
+			return desktopUnconfirmed
+		}
+		return desktopResult(err)
+	}
 	if p.DesktopCode == desktopWaiting || p.DesktopCode == desktopConflict {
 		return 0
 	} // preserve the trigger, status reports the reason
@@ -93,7 +102,7 @@ func activateDesktop(ctx context.Context, cfg serviceConfig, p desktopPresence, 
 	if p.DesktopConnected {
 		return 0
 	}
-	session, err := start(ctx, cfg.desktopSID, cfg.desktopCodexExe)
+	session, err := start(ctx, cfg.desktopSID, cfg.desktopCodexExe, 0)
 	if desktop.IsWaiting(err) {
 		return 0
 	}
@@ -122,6 +131,16 @@ func observeDesktop(ctx context.Context, host *desktopHost, events <-chan uint32
 		var failure *desktop.Failure
 		if errors.As(err, &failure) {
 			p.DesktopStage, p.DesktopWin32 = failure.Stage, failure.Win32
+		}
+		if host.candidate != 0 {
+			if p.DesktopConnected {
+				p.DesktopSession = host.candidate
+				p.DesktopCode, p.DesktopStage, p.DesktopWin32 = 0, "", 0
+			} else if rejected := host.current.Load().ConsoleFailure(); rejected != nil {
+				p.DesktopStage, p.DesktopWin32 = rejected.Stage, rejected.Win32
+			} else {
+				p.ConsoleCandidate = host.candidate
+			}
 		}
 		p.CodexReady = ready && host.CodexReady()
 		select {

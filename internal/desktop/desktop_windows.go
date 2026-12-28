@@ -27,6 +27,20 @@ type Session struct {
 	Protocol uint16 // 0 console, 2 RDP
 }
 
+const singleUserTS = 0x100 // VER_SUITE_SINGLEUSERTS
+
+// SingleConsole returns a physical console candidate, never its owner or lock state.
+func SingleConsole() uint32 {
+	return singleConsole(windows.RtlGetVersion().SuiteMask, windows.WTSGetActiveConsoleSessionId())
+}
+
+func singleConsole(suite uint16, id uint32) uint32 {
+	if suite&singleUserTS == 0 || id == ^uint32(0) {
+		return 0
+	}
+	return id
+}
+
 // Failure exposes only a fixed operation and a numeric code to service status.
 // The cause preserves the original classification for callers and retries.
 type Failure struct {
@@ -114,8 +128,7 @@ func selectActive(list []windows.WTS_SESSION_INFO, matches func(uint32) (bool, e
 	return check(target)
 }
 
-// CheckCurrent is for the desktop process before opening the local client.
-// It only queries its own session, even when other users are connected.
+// CheckCurrent runs under the designated user's non-elevated token.
 func CheckCurrent(userSID string) (Session, error) {
 	sid, err := parseUser(userSID)
 	if err != nil {
@@ -142,7 +155,20 @@ func CheckCurrent(userSID string) (Session, error) {
 	if id == 0 {
 		return Session{}, ErrSession
 	}
-	return inspect(id)
+	s, err := inspect(id)
+	if err != nil || s.Protocol != 0 || windows.RtlGetVersion().SuiteMask&singleUserTS == 0 {
+		return s, err
+	}
+	// The service may see only a physical console ID. Independently resolve
+	// the unique unlocked owner before connecting and before executing.
+	selected, err := Select(userSID)
+	if err != nil {
+		return Session{}, err
+	}
+	if selected != s || SingleConsole() != s.ID {
+		return Session{}, ErrSession
+	}
+	return s, nil
 }
 
 var querySession = windows.NewLazySystemDLL("wtsapi32.dll").NewProc("WTSQuerySessionInformationW")

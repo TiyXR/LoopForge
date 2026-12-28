@@ -61,10 +61,13 @@ func Install(ctx context.Context, userSID, codexExe string) error {
 
 // StartCurrent requests activation, not readiness. ErrWaiting or ErrLocked
 // leaves the logon/unlock triggers installed. Only the pipe can prove readiness.
-func StartCurrent(ctx context.Context, userSID, codexExe string) (Session, error) {
+func StartCurrent(ctx context.Context, userSID, codexExe string, console uint32) (Session, error) {
 	s, err := Select(userSID)
 	if err != nil {
 		return Session{}, err
+	}
+	if console != 0 && (s != (Session{ID: console}) || SingleConsole() != console) {
+		return Session{}, ErrSession
 	}
 	if err = schedule(ctx, userSID, codexExe, s.ID, startTask); err != nil {
 		return Session{}, err

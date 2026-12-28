@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"agentflow/internal/desktop"
 	"agentflow/internal/domain"
 )
 
@@ -24,12 +25,19 @@ var (
 // Each connection carries at most one attempt. Never requeue a sent task on
 // a replacement connection. The daemon retains ownership of leases and results.
 type LocalEndpoint struct {
-	desktop bool
-	mu      sync.Mutex
-	idle    *localConn
-	peerPID uint32
-	seen    int64
-	changes chan struct{}
+	desktop        bool
+	mu             sync.Mutex
+	idle           *localConn
+	peerPID        uint32
+	seen           int64
+	changes        chan struct{}
+	consoleFailure *desktop.Failure
+}
+
+func (e *LocalEndpoint) ConsoleFailure() *desktop.Failure {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.consoleFailure
 }
 
 type localConn struct {
@@ -91,6 +99,7 @@ func (e *LocalEndpoint) accept(ctx context.Context, c net.Conn, pid uint32, seen
 	c.SetReadDeadline(time.Time{})
 	link := &localConn{Conn: c, replies: make(chan localReply), done: make(chan struct{})}
 	e.mu.Lock()
+	e.consoleFailure = nil
 	e.peerPID, e.seen = pid, seen
 	if ready {
 		e.idle = link

@@ -29,7 +29,7 @@ func localFixture(t *testing.T, desktop bool, check peerCheck, execute LocalExec
 	path := fmt.Sprintf(`\\.\pipe\AgentFlowRunner.Test.%d.%d`, os.Getpid(), testPipeSequence.Add(1))
 	ctx, closeServer := context.WithCancel(t.Context())
 	t.Cleanup(closeServer)
-	ep, err := listenLocal(ctx, path, user.User.Sid, check, desktop)
+	ep, err := listenLocal(ctx, path, user.User.Sid, check, desktop, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -155,6 +155,69 @@ func TestDesktopTargetFailure(t *testing.T) {
 	}
 }
 
+func TestConsolePipePeer(t *testing.T) {
+	id := desktop.SingleConsole()
+	if id == 0 || !desktopPeer(id)(uint32(os.Getpid())) {
+		t.Skip("requires this process to run on the single physical console")
+	}
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, candidate := range []uint32{id + 1, id} {
+		path := fmt.Sprintf(`\\.\pipe\AgentFlowRunner.Test.%d.%d`, os.Getpid(), testPipeSequence.Add(1))
+		ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+		ep, err := listenLocal(ctx, path, user.User.Sid, nil, true, candidate)
+		if err != nil {
+			cancel()
+			t.Fatal(err)
+		}
+		client, stop := context.WithCancel(ctx)
+		done := make(chan error, 1)
+		go func() {
+			done <- runLocalClient(client, path, testPeer, true, func(_ context.Context, task domain.RunnerTask, _ func(domain.RunnerTaskEvent) error) (CompleteRequest, error) {
+				if candidate != id || task.Provider != domain.WindowsDesktopProvider || task.ID != "task" {
+					t.Error("unexpected task")
+				}
+				code := 17
+				return CompleteRequest{Status: domain.RunnerTaskFailed, ExitCode: &code}, nil
+			})
+		}()
+		select {
+		case <-ep.Changes():
+		case <-ctx.Done():
+			stop()
+			cancel()
+			t.Fatal("no peer decision")
+		}
+		pid, _, ready := ep.Snapshot()
+		failure := ep.ConsoleFailure()
+		task := fixtureTask()
+		task.Provider = domain.WindowsDesktopProvider
+		result, dispatchErr := ep.Execute(ctx, task, nil)
+		stop()
+		if err := <-done; err != nil {
+			cancel()
+			t.Fatal(err)
+		}
+		for ep.Connected() && ctx.Err() == nil {
+			select {
+			case <-ep.Changes():
+			case <-ctx.Done():
+			}
+		}
+		cancel()
+		if candidate == id {
+			if !testPeer(pid) || !ready || failure != nil || ep.Connected() || dispatchErr != nil || result.ExitCode == nil || *result.ExitCode != 17 {
+				t.Fatalf("unconfirmed pipe peer: %v", failure)
+			}
+			t.Log("same-handle PID and console session confirmed, synthetic exit 17, disconnected")
+		} else if pid != 0 || ready || failure == nil || failure.Stage != "pipe_console_peer" || dispatchErr != ErrLocalUnavailable {
+			t.Fatal("wrong console accepted or missing diagnostic")
+		}
+	}
+}
+
 func TestDesktopPipeDiagnostic(t *testing.T) {
 	user, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil {
@@ -162,7 +225,7 @@ func TestDesktopPipeDiagnostic(t *testing.T) {
 	}
 	path := fmt.Sprintf(`\\.\pipe\AgentFlowRunner.Test.%d.%d`, os.Getpid(), testPipeSequence.Add(1))
 	listen := func() error {
-		_, err := listenLocal(t.Context(), path, user.User.Sid, testPeer, true)
+		_, err := listenLocal(t.Context(), path, user.User.Sid, testPeer, true, 0)
 		return err
 	}
 	if err := listen(); err != nil {
@@ -187,7 +250,7 @@ func TestServicePipeWrongPeerOrMissingAdapter(t *testing.T) {
 		t.Fatal("unexpected readiness")
 	}
 	var failure *desktop.Failure
-	if _, err := ListenDesktop(t.Context(), "S-1-1-0", 1); !errors.As(err, &failure) || failure.Stage != "target_type" || failure.Win32 != 0 {
+	if _, err := ListenDesktop(t.Context(), "S-1-1-0", 1, false); !errors.As(err, &failure) || failure.Stage != "target_type" || failure.Win32 != 0 {
 		t.Fatalf("unexpected broad desktop SID result: %v", err)
 	}
 }
@@ -365,7 +428,7 @@ func TestServicePipeProcessReplacement(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := fmt.Sprintf(`\\.\pipe\AgentFlowRunner.ChildTest.%d`, os.Getpid())
-	e, err := listenLocal(t.Context(), path, user.User.Sid, func(pid uint32) bool { return pid != uint32(os.Getpid()) }, false)
+	e, err := listenLocal(t.Context(), path, user.User.Sid, func(pid uint32) bool { return pid != uint32(os.Getpid()) }, false, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
