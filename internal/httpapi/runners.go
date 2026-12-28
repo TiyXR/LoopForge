@@ -1006,6 +1006,10 @@ func (h *runnersHandlers) runnerTasksCollection(c *gin.Context) {
 			return
 		}
 		input.Provider = strings.TrimSpace(input.Provider)
+		if strings.EqualFold(input.Provider, domain.WindowsDesktopProvider) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "windows-desktop requires a bound workflow script"})
+			return
+		}
 		if input.Provider == "" {
 			c.JSON(http.StatusBadRequest, map[string]string{"error": "provider 不能为空"})
 			return
@@ -1101,11 +1105,11 @@ func (h *runnersHandlers) runnerTaskClaim(c *gin.Context) {
 			if err != nil || !claimed {
 				return task, claimed, err
 			}
-			system := task.Action == domain.RunnerTaskActionWindowsSystemScript
+			directOnly := task.Action == domain.RunnerTaskActionWindowsSystemScript || task.Provider == domain.WindowsDesktopProvider
 			var profile domain.SandboxProfile
 			if task.Sandbox != nil {
 				profile = task.Sandbox.Profile
-			} else if !system {
+			} else if !directOnly {
 				return task, claimed, nil
 			}
 			switch {
@@ -1113,12 +1117,12 @@ func (h *runnersHandlers) runnerTaskClaim(c *gin.Context) {
 				err = errors.New(domain.RunnerPrivilegedSandboxUpgradeMessage)
 			case profile.HasCPUMemoryLimits() && !input.SupportsDockerSandboxLimits:
 				err = errors.New(domain.RunnerDockerSandboxLimitsUpgradeMessage)
-			case system || profile.Driver == domain.SandboxDriverWindowsDirect:
+			case directOnly || profile.Driver == domain.SandboxDriverWindowsDirect:
 				err = h.engine.ValidateDirectClaim(task, runner.ID)
 			case task.RunID != "" && task.Action == "":
 				err = domain.ValidateFrozenSandbox(profile)
 			}
-			if err == nil && task.RunID != "" && task.Action == "" {
+			if err == nil && task.RunID != "" && task.Action == "" && !directOnly {
 				task.ProjectCredentialEnv, err = h.runnerTaskProjectCredentialEnv(c.Request.Context(), task, runner)
 			}
 			if err != nil {
@@ -1444,6 +1448,10 @@ func (h *runnersHandlers) runnerTaskComplete(c *gin.Context) {
 		return
 	}
 	if err := h.repo.CompleteRunnerTask(c.Param("id"), runner.ID, input.Status, input.ExitCode, input.Result, input.Error, input.Artifacts, input.Outputs, time.Now().UTC()); err != nil {
+		if err == repo.ErrDesktopOutput {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
 		if err == repo.ErrRunnerTaskLeaseLost {
 			c.JSON(http.StatusConflict, map[string]string{"error": "task lease lost"})
 			return

@@ -528,25 +528,31 @@ func (e *Engine) dispatchRunnerScript(ctx context.Context, runnerID string, run 
 		NodeID:      nodeID,
 		Invocation:  invocation,
 	}
+	task.ProjectCredentialIDs = run.WorkflowSnapshot.ProjectCredentialIDs
 	if spec.Profile.Driver == domain.SandboxDriverWindowsDirect {
+		if nodesByID(run.WorkflowSnapshot)[nodeID].WindowsExecution == domain.WindowsExecutionDesktop {
+			task.Provider = domain.WindowsDesktopProvider
+			invocation.FreshOutputFiles = invocation.OutputFiles
+			invocation.RetainedOutputSHA256 = nil
+			invocation.RecoverOutputs = false
+		}
 		task.Action, err = directScriptAction(run, task)
 		if err != nil {
 			return "", err
 		}
 	}
-	task.ProjectCredentialIDs = run.WorkflowSnapshot.ProjectCredentialIDs
 	if err := validateRunnerArtifactPayload(run, task); err != nil {
 		return "", err
 	}
 	if err := e.repo.QueueRunnerTaskAtLease(task, e.instanceID, generation); err != nil {
 		return "", err
 	}
-	e.notifyRunnerDispatch("terminal")
+	e.notifyRunnerDispatch(task.Provider)
 	if sink != nil {
 		sink(domain.TelemetryEvent{
 			Category: "sandbox", Name: "runner.dispatch", Phase: "start",
 			Message:    fmt.Sprintf("脚本下发到执行机器 %s（task=%s）", runnerID, task.ID),
-			Attributes: map[string]any{"provider": "terminal", "runnerId": runnerID, "taskId": task.ID},
+			Attributes: map[string]any{"provider": task.Provider, "runnerId": runnerID, "taskId": task.ID},
 		})
 	}
 	final, err := e.awaitRunnerTask(ctx, task.ID, sink)
@@ -858,7 +864,20 @@ func (e *Engine) awaitRunnerTask(ctx context.Context, taskID string, sink runtim
 	var lastEventSeq int64
 	lastStatus := ""
 	reportStatus := func(task domain.RunnerTask) {
-		if sink == nil || task.Status == lastStatus {
+		if sink == nil {
+			return
+		}
+		if task.Status == domain.RunnerTaskQueued && task.Provider == domain.WindowsDesktopProvider {
+			r, ok := e.repo.Runner(task.RunnerID)
+			if ok && r.WindowsDesktopStatus() == domain.RuntimeStatusOffline {
+				if lastStatus != "waiting_desktop" {
+					sink(domain.TelemetryEvent{Category: "sandbox", Name: "runner.waiting_desktop", Phase: "progress", Message: "等待桌面", Provider: task.Provider})
+				}
+				lastStatus = "waiting_desktop"
+				return
+			}
+		}
+		if task.Status == lastStatus {
 			return
 		}
 		lastStatus = task.Status

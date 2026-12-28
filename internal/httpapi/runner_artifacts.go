@@ -1,7 +1,9 @@
 package httpapi
 
 import (
+	"bufio"
 	"errors"
+	"io"
 	"net/http"
 	"slices"
 	"strings"
@@ -36,6 +38,10 @@ func (h *runnersHandlers) runnerTaskOutputFile(c *gin.Context) {
 	if !ok {
 		return
 	}
+	if task.Provider == domain.WindowsDesktopProvider && (task.StartedAt == nil || task.DesiredState != "") {
+		c.JSON(http.StatusConflict, gin.H{"error": "desktop attempt is not running"})
+		return
+	}
 	path := c.Query("path")
 	if !domain.SafeWorkspaceRelPath(path) || !slices.Contains(task.Invocation.OutputFiles, path) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "file is not an output of this task"})
@@ -45,7 +51,19 @@ func (h *runnersHandlers) runnerTaskOutputFile(c *gin.Context) {
 		c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": domain.ErrArtifactTooLarge.Error()})
 		return
 	}
-	blob, err := h.repo.SaveArtifactBlob(c.Request.Context(), task.RunID, domain.RunnerOutputBlobID(task.ID, path), c.Request.Body)
+	var source io.Reader = c.Request.Body
+	if task.Provider == domain.WindowsDesktopProvider {
+		// Reject a mislabeled stream before the immutable output is stored.
+		// Window identity and content are verified in the user session.
+		reader := bufio.NewReader(source)
+		header, _ := reader.Peek(512)
+		if http.DetectContentType(header) != "image/png" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "desktop output must be a PNG"})
+			return
+		}
+		source = reader
+	}
+	blob, err := h.repo.SaveArtifactBlob(c.Request.Context(), task.RunID, domain.RunnerOutputBlobID(task.ID, path), source)
 	if err != nil {
 		status := http.StatusInternalServerError
 		if errors.Is(err, domain.ErrArtifactTooLarge) {

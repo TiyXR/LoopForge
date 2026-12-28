@@ -436,3 +436,122 @@ func TestRunnerSessionLookup(t *testing.T) {
 		t.Fatal("expired session resolved")
 	}
 }
+
+func TestWindowsDesktopQueue(t *testing.T) {
+	s := newTestRunner(t)
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	const desktop = "windows-desktop"
+	r := domain.Runner{ID: "win", Name: "win", OS: "windows", Status: domain.RunnerStatusOnline, RunnerVersion: domain.RunnerVersionDockerExit, Runtimes: []domain.RunnerRuntime{
+		{Provider: "terminal", Status: "online", Capabilities: []string{domain.WindowsDirectCapability}},
+		{Provider: desktop, Status: "offline"},
+	}}
+	must(s.PutRunner(r))
+	queue := func(id, provider string) {
+		must(s.PutRunnerTask(domain.RunnerTask{ID: id, RunnerID: r.ID, Provider: provider, MaxAttempts: 1}))
+	}
+	queue("screen", desktop)
+	providers := []string{desktop, "terminal"}
+	ok, err := s.RunnerTaskAvailable(r.ID, providers)
+	must(err)
+	if ok {
+		t.Error("offline desktop announced available")
+	}
+	claim := func(want string) {
+		t.Helper()
+		task, ok, err := s.ClaimRunnerTask(r.ID, providers, time.Now(), time.Minute)
+		must(err)
+		if task.ID != want || ok != (want != "") {
+			t.Errorf("claimed %q, want %q", task.ID, want)
+		}
+	}
+	claim("")
+	queue("ordinary", "terminal")
+	claim("ordinary")
+	if v, _ := s.RunnerTask("screen"); v.Status != domain.RunnerTaskQueued || v.Attempt != 0 {
+		t.Errorf("desktop status=%s attempt=%d", v.Status, v.Attempt)
+	}
+	must(s.CancelRunnerTask("screen", time.Now()))
+	if v, _ := s.RunnerTask("screen"); v.Status != domain.RunnerTaskCanceled {
+		t.Error("waiting cancellation failed")
+	}
+	queue("ready", desktop)
+	r.Runtimes[1].Status = "online"
+	must(s.PutRunner(r))
+	claim("ready")
+	r.Runtimes[1].Status = "offline"
+	must(s.PutRunner(r))
+	if err := s.StartRunnerTask("ready", r.ID, time.Now()); err != ErrRunnerTaskLeaseLost {
+		t.Fatal("started after logout", err)
+	}
+	queue("waiting", desktop)
+	_, err = s.ExpireRunnerTasks(time.Now().Add(3 * time.Minute))
+	must(err)
+	if v, _ := s.RunnerTask("waiting"); v.Status != domain.RunnerTaskQueued {
+		t.Fatal("expired configured desktop")
+	}
+	r.Runtimes[1].Status = domain.RuntimeStatusDisabled
+	must(s.PutRunner(r))
+	_, err = s.ExpireRunnerTasks(time.Now().Add(3 * time.Minute))
+	must(err)
+	if v, _ := s.RunnerTask("waiting"); v.Status != domain.RunnerTaskFailed {
+		t.Fatal("waited for unsupported desktop")
+	}
+}
+
+func TestWindowsDesktopCompletionWithoutFiles(t *testing.T) {
+	s := newTestRunner(t)
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := domain.Runner{ID: "win", Name: "win", OS: "windows", Status: domain.RunnerStatusOnline, RunnerVersion: domain.RunnerVersionDockerExit, Runtimes: []domain.RunnerRuntime{
+		{Provider: "terminal", Status: "online", Capabilities: []string{domain.WindowsDirectCapability}},
+		{Provider: domain.WindowsDesktopProvider, Status: "online"},
+	}}
+	must(s.PutRunner(r))
+	zero, nonzero := 0, 23
+	for _, tc := range []struct {
+		id            string
+		start, cancel bool
+		code          *int
+		final         string
+	}{
+		{"before-start", false, false, &zero, domain.RunnerTaskFailed},
+		{"after-cancel", true, true, &zero, domain.RunnerTaskCanceled},
+		{"nonzero", true, false, &nonzero, domain.RunnerTaskFailed},
+		{"no-exit", true, false, nil, domain.RunnerTaskFailed},
+		{"success", true, false, &zero, domain.RunnerTaskSuccess},
+	} {
+		must(s.PutRunnerTask(domain.RunnerTask{ID: tc.id, RunnerID: r.ID, Provider: domain.WindowsDesktopProvider}))
+		task, ok, err := s.ClaimRunnerTask(r.ID, []string{domain.WindowsDesktopProvider}, time.Now(), time.Minute)
+		must(err)
+		if !ok || task.ID != tc.id {
+			t.Fatal(tc.id)
+		}
+		if tc.start {
+			must(s.StartRunnerTask(tc.id, r.ID, time.Now()))
+		}
+		if tc.cancel {
+			must(s.CancelRunnerTask(tc.id, time.Now()))
+		}
+		err = s.CompleteRunnerTask(tc.id, r.ID, domain.RunnerTaskSuccess, tc.code, "", "", nil, nil, time.Now())
+		if tc.final != domain.RunnerTaskSuccess {
+			if err != ErrDesktopOutput {
+				t.Errorf("%s: unexpected success receipt result %v", tc.id, err)
+				continue
+			}
+			err = s.CompleteRunnerTask(tc.id, r.ID, tc.final, nil, "", "", nil, nil, time.Now())
+		}
+		must(err)
+		if v, _ := s.RunnerTask(tc.id); v.Status != tc.final {
+			t.Errorf("%s: stored %s", tc.id, v.Status)
+		}
+	}
+}
