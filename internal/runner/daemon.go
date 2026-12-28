@@ -466,6 +466,10 @@ func (d *Daemon) currentRuntimes() []domain.RunnerRuntime {
 	if d.cfg.WindowsService && !d.backgroundReady() {
 		return nil
 	}
+	return d.configuredRuntimes()
+}
+
+func (d *Daemon) configuredRuntimes() []domain.RunnerRuntime {
 	d.mu.Lock()
 	runtimes := append([]domain.RunnerRuntime(nil), d.runtimes...)
 	d.mu.Unlock()
@@ -569,8 +573,15 @@ func (d *Daemon) heartbeat(ctx context.Context) {
 		Status:                 "idle",
 		RunningTasks:           int(atomic.LoadInt32(&d.running)),
 		Version:                runnerVersion,
-		Runtimes:               d.currentRuntimes(),
 		NativeSandboxAvailable: runtime.NativeSandboxAvailable(domain.SandboxDriverNative),
+	}
+	// A service attempt consumes the idle pipe until the worker reconnects.
+	// Keep the configured capabilities in the busy heartbeat only. Claims
+	// and start checks still require a ready endpoint.
+	if d.cfg.WindowsService && req.RunningTasks > 0 && d.cfg.Direct && d.cfg.BackgroundWorker != nil {
+		req.Runtimes = d.configuredRuntimes()
+	} else {
+		req.Runtimes = d.currentRuntimes()
 	}
 	if !d.awaitingRunLimit.Load() {
 		concurrency := d.taskConcurrency()

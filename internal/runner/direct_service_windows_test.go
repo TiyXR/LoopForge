@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"agentflow/internal/domain"
+	"agentflow/internal/repo"
 	"golang.org/x/sys/windows"
 )
 
@@ -264,5 +265,126 @@ func TestDesktopServiceBoundaries(t *testing.T) {
 	got = d.dispatchBackground(t.Context(), task)
 	if got.Outputs == nil || got.Outputs.RecoveryState != domain.RunRecoveryRetryDecision || got.ExitCode != nil || uploads.Load() != 0 || desk.calls.Load() != 2 || bg.calls.Load() != 0 {
 		t.Fatal("unexpected retry", got)
+	}
+}
+
+func TestDesktopServiceBusyHeartbeat(t *testing.T) {
+	systemToolsOnly(t)
+	store, err := repo.OpenTest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(store.Close)
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := domain.Runner{ID: "target", Name: "win", OS: "windows", Status: domain.RunnerStatusOnline, RunnerVersion: Version()}
+	must(store.PutRunner(r))
+	queue := func(id string) {
+		must(store.PutRunnerTask(domain.RunnerTask{ID: id, Provider: domain.WindowsDesktopProvider, RunnerID: r.ID}))
+	}
+	queue("waiting")
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	started, release := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	ep, stop := localFixture(t, false, testPeer, func(ctx context.Context, v domain.RunnerTask, emit func(domain.RunnerTaskEvent) error) (CompleteRequest, error) {
+		if calls.Add(1) == 1 {
+			close(started)
+		}
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return CompleteRequest{}, ctx.Err()
+		}
+		return RunBackgroundScript(ctx, v, emit)
+	})
+	waitLocal(t, ep, true)
+	reports := make(chan HeartbeatRequest, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/runners/heartbeat" {
+			var req HeartbeatRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Error(err)
+			}
+			reports <- req
+		}
+		fmt.Fprint(w, "{}")
+	}))
+	defer srv.Close()
+	desk := &testBackgroundWorker{}
+	d := &Daemon{cfg: Config{WindowsService: true, Direct: true, BackgroundWorker: ep, DesktopWorker: desk, DefaultWorkspaceRoot: t.TempDir()}, state: daemonState{RunnerID: r.ID}, client: NewClient(srv.URL)}
+	d.refreshRuntimes(ctx)
+	beat := func() domain.Runner {
+		t.Helper()
+		d.heartbeat(ctx)
+		select {
+		case report := <-reports:
+			now := time.Now()
+			must(store.RunnerHeartbeat(r.ID, report, now, now.Add(time.Hour)))
+			v, _ := store.Runner(r.ID)
+			t.Logf("heartbeat=%s tasks=%d terminal=%v desktop=%s capacity=%d", report.Status, report.RunningTasks, v.SupportsWindowsDirect(), v.WindowsDesktopStatus(), d.claimCapacity())
+			return v
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+			return domain.Runner{}
+		}
+	}
+	if beat().WindowsDesktopStatus() != domain.RuntimeStatusOffline || d.claimCapacity() != 1 {
+		t.Fatal("idle")
+	}
+	task := fixtureTask()
+	task.Workspace, task.Command = "runs/run/workspace", "Write-Output 'ordinary'"
+	d.running = 1
+	done := make(chan CompleteRequest, 1)
+	go func() { done <- d.dispatchBackground(ctx, task) }()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if ep.Ready() || !ep.Connected() || d.claimCapacity() != 0 {
+		t.Fatal("not busy")
+	}
+	busy := beat()
+	_, err = store.ExpireRunnerTasks(time.Now().Add(3 * time.Minute))
+	must(err)
+	v, _ := store.RunnerTask("waiting")
+	close(release)
+	result := <-done
+	d.running = 0
+	if result.Status != domain.RunnerTaskSuccess || !strings.Contains(result.Result, "ordinary") || calls.Load() != 1 {
+		t.Fatal(result)
+	}
+	if !busy.SupportsWindowsDirect() || busy.WindowsDesktopStatus() != domain.RuntimeStatusOffline || v.Status != domain.RunnerTaskQueued || v.Attempt != 0 {
+		t.Fatalf("waiting task=%s attempt=%d error=%s", v.Status, v.Attempt, v.Error)
+	}
+	waitLocal(t, ep, true)
+	desk.ready = true
+	if beat().WindowsDesktopStatus() != domain.RuntimeStatusOnline || d.claimCapacity() != 1 {
+		t.Fatal("not restored")
+	}
+	claimed, ok, err := store.ClaimRunnerTask(r.ID, d.availableProviders(), time.Now(), time.Minute)
+	must(err)
+	if !ok || claimed.ID != "waiting" || claimed.Attempt != 1 {
+		t.Fatal("desktop not claimed once")
+	}
+	queue("removed")
+	d.cfg.DesktopWorker = nil
+	if beat().WindowsDesktopStatus() != domain.RuntimeStatusDisabled {
+		t.Fatal("not removed")
+	}
+	_, err = store.ExpireRunnerTasks(time.Now().Add(3 * time.Minute))
+	must(err)
+	if v, _ := store.RunnerTask("removed"); v.Status != domain.RunnerTaskFailed {
+		t.Fatal("withdrawn desktop not expired")
+	}
+	stop()
+	waitLocal(t, ep, false)
+	if beat().SupportsWindowsDirect() || d.claimCapacity() != 0 {
+		t.Fatal("idle disconnected worker")
 	}
 }
