@@ -1526,6 +1526,48 @@ func TestAdaptersEmitVersionedPortableObservations(t *testing.T) {
 	}
 }
 
+func checkAgentBinding(t *testing.T, path, source string) {
+	t.Helper()
+	link, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if link.Mode()&os.ModeSymlink != 0 {
+		target, err := os.Readlink(path)
+		if err != nil || filepath.IsAbs(target) || filepath.Join(filepath.Dir(path), target) != source {
+			t.Fatalf("wrong binding %s -> %s: %v", path, target, err)
+		}
+		return
+	}
+	if runtime.GOOS != "windows" {
+		t.Fatalf("expected a relative symlink at %s", path)
+	}
+	err = filepath.WalkDir(source, func(name string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(source, name)
+		if err != nil {
+			return err
+		}
+		want, err := d.Info()
+		if err != nil {
+			return err
+		}
+		got, err := os.Lstat(filepath.Join(path, rel))
+		if err != nil {
+			return err
+		}
+		if got.IsDir() != want.IsDir() || !got.IsDir() && !os.SameFile(got, want) {
+			return fmt.Errorf("wrong Windows binding for %s", name)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestMaterializeProviderAssets(t *testing.T) {
 	assets := domain.AgentAssetBundle{
 		Rules:      []domain.RuleDefinition{{ID: "safe", Name: "Safety", Content: "Never leak secrets.", Priority: 100}},
@@ -1578,11 +1620,8 @@ func TestMaterializeProviderAssets(t *testing.T) {
 			if cfg.HookOutput != ".agentflow/runtime/invoke-1/observability/hooks.ndjson" {
 				t.Fatalf("CodeBuddy hook output is not invocation-scoped: %v", cfg.HookOutput)
 			}
-			for _, name := range []string{"hooks", "codebuddy-settings.json"} {
-				if info, err := os.Lstat(filepath.Join(agentRoot, name)); err != nil || info.Mode()&os.ModeSymlink == 0 {
-					t.Fatalf("CodeBuddy Agent binding %s is not a symlink: %v, %v", name, info, err)
-				}
-			}
+			checkAgentBinding(t, filepath.Join(agentRoot, "hooks"), filepath.Join(dir, ".agentflow", "hooks", "codebuddy"))
+			checkAgentBinding(t, filepath.Join(agentRoot, "codebuddy-settings.json"), filepath.Join(dir, ".agentflow", "config", "reviewer", "codebuddy-settings.json"))
 		case "codex":
 			if containsArg(cfg.Args, "--ignore-user-config") {
 				t.Fatalf("Codex user config must remain enabled for custom model providers: %v", cfg.Args)
@@ -1602,14 +1641,14 @@ func TestMaterializeProviderAssets(t *testing.T) {
 				t.Fatalf("%s: %v", path, err)
 			}
 		}
-		for _, name := range []string{"skills", "rules", "mcp", "agent-system.md", "mcp.json"} {
-			if info, err := os.Lstat(filepath.Join(agentRoot, name)); err != nil || info.Mode()&os.ModeSymlink == 0 {
-				t.Fatalf("agent binding %s is not a symlink: %v, %v", name, info, err)
-			}
+		bindings := filepath.Join(dir, ".agentflow", "bindings", "reviewer")
+		for _, name := range []string{"skills", "rules", "mcp"} {
+			checkAgentBinding(t, filepath.Join(agentRoot, name), filepath.Join(bindings, name))
 		}
-		if info, err := os.Lstat(filepath.Join(dir, ".agentflow", "bindings", "reviewer", "skills", "review")); err != nil || info.Mode()&os.ModeSymlink == 0 {
-			t.Fatalf("selected skill binding is not a symlink: %v, %v", info, err)
+		for _, name := range []string{"agent-system.md", "mcp.json"} {
+			checkAgentBinding(t, filepath.Join(agentRoot, name), filepath.Join(dir, ".agentflow", "config", "reviewer", name))
 		}
+		checkAgentBinding(t, filepath.Join(bindings, "skills", "review"), filepath.Join(dir, ".agentflow", "skills", "review"))
 		raw, _ := os.ReadFile(instruction)
 		if !strings.Contains(string(raw), "Never leak secrets") {
 			t.Fatalf("rule was not compiled for %s", kind)
@@ -1638,9 +1677,7 @@ func TestMaterializeKeepsAssetsAgentScopedAndRuntimeInvocationScoped(t *testing.
 		}
 	}
 	link := filepath.Join(dir, ".agentflow", "reviewer", "skills")
-	if info, err := os.Lstat(link); err != nil || info.Mode()&os.ModeSymlink == 0 {
-		t.Fatalf("Agent skill view is not a symlink: %v, %v", info, err)
-	}
+	checkAgentBinding(t, link, filepath.Join(dir, ".agentflow", "bindings", "reviewer", "skills"))
 	if _, err := os.Stat(filepath.Join(link, "review", "SKILL.md")); err != nil {
 		t.Fatalf("Agent skill link does not resolve: %v", err)
 	}
