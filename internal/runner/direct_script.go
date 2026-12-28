@@ -36,14 +36,16 @@ func directScript(task domain.RunnerTask, workspace string) (runtime.CommandSpec
 		}
 		cmd.Argv = append([]string{binary, "-X", "utf8", "-u", "-c", task.Command}, task.Args...)
 	case "cmd":
-		// Only a generated basename is passed through /c. Batch arguments are
-		// quoted in the file, never joined onto cmd.exe's command line.
-		var args strings.Builder
-		for _, arg := range task.Args {
+		// Run the file directly so cmd reports its exit code without reading
+		// %ERRORLEVEL%. Expand quoted data once, without CALL's second parse.
+		var args []string
+		for i, arg := range task.Args {
 			if strings.ContainsAny(arg, "\x00\r\n\"%") {
 				return cmd, cleanup, fmt.Errorf("batch argument contains a quote, percent sign, newline or NUL")
 			}
-			args.WriteString(" \"" + arg + "\"")
+			key := fmt.Sprintf("AGENTFLOW_BATCH_ARG_%d", i)
+			env[key] = "\"" + arg + "\""
+			args = append(args, "%"+key+"%")
 		}
 		f, err := os.CreateTemp(workspace, "lf-*.cmd")
 		if err != nil {
@@ -51,9 +53,7 @@ func directScript(task domain.RunnerTask, workspace string) (runtime.CommandSpec
 		}
 		cleanup = func() { _ = os.Remove(f.Name()) }
 		body := "@echo off\r\nchcp 65001 >nul || exit /b 1\r\n"
-		if len(task.Args) > 0 {
-			body += "call :lf_script" + args.String() + "\r\nexit /b %errorlevel%\r\n:lf_script\r\n"
-		}
+
 		_, err = f.WriteString(body + strings.ReplaceAll(strings.ReplaceAll(task.Command, "\r\n", "\n"), "\n", "\r\n") + "\r\n")
 		closeErr := f.Close()
 		if err == nil {
@@ -63,7 +63,7 @@ func directScript(task domain.RunnerTask, workspace string) (runtime.CommandSpec
 			cleanup()
 			return cmd, func() {}, err
 		}
-		cmd.Argv = []string{"cmd.exe", "/d", "/v:off", "/c", filepath.Base(f.Name())}
+		cmd.Argv = append([]string{"cmd.exe", "/d", "/v:off", "/c", filepath.Base(f.Name())}, args...)
 	default:
 		return cmd, cleanup, fmt.Errorf("unsupported direct script language %q", inv.DirectScriptLanguage)
 	}

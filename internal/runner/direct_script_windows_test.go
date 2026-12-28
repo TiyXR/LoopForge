@@ -67,6 +67,10 @@ func TestWindowsDirectScript(t *testing.T) {
  $args -join "|"`, "中 文", "a'\"$b", "", "尾"), 0, "中 文|a'\"$b||尾")
 	check(run("cmd", "echo 现场 %~1\r\nexit /b 23", "0.1.0.23 测试"), 23, "现场 0.1.0.23 测试")
 	check(run("cmd", "echo 现场 0.1.0.23"), 0, "现场 0.1.0.23")
+	for _, args := range [][]string{nil, {"argument"}} {
+		check(run("cmd", "set \"ERRORLEVEL=0\"\necho 现场 0.1.0.23\nexit /b 23", args...), 23, "现场 0.1.0.23")
+		check(run("cmd", "set \"ERRORLEVEL=23\"\necho 现场 0.1.0.23\nexit /b 0", args...), 0, "现场 0.1.0.23")
+	}
 	if matches, _ := filepath.Glob(filepath.Join(d.taskWorkspace(task), "lf-*.cmd")); len(matches) > 0 {
 		t.Fatal(matches)
 	}
