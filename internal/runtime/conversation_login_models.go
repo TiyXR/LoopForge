@@ -83,6 +83,9 @@ func DiscoverRunnerLoginModels(ctx context.Context, provider, binary string) ([]
 		}
 	}
 	cmd := exec.CommandContext(ctx, binary, args...)
+	if login.binding == BindCodex {
+		configureConsolelessCLI(cmd)
+	}
 	cmd.Dir, cmd.Env = root, environment
 	cmd.WaitDelay = time.Second
 	input, err := cmd.StdinPipe()

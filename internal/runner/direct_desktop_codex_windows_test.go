@@ -19,6 +19,8 @@ import (
 	"agentflow/internal/domain"
 	"agentflow/internal/gatemcp"
 	"agentflow/internal/runtime"
+
+	"golang.org/x/sys/windows"
 )
 
 func TestDesktopCodexAdmission(t *testing.T) {
@@ -59,6 +61,10 @@ func TestDesktopCodexChild(t *testing.T) {
 	mode := os.Getenv("T05_SYNTHETIC_CHILD")
 	if mode == "" {
 		return
+	}
+	hwnd, _, _ := windows.NewLazySystemDLL("kernel32.dll").NewProc("GetConsoleWindow").Call()
+	if hwnd != 0 && windows.IsWindowVisible(windows.HWND(hwnd)) {
+		os.Exit(26)
 	}
 	exe, err := os.Executable()
 	if err != nil || !strings.EqualFold(os.Args[0], exe) || len(os.Args) < 8 || !slices.Equal(os.Args[3:8], []string{"exec", "--json", "--sandbox", "workspace-write", "--skip-git-repo-check"}) {

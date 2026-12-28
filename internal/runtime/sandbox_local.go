@@ -65,6 +65,9 @@ func (s *localSandbox) command(ctx context.Context, command CommandSpec, base []
 		cmd.Env = upsertEnv(cmd.Env, "PWD", command.WorkingDir)
 	}
 	if command.OwnProcessGroup {
+		if command.Provider == "codex" && !command.WindowsNewConsole {
+			configureConsolelessCLI(cmd)
+		}
 		configureOwnedProcessGroup(cmd, command.WindowsNewConsole)
 	}
 	return cmd, nil

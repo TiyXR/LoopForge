@@ -8,6 +8,7 @@ import (
 
 	"agentflow/internal/desktop"
 	"agentflow/internal/domain"
+	"agentflow/internal/gitwork"
 	"agentflow/internal/runtime"
 )
 
@@ -67,7 +68,8 @@ func (d desktopExecutor) runCodex(ctx context.Context, t domain.RunnerTask, emit
 		return fail("open desktop workspace", err), nil
 	}
 	defer sb.Close(context.Background())
-	if err := d.checkout(taskRepositoryContext(ctx, t, sb, inv), workspace, inv); err != nil {
+	checkoutCtx := gitwork.WithoutConsole(taskRepositoryContext(ctx, t, sb, inv))
+	if err := d.checkout(checkoutCtx, workspace, inv); err != nil {
 		return fail("repository checkout", err), nil
 	}
 	if ctx.Err() != nil {
