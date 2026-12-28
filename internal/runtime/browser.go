@@ -25,6 +25,7 @@ import (
 
 	"agentflow/internal/domain"
 	"agentflow/internal/locale"
+	"agentflow/internal/processgroup"
 )
 
 //go:embed browser_assets/Dockerfile browser_assets/entrypoint.sh browser_assets/cdp-relay.mjs
@@ -41,6 +42,9 @@ const (
 // BrowserEnabled lets operators switch the per-run agent browser off with
 // AGENTFLOW_BROWSER=off; it is on by default.
 func BrowserEnabled() bool {
+	if goruntime.GOOS == "windows" {
+		return false
+	}
 	switch strings.ToLower(strings.TrimSpace(os.Getenv("AGENTFLOW_BROWSER"))) {
 	case "off", "0", "false", "no":
 		return false
@@ -336,6 +340,9 @@ func hostBrowserDir(runID string) string {
 }
 
 func ensureHostBrowser(ctx context.Context, workspace, runID string) (domain.MCPServerDefinition, error) {
+	if goruntime.GOOS == "windows" {
+		return domain.MCPServerDefinition{}, fmt.Errorf("Runner browser on Windows: %w", errors.ErrUnsupported)
+	}
 	hostBrowsers.Lock()
 	defer hostBrowsers.Unlock()
 	hostBrowsers.reaper.Do(func() { go reapHostBrowsers() })
@@ -365,12 +372,12 @@ func ensureHostBrowser(ctx context.Context, workspace, runID string) (domain.MCP
 			args = append(args, "--no-sandbox", "--disable-dev-shm-usage")
 		}
 		cmd := exec.Command(binary, append(args, "about:blank")...)
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-		if err := cmd.Start(); err != nil {
+		cleanupProcess, err := processgroup.Start(cmd)
+		if err != nil {
 			return domain.MCPServerDefinition{}, fmt.Errorf("启动 Chromium 失败: %w", err)
 		}
 		b = &hostBrowser{cmd: cmd, workspace: workspace, dir: dir, exited: make(chan struct{})}
-		go func() { _ = cmd.Wait(); close(b.exited) }()
+		go func() { _ = cmd.Wait(); cleanupProcess(); close(b.exited) }()
 		port, path, err := waitDevToolsActivePort(ctx, profile, b.exited)
 		if err != nil {
 			b.stop()
@@ -422,11 +429,11 @@ func waitDevToolsActivePort(ctx context.Context, profile string, exited <-chan s
 
 func (b *hostBrowser) stop() {
 	if b.cmd.Process != nil {
-		_ = syscall.Kill(-b.cmd.Process.Pid, syscall.SIGTERM)
+		_ = processgroup.Terminate(b.cmd.Process.Pid)
 		select {
 		case <-b.exited:
 		case <-time.After(3 * time.Second):
-			_ = syscall.Kill(-b.cmd.Process.Pid, syscall.SIGKILL)
+			_ = processgroup.Kill(b.cmd.Process.Pid)
 		}
 	}
 	_ = os.RemoveAll(b.dir)
@@ -495,19 +502,22 @@ func reapOrphanHostBrowsers() {
 			continue
 		}
 		if record.PID > 0 && processAlive(record.PID) {
-			_ = syscall.Kill(-record.PID, syscall.SIGKILL)
+			_ = processgroup.Kill(record.PID)
 		}
 		_ = os.RemoveAll(dir)
 	}
 }
 
 func processAlive(pid int) bool {
-	err := syscall.Kill(pid, 0)
+	err := processgroup.Probe(pid)
 	return err == nil || errors.Is(err, syscall.EPERM)
 }
 
 // FindChromium locates a Chromium-family binary for host drivers.
 func FindChromium() (string, error) {
+	if goruntime.GOOS == "windows" {
+		return "", fmt.Errorf("Runner browser on Windows: %w", errors.ErrUnsupported)
+	}
 	if path := strings.TrimSpace(os.Getenv("AGENTFLOW_CHROMIUM")); path != "" {
 		if _, err := os.Stat(path); err != nil {
 			return "", fmt.Errorf("AGENTFLOW_CHROMIUM=%s 不可用: %w", path, err)
@@ -544,7 +554,7 @@ func FindChromium() (string, error) {
 func lookupBrowserEndpoint(ctx context.Context, runID string) (browserEndpoint, bool) {
 	if raw, err := os.ReadFile(filepath.Join(hostBrowserDir(runID), "endpoint.json")); err == nil {
 		var record hostBrowserRecord
-		if json.Unmarshal(raw, &record) == nil && record.PID > 0 && syscall.Kill(record.PID, 0) == nil && hostDevToolsAlive(ctx, record.Port) {
+		if json.Unmarshal(raw, &record) == nil && record.PID > 0 && processgroup.Probe(record.PID) == nil && hostDevToolsAlive(ctx, record.Port) {
 			return browserEndpoint{Kind: "local", WebSocket: record.WebSocket, Workspace: record.Workspace}, true
 		}
 	}

@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 
 	"github.com/pelletier/go-toml/v2"
 )
@@ -173,7 +172,7 @@ func readCodexGitPath(path, prefix string) string {
 	const maxFileSize = 64 << 10
 	// Git metadata must be a small regular file. Avoid following a symlink or
 	// blocking on a special file even if metadata changes during discovery.
-	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	file, err := openCodexGitMetadata(path)
 	if err != nil {
 		return ""
 	}

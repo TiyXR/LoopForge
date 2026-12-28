@@ -2,9 +2,11 @@ package runtime
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"testing"
 
@@ -15,7 +17,14 @@ import (
 func TestWithRepositoryCacheForHostSideCheckout(t *testing.T) {
 	previous := RepositoryCacheRoot()
 	t.Cleanup(func() { repositoryCacheRoot.Store(previous) })
-	if err := SetRepositoryCacheRoot(t.TempDir()); err != nil {
+	err := SetRepositoryCacheRoot(t.TempDir())
+	if goruntime.GOOS == "windows" {
+		if !errors.Is(err, errors.ErrUnsupported) || RepositoryCacheRoot() != "" {
+			t.Fatalf("unexpected host cache on Windows: root=%q err=%v", RepositoryCacheRoot(), err)
+		}
+		return
+	}
+	if err != nil {
 		t.Fatal(err)
 	}
 	root := RepositoryCacheRoot()

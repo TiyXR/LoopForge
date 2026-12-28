@@ -1,3 +1,5 @@
+//go:build !windows
+
 package gitwork
 
 import (
@@ -135,7 +137,7 @@ func createReviewSnapshot(ctx context.Context, workspace *os.Root, source, targe
 }
 
 func readReviewObjectDir(workspace *os.Root, path string) ([]os.DirEntry, error) {
-	file, err := workspace.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	file, err := openMetadataFile(workspace, path)
 	if err != nil {
 		return nil, err
 	}
@@ -153,7 +155,7 @@ func isReviewObjectName(prefix, file string, size int) bool {
 }
 
 func snapshotReviewObject(workspace *os.Root, source, target string, remaining *int64) error {
-	file, err := workspace.OpenFile(source, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	file, err := openMetadataFile(workspace, source)
 	if err != nil {
 		return err
 	}
@@ -182,4 +184,8 @@ func snapshotReviewObject(workspace *os.Root, source, target string, remaining *
 		return fmt.Errorf("failed to prepare Git object snapshot")
 	}
 	return closeErr
+}
+
+func openMetadataFile(workspace *os.Root, path string) (*os.File, error) {
+	return workspace.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 }

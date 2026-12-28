@@ -5,6 +5,6 @@ import (
 	"syscall"
 )
 
-func artifactChangeTime(info os.FileInfo) syscall.Timespec {
-	return info.Sys().(*syscall.Stat_t).Ctimespec
+func artifactChangeTime(info os.FileInfo, _, _ string) (int64, error) {
+	return info.Sys().(*syscall.Stat_t).Ctimespec.Nano(), nil
 }

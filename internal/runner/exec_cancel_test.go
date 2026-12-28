@@ -7,20 +7,23 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
 
 	"agentflow/internal/domain"
+	"agentflow/internal/processgroup"
 )
 
 func TestTerminateProcessGroupPreservesWaitResult(t *testing.T) {
 	ready := filepath.Join(t.TempDir(), "ready")
 	cmd := exec.Command("/bin/sh", "-c", `trap 'exit 23' TERM; touch "$1"; while :; do sleep 0.1; done`, "sh", ready)
-	setProcessGroup(cmd)
-	if err := cmd.Start(); err != nil {
+	cleanup, err := processgroup.Start(cmd)
+	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(cleanup)
 	t.Cleanup(func() { _ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) })
 	done := make(chan struct{})
 	var waitErr error
@@ -52,5 +55,26 @@ func TestExecuteProcessCancellationReapsPromptly(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("cancellation blocked on repeated termination or a second Wait")
+	}
+}
+
+func TestExecuteHostCommandDoesNotHangOnDetachedGrandchildHoldingPipe(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("sh not available")
+	}
+	d, _, _ := managedTestDaemon(t, "", nil, nil, nil)
+	task := domain.RunnerTask{ID: "task-detached-child"}
+
+	start := time.Now()
+	res := d.executeProcess(context.Background(), task, []string{"/bin/sh", "-c", "(sleep 30 &) ; echo done-main"})
+	elapsed := time.Since(start)
+	if res.status != domain.RunnerTaskSuccess {
+		t.Fatalf("status=%q err=%q, want success", res.status, res.errMsg)
+	}
+	if !strings.Contains(res.result, "done-main") {
+		t.Fatalf("expected done-main in output, got %q", res.result)
+	}
+	if elapsed > 5*time.Second {
+		t.Fatalf("executeHostCommand hung waiting on detached grandchild: %v", elapsed)
 	}
 }

@@ -1,3 +1,5 @@
+//go:build !windows
+
 package runtime
 
 import (
@@ -37,11 +39,6 @@ type workspaceTerminal struct {
 	release func()
 	once    sync.Once
 }
-type TerminalResult struct {
-	ID     string `json:"id"`
-	Data   []byte `json:"data,omitempty"`
-	Exited bool   `json:"exited"`
-}
 
 // Handle is the legacy local-only terminal entry point. Production callers
 // should use HandleSandbox so terminals share the run's actual isolation driver.
@@ -69,12 +66,6 @@ func (p *TerminalPool) Handle(root, scope string, req domain.WorkspaceTerminalRe
 // Non-open operations do not need a sandbox and ignore release.
 func (p *TerminalPool) HandleSandbox(ctx context.Context, sandbox Sandbox, scope string, req domain.WorkspaceTerminalRequest, release func()) (TerminalResult, error) {
 	return p.HandleSandboxWithGit(ctx, sandbox, scope, req, release, TerminalGitCredentials{})
-}
-
-// TerminalGitCredentials contains only the credentials of the terminal's caller.
-type TerminalGitCredentials struct {
-	HTTPS   map[string]domain.GitHTTPExecutionCredential
-	SSHKeys map[string]string
 }
 
 // HandleSandboxWithGit binds the caller's Git credentials for the terminal's lifetime.

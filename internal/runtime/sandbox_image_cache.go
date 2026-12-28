@@ -11,9 +11,9 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"syscall"
 
 	"agentflow/internal/domain"
+	"agentflow/internal/filelock"
 )
 
 const (
@@ -129,7 +129,7 @@ func (c dockerImageCache) retain(ctx context.Context, image string) (func(), err
 	if err != nil {
 		return nil, err
 	}
-	if err := flock(ctx, f, syscall.LOCK_SH); err != nil {
+	if err := flock(ctx, f, filelock.TryShared); err != nil {
 		_ = f.Close()
 		return nil, err
 	}
@@ -187,8 +187,8 @@ func (c dockerImageCache) removeUnused(ctx context.Context, image string) (bool,
 		return false, err
 	}
 	defer f.Close()
-	err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
-	if err == syscall.EWOULDBLOCK || err == syscall.EAGAIN {
+	err = filelock.TryExclusive(f)
+	if filelock.Contended(err) {
 		return false, nil
 	}
 	if err != nil {

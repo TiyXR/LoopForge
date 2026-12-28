@@ -10,7 +10,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"time"
 
 	"agentflow/internal/domain"
@@ -122,25 +121,6 @@ func touchDependencyCacheRoot(root string) error {
 	}
 	now := time.Now()
 	return os.Chtimes(root, now, now)
-}
-
-func makePrivateDependencyCacheDirectory(path string) error {
-	if err := os.Mkdir(path, 0700); err != nil && !os.IsExist(err) {
-		return err
-	}
-	info, err := os.Lstat(path)
-	if err != nil {
-		return err
-	}
-	if !privateDependencyCacheDirectory(info) {
-		return fmt.Errorf("dependency cache must be a private, service-owned directory")
-	}
-	return nil
-}
-
-func privateDependencyCacheDirectory(info os.FileInfo) bool {
-	stat, ok := info.Sys().(*syscall.Stat_t)
-	return ok && int(stat.Uid) == os.Geteuid() && info.IsDir() && info.Mode().Perm() == 0700
 }
 
 func (s *dockerSandbox) matchesDependencyCacheMount(source, image string) bool {
