@@ -3,6 +3,7 @@ package runtime
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -38,8 +39,19 @@ func TestMaterializeSkillBinaryFiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Mode().Perm() != 0o755 {
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o755 {
 		t.Fatalf("executable bit not preserved: %v", info.Mode().Perm())
+	}
+	view := filepath.Join(workspace, ".agentflow", "fixer", "skills", "bin")
+	for _, name := range []string{"assets/logo.png", "scripts/check.sh"} {
+		src, err := os.Stat(filepath.Join(base, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		dst, err := os.Stat(filepath.Join(view, name))
+		if err != nil || !os.SameFile(src, dst) || src.Mode() != dst.Mode() {
+			t.Fatalf("skill view must preserve file identity and mode for %s: %v", name, err)
+		}
 	}
 
 	// run-context.json must not embed binary payloads.

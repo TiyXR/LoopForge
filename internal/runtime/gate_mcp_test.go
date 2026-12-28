@@ -86,8 +86,53 @@ func TestMaterializeInvocationInjectsGateMCP(t *testing.T) {
 	if args, ok := config.MCPServers[gateMCPServerID]["args"]; ok {
 		t.Fatalf("gate MCP has no command-line arguments, got args %s", args)
 	}
-	if info, err := os.Stat(filepath.Join(workspace, ".agentflow", "config", "reviewer", "gate-mcp")); err != nil || info.Mode().Perm()&0o111 == 0 {
+	binary := "gate-mcp" + gateMCPExecutableSuffix(goruntime.GOOS)
+	if info, err := os.Stat(filepath.Join(workspace, ".agentflow", "config", "reviewer", binary)); err != nil || !info.Mode().IsRegular() || info.Size() == 0 || goruntime.GOOS != "windows" && info.Mode().Perm()&0o111 == 0 {
+		t.Fatalf("invalid Gate executable: %v, %v", info, err)
+	}
+}
+
+func TestPrepareRemoteFinalGateView(t *testing.T) {
+	workspace := t.TempDir()
+	const result = ".agentflow/gate-results/n/attempt-1.json"
+	inv := RemoteInvocation{
+		InvocationID: "first", Driver: domain.SandboxDriverLocal,
+		Executor: domain.ExecutorDefinition{Kind: "codex", Binary: "fixture", Args: []string{"exec", "--json"}},
+		Agent:    domain.AgentDefinition{ID: "reviewer", Name: "Reviewer"},
+		Options:  InvocationOptions{GateResultPath: result, DisableBrowser: true, RunnerLogin: true},
+		Assets:   domain.AgentAssetBundle{MCPServers: []domain.MCPServerDefinition{{ID: gateMCPServerID, Command: "superseded"}}},
+	}
+	prepared, err := NewExecutorRunner().PrepareRemote(workspace, inv)
+	if err != nil {
 		t.Fatal(err)
+	}
+	if !strings.Contains(strings.Join(prepared.Command.Argv, " "), "submit_gate_result") {
+		t.Fatal("missing Gate tool in compiled command")
+	}
+	view := filepath.Join(workspace, ".agentflow", "reviewer")
+	read := func(name string) string {
+		t.Helper()
+		data, err := os.ReadFile(filepath.Join(view, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+	if !strings.Contains(read("agent-system.md"), gateMCPServerID) {
+		t.Fatal("missing final Gate hint")
+	}
+	for _, file := range []string{"mcp.json", "mcp/agentflow-gate.json"} {
+		text := read(file)
+		if !strings.Contains(text, result) || strings.Contains(text, "superseded") {
+			t.Fatalf("stale Gate binding in %s", file)
+		}
+	}
+	inv.InvocationID, inv.Options.GateResultPath, inv.Assets.MCPServers = "second", "", nil
+	if _, err := NewExecutorRunner().PrepareRemote(workspace, inv); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(view, "mcp", "agentflow-gate.json")); !os.IsNotExist(err) || strings.Contains(read("agent-system.md"), gateMCPServerID) || strings.Contains(read("mcp.json"), result) {
+		t.Fatal("previous attempt's Gate leaked into the new view")
 	}
 }
 

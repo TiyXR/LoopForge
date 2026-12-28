@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -109,9 +110,6 @@ func materializeInvocationForDriver(workspace, invocationID string, ex domain.Ex
 		if err := os.Mkdir(filepath.Join(bindingRoot, kind), 0o700); err != nil {
 			return compiled, err
 		}
-		if err := replaceRelativeSymlink(filepath.Join(agentRoot, kind), filepath.Join("..", "bindings", agentID, kind)); err != nil {
-			return compiled, err
-		}
 	}
 	lang := locale.Language(options.Language)
 	if lang == locale.English && options.LocalizeBuiltinAssets {
@@ -154,13 +152,8 @@ func materializeInvocationForDriver(workspace, invocationID string, ex domain.Ex
 	}
 	content := []byte(strings.Join(lines, "\n") + "\n")
 	agentSystemPath := filepath.Join(configRoot, "agent-system.md")
-	if err := os.WriteFile(agentSystemPath, content, 0o600); err != nil {
-		return compiled, err
-	}
-	if err := replaceRelativeSymlink(filepath.Join(agentRoot, "agent-system.md"), filepath.Join("..", "config", agentID, "agent-system.md")); err != nil {
-		return compiled, err
-	}
 	var skillPaths []string
+	var skillNames []string
 	for _, item := range selectedSkills {
 		// Another Agent running in parallel may be reading this skill; an
 		// unchanged skill is left in place instead of being recreated.
@@ -171,9 +164,10 @@ func materializeInvocationForDriver(workspace, invocationID string, ex domain.Ex
 			return compiled, err
 		}
 		skillPaths = append(skillPaths, item.root)
-		if err := replaceRelativeSymlink(filepath.Join(bindingRoot, "skills", item.id), filepath.Join("..", "..", "..", "skills", item.id)); err != nil {
-			return compiled, err
-		}
+		skillNames = append(skillNames, item.id)
+	}
+	if err := bindCatalogEntries(bindingRoot, "skills", skillNames); err != nil {
+		return compiled, err
 	}
 	// Repository-local MCP configuration is intentionally not discovered. The
 	// Agent definition is the sole allowlist for tools in unattended runs.
@@ -191,9 +185,9 @@ func materializeInvocationForDriver(workspace, invocationID string, ex domain.Ex
 	compiled.HasMCP = len(mergedMCP) > 0
 	if hint := mcpUsageHint(ex.Kind, mergedMCP, lang); hint != "" {
 		content = append(content, []byte("\n"+hint+browserUsageHint(mergedMCP, lang))...)
-		if err := os.WriteFile(agentSystemPath, content, 0o600); err != nil {
-			return compiled, err
-		}
+	}
+	if err := os.WriteFile(agentSystemPath, content, 0o600); err != nil {
+		return compiled, err
 	}
 	if err := materializeMCPDefinitions(workspace, bindingRoot, mergedMCP); err != nil {
 		return compiled, err
@@ -207,8 +201,17 @@ func materializeInvocationForDriver(workspace, invocationID string, ex domain.Ex
 	if err := os.WriteFile(filepath.Join(configRoot, "mcp.json"), mcpRaw, 0o600); err != nil {
 		return compiled, err
 	}
-	if err := replaceRelativeSymlink(filepath.Join(agentRoot, "mcp.json"), filepath.Join("..", "config", agentID, "mcp.json")); err != nil {
-		return compiled, err
+	// Publish the completed view. Windows without symlink privileges binds
+	// directory contents at this point, including the final Gate definition.
+	for _, kind := range []string{"skills", "rules", "mcp"} {
+		if err := replaceRelativeSymlink(filepath.Join(agentRoot, kind), filepath.Join("..", "bindings", agentID, kind)); err != nil {
+			return compiled, err
+		}
+	}
+	for _, name := range []string{"agent-system.md", "mcp.json"} {
+		if err := replaceRelativeSymlink(filepath.Join(agentRoot, name), filepath.Join("..", "config", agentID, name)); err != nil {
+			return compiled, err
+		}
 	}
 	provider := providerForKind(ex.Kind)
 	err = provider.Materialize(&providerMaterializeContext{
@@ -225,7 +228,7 @@ func materializeInvocationForDriver(workspace, invocationID string, ex domain.Ex
 // for agent-system.md. Rules are sorted in place by descending priority.
 func materializeAgentRules(workspace, bindingRoot string, rules []domain.RuleDefinition) ([]string, error) {
 	sort.Slice(rules, func(i, j int) bool { return rules[i].Priority > rules[j].Priority })
-	var lines []string
+	var lines, names []string
 	for _, v := range rules {
 		ruleID := safeID(v.ID)
 		if ruleID == "" {
@@ -235,17 +238,16 @@ func materializeAgentRules(workspace, bindingRoot string, rules []domain.RuleDef
 		if err := writeManagedFile(workspace, ruleFile, []byte(v.Content), 0o600); err != nil {
 			return nil, err
 		}
-		if err := replaceRelativeSymlink(filepath.Join(bindingRoot, "rules", ruleID+".md"), filepath.Join("..", "..", "..", "rules", ruleID+".md")); err != nil {
-			return nil, err
-		}
+		names = append(names, ruleID+".md")
 		lines = append(lines, "", "### "+v.Name, v.Content)
 	}
-	return lines, nil
+	return lines, bindCatalogEntries(bindingRoot, "rules", names)
 }
 
 // materializeMCPDefinitions writes each MCP server definition into the shared
 // .agentflow/mcp catalog and links it from the Agent's bindings.
 func materializeMCPDefinitions(workspace, bindingRoot string, servers []domain.MCPServerDefinition) error {
+	var names []string
 	for _, server := range servers {
 		serverID := safeID(server.ID)
 		if serverID == "" {
@@ -255,7 +257,17 @@ func materializeMCPDefinitions(workspace, bindingRoot string, servers []domain.M
 		if err := writeManagedFile(workspace, filepath.Join(workspace, ".agentflow", "mcp", serverID+".json"), definition, 0o600); err != nil {
 			return err
 		}
-		if err := replaceRelativeSymlink(filepath.Join(bindingRoot, "mcp", serverID+".json"), filepath.Join("..", "..", "..", "mcp", serverID+".json")); err != nil {
+		names = append(names, serverID+".json")
+	}
+	return bindCatalogEntries(bindingRoot, "mcp", names)
+}
+
+// A later definition (notably an injected Gate) can replace an earlier file
+// atomically. Bind each final catalog entry once, after all writes.
+func bindCatalogEntries(bindingRoot, kind string, names []string) error {
+	slices.Sort(names)
+	for _, name := range slices.Compact(names) {
+		if err := replaceRelativeSymlink(filepath.Join(bindingRoot, kind, name), filepath.Join("..", "..", "..", kind, name)); err != nil {
 			return err
 		}
 	}
@@ -333,7 +345,7 @@ func replaceRelativeSymlink(path, target string) error {
 	} else if !os.IsNotExist(err) {
 		return err
 	}
-	return os.Symlink(target, path)
+	return linkAgentView(target, path)
 }
 
 // EnsureControlRoot validates the only repository-adjacent directory the
