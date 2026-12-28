@@ -9,10 +9,46 @@ import (
 	"testing"
 	"time"
 
+	"agentflow/internal/runner"
+
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
 	"golang.org/x/sys/windows/svc/mgr"
 )
+
+type stopFixture struct {
+	st     svc.Status
+	result svc.Status
+}
+
+func (s *stopFixture) Query() (svc.Status, error) { return s.st, nil }
+func (s *stopFixture) Control(cmd svc.Cmd) (svc.Status, error) {
+	if cmd != svc.Stop {
+		return svc.Status{}, windows.ERROR_INVALID_PARAMETER
+	}
+	s.st = s.result
+	return svc.Status{State: svc.StopPending}, nil
+}
+
+func TestServiceStopResult(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		win, code uint32
+		want      int
+	}{
+		{"normal", 0, 0, 0},
+		{"timeout", uint32(windows.ERROR_SERVICE_SPECIFIC_ERROR), 7, stopTimeout},
+		{"registrationUnknown", uint32(windows.ERROR_SERVICE_SPECIFIC_ERROR), 6, unknownBinding},
+		{"win32", uint32(windows.ERROR_PROCESS_ABORTED), 0, scmFailure},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &stopFixture{st: svc.Status{State: svc.Running}, result: svc.Status{State: svc.Stopped, Win32ExitCode: tc.win, ServiceSpecificExitCode: tc.code}}
+			if got := waitService(s, "stop", runner.Config{}, 2*time.Second); got != tc.want {
+				t.Fatalf("stop returned %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
 
 func TestServiceConfigRoundTrip(t *testing.T) {
 	args := []string{"-server", "https://example.invalid/", "-state", `C:\Test 目录\state.json`, "-workspace", `D:\work space\`}
@@ -94,5 +130,38 @@ func TestServicePresenceFreshness(t *testing.T) {
 		if readPresence(path, pid).Online != (i == 0) {
 			t.Fatal("stale status", i)
 		}
+	}
+}
+
+func TestServiceStopHandlerFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want int
+	}{{"registrationUnknown", unknownBinding}, {"timeout", stopTimeout}} {
+		t.Run(tc.name, func(t *testing.T) {
+			if testing.Short() && tc.want == stopTimeout {
+				t.Skip("real handler timeout")
+			}
+			requests := make(chan svc.ChangeRequest, 1)
+			requests <- svc.ChangeRequest{Cmd: svc.Stop}
+			states := make(chan svc.Status, 3)
+			release := make(chan struct{})
+			defer close(release)
+			specific, code := runHandler(requests, states, fmt.Sprintf(`Local\RunnerStopTest-%d`, os.Getpid()), func(ctx context.Context) error {
+				<-ctx.Done()
+				if tc.want == stopTimeout {
+					<-release
+					return ctx.Err()
+				}
+				return runner.ErrServiceUnknown
+			})
+			if !specific || int(code) != tc.want {
+				t.Fatalf("handler specific=%v code=%d", specific, code)
+			}
+			s := &stopFixture{st: svc.Status{State: svc.Stopped, Win32ExitCode: uint32(windows.ERROR_SERVICE_SPECIFIC_ERROR), ServiceSpecificExitCode: code}}
+			if got := waitService(s, "stop", runner.Config{}, time.Second); got != tc.want {
+				t.Fatalf("stop returned %d", got)
+			}
+		})
 	}
 }

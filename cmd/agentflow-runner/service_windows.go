@@ -140,22 +140,46 @@ func serviceCommand(args []string) int {
 	if err != nil {
 		return scmFailure
 	}
+	// An already stopped service needs no new stop. Its old exit code
+	// belongs to the previous run, not this idempotent request.
+	if action == "stop" && st.State == svc.Stopped {
+		return 0
+	}
 	if action == "start" && st.State == svc.Stopped {
 		if err = s.Start(); err != nil && !errors.Is(err, windows.ERROR_SERVICE_ALREADY_RUNNING) {
 			return scmFailure
 		}
 	}
+	return waitService(s, action, installed, timeout)
+}
+
+type serviceControl interface {
+	Query() (svc.Status, error)
+	Control(svc.Cmd) (svc.Status, error)
+}
+
+func waitService(s serviceControl, action string, installed runner.Config, timeout time.Duration) int {
 	deadline := time.Now().Add(timeout)
 	sentStop := false
 	for {
-		st, err = s.Query()
+		st, err := s.Query()
 		if err != nil {
 			return scmFailure
 		}
-		if action == "stop" {
-			if st.State == svc.Stopped {
+		if st.State == svc.Stopped {
+			if action == "status" {
+				printStatus("stopped", presence{})
+			}
+			code := int(st.ServiceSpecificExitCode)
+			if st.Win32ExitCode == uint32(windows.ERROR_SERVICE_SPECIFIC_ERROR) && code >= badConfig && code <= stopTimeout {
+				return code
+			}
+			if action == "stop" && st.Win32ExitCode == 0 && code == 0 {
 				return 0
 			}
+			return scmFailure
+		}
+		if action == "stop" {
 			if st.State == svc.Running && !sentStop {
 				if _, err = s.Control(svc.Stop); err != nil {
 					return scmFailure
@@ -163,16 +187,6 @@ func serviceCommand(args []string) int {
 				sentStop = true
 			}
 		} else {
-			if st.State == svc.Stopped {
-				code := int(st.ServiceSpecificExitCode)
-				if action == "status" {
-					printStatus("stopped", presence{})
-				}
-				if code >= badConfig && code <= stopTimeout {
-					return code
-				}
-				return scmFailure
-			}
 			if st.State == svc.Running {
 				if action == "start" {
 					return 0

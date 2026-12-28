@@ -93,7 +93,9 @@ func (c *Client) do(ctx context.Context, method, path string, body any, out any)
 		responseLimit += domain.RunnerSSHKnownHostsWireLimit + domain.RunnerTaskAssetWireLimit
 	}
 	payload, _ := io.ReadAll(io.LimitReader(resp.Body, responseLimit))
-	if resp.StatusCode >= 400 {
+	// A service deliberately leaves redirects unfollowed. A JSON body
+	// on a redirect is not a heartbeat acknowledgement.
+	if resp.StatusCode >= 400 || (path == "/runners/heartbeat" && (resp.StatusCode < 200 || resp.StatusCode >= 300)) {
 		return runnerResponseError(method, path, resp.StatusCode, payload)
 	}
 	if out != nil && len(payload) > 0 {
@@ -168,7 +170,7 @@ func (c *Client) Register(ctx context.Context, bootstrapToken string, req Regist
 	defer resp.Body.Close()
 	payload, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("register: %s", strings.TrimSpace(string(payload)))
+		return nil, &runnerHTTPError{status: resp.StatusCode, detail: fmt.Sprintf("register: %s", strings.TrimSpace(string(payload)))}
 	}
 	if err := json.Unmarshal(payload, &out); err != nil {
 		return nil, fmt.Errorf("decode register response: %w", err)

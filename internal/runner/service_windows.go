@@ -111,6 +111,15 @@ func (d *Daemon) serviceSession(ctx context.Context) error {
 	name, _ := os.Hostname()
 	reply, err := d.client.Register(ctx, code, RegisterRequest{Name: name, OS: runtime.GOOS, Arch: runtime.GOARCH, Version: runnerVersion, MaxConcurrency: 1})
 	if err != nil {
+		// The native handler rejects invalid or consumed codes before
+		// persisting a runner. Only a fresh code can start a new attempt.
+		var response *runnerHTTPError
+		if errors.As(err, &response) && response.status == http.StatusUnauthorized {
+			if os.Remove(pending) != nil {
+				return ErrServiceStorage
+			}
+			return ErrServiceBinding
+		}
 		return ErrServiceUnknown
 	}
 	st = daemonState{RunnerID: reply.RunnerID, ServerURL: d.cfg.ServerURL, SessionToken: reply.SessionToken, ExpiresAt: reply.ExpiresAt}

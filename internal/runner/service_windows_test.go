@@ -77,15 +77,15 @@ func TestServiceFirstBindRestartAndDisconnect(t *testing.T) {
 }
 
 func TestServiceUnconfirmedRegistrationNeverRetries(t *testing.T) {
-	for _, failure := range []string{"reject", "redirect", "lost", "storage"} {
+	for _, failure := range []string{"server", "redirect", "lost", "storage"} {
 		t.Run(failure, func(t *testing.T) {
 			var calls atomic.Int32
 			dir := t.TempDir()
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				calls.Add(1)
 				switch failure {
-				case "reject":
-					http.Error(w, "private fixture response", 401)
+				case "server":
+					http.Error(w, "private fixture response", 500)
 				case "redirect":
 					http.Redirect(w, r, "/other", 302)
 				case "lost":
@@ -176,5 +176,129 @@ func TestServiceMissingMaterialAndOfflineHeartbeat(t *testing.T) {
 	})
 	if err != nil || !offline || registrations.Load() != 1 {
 		t.Fatalf("offline report failed %v", err)
+	}
+}
+
+func TestServiceHeartbeatRedirect(t *testing.T) {
+	for _, status := range []int{302, 307, 304} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/runners/register":
+					fmt.Fprint(w, `{"runnerId":"fixture","sessionToken":"fixture-session"}`)
+				case "/runners/heartbeat":
+					w.Header().Set("Location", "/elsewhere")
+					w.WriteHeader(status)
+					fmt.Fprint(w, "{}")
+				case "/runners/disconnect":
+					w.WriteHeader(204)
+				default:
+					t.Error("unexpected redirect")
+				}
+			}))
+			defer server.Close()
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			reported := false
+			err := RunServicePresence(ctx, serviceFixture(t, server.URL), func(_ string, online bool) error {
+				reported = true
+				if online {
+					t.Errorf("HTTP %d reported online", status)
+				}
+				cancel()
+				return nil
+			})
+			if err != nil || !reported {
+				t.Fatalf("heartbeat missing %v", err)
+			}
+		})
+	}
+}
+
+func TestServiceReissueAfterRefusal(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/runners/register":
+			calls.Add(1)
+			if r.Header.Get("X-Bootstrap-Token") != "bind-fresh" {
+				w.Header().Set("WWW-Authenticate", `Bearer realm="AgentFlow Runner"`)
+				http.Error(w, "invalid or expired", 401)
+				return
+			}
+			fmt.Fprint(w, `{"runnerId":"fixture","sessionToken":"fixture-session"}`)
+		case "/runners/heartbeat":
+			fmt.Fprint(w, "{}")
+		case "/runners/disconnect":
+			w.WriteHeader(204)
+		default:
+			t.Error("unexpected endpoint")
+		}
+	}))
+	defer server.Close()
+	cfg := serviceFixture(t, server.URL)
+	dir := filepath.Dir(cfg.StatePath)
+	for i, code := range []string{"bind-expired", "bind-replayed", "bind-fresh"} {
+		if err := os.WriteFile(filepath.Join(dir, "bind.once"), []byte(code), 0600); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		online := false
+		err := RunServicePresence(ctx, cfg, func(_ string, ok bool) error { online = ok; cancel(); return nil })
+		cancel()
+		if i < 2 && (err != ErrServiceBinding || online) {
+			t.Errorf("refusal %d got %v, want binding required", i, err)
+		}
+		if i == 2 && (err != nil || !online) {
+			t.Errorf("fresh binding failed: %v", err)
+		}
+		for _, name := range []string{"bind.once", "bind.pending"} {
+			if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+				t.Errorf("attempt %d retained %s", i, name)
+			}
+		}
+	}
+	if calls.Load() != 3 {
+		t.Errorf("got %d registration attempts, want 3", calls.Load())
+	}
+}
+
+func TestServiceHeartbeatRecovery(t *testing.T) {
+	if testing.Short() {
+		t.Skip("real heartbeat interval")
+	}
+	var calls, beats atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/runners/register":
+			calls.Add(1)
+			fmt.Fprint(w, `{"runnerId":"fixture","sessionToken":"fixture-session"}`)
+		case "/runners/heartbeat":
+			if beats.Add(1) == 1 {
+				panic(http.ErrAbortHandler)
+			}
+			fmt.Fprint(w, "{}")
+		case "/runners/disconnect":
+			w.WriteHeader(204)
+		default:
+			t.Error("unexpected request")
+		}
+	}))
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
+	defer cancel()
+	var reports []bool
+	err := RunServicePresence(ctx, serviceFixture(t, server.URL), func(id string, online bool) error {
+		if id != "fixture" {
+			t.Error("identity changed")
+		}
+		reports = append(reports, online)
+		if len(reports) == 2 {
+			cancel()
+		}
+		return nil
+	})
+	if err != nil || calls.Load() != 1 || len(reports) != 2 || reports[0] || !reports[1] {
+		t.Fatalf("recovery reports=%v registrations=%d err=%v", reports, calls.Load(), err)
 	}
 }
