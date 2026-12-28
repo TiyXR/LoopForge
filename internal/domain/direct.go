@@ -11,6 +11,9 @@ import (
 const (
 	SandboxDriverWindowsDirect = "windows-direct"
 	WindowsDirectCapability    = "windows-direct-v1"
+	WindowsSystemCapability    = "windows-system-v1"
+	WindowsExecutionBackground = "background"
+	WindowsExecutionSystem     = "system"
 	WindowsDirectPrefix        = "windows-direct-"
 )
 
@@ -25,7 +28,22 @@ func (p SandboxProfile) ValidateWindowsDirect() error {
 	return p.ValidateResourceLimits()
 }
 
+func (n WorkflowNode) ValidateWindowsExecution(direct bool) error {
+	if n.WindowsExecution == "" {
+		return nil
+	}
+	if !direct || n.Type != "script" || (n.WindowsExecution != WindowsExecutionBackground && n.WindowsExecution != WindowsExecutionSystem) {
+		return fmt.Errorf("node %s requires a Windows direct script with windowsExecution background or system", n.ID)
+	}
+	return nil
+}
+
 func (wf WorkflowDefinition) ValidateDirectSelection(p SandboxProfile) error {
+	for _, node := range wf.Nodes {
+		if err := node.ValidateWindowsExecution(p.Driver == SandboxDriverWindowsDirect); err != nil {
+			return err
+		}
+	}
 	if p.Driver != SandboxDriverWindowsDirect {
 		if wf.DirectRunnerID != "" {
 			return fmt.Errorf("directRunnerId requires a fixed Windows direct profile")
@@ -42,11 +60,20 @@ func (wf WorkflowDefinition) ValidateDirectSelection(p SandboxProfile) error {
 }
 
 func (r Runner) SupportsWindowsDirect() bool {
+	return r.supportsWindowsTerminal(false)
+}
+
+func (r Runner) SupportsWindowsSystem() bool {
+	return r.supportsWindowsTerminal(true)
+}
+
+func (r Runner) supportsWindowsTerminal(system bool) bool {
 	if r.OS != "windows" || r.Status != RunnerStatusOnline || !versionAtLeast(r.RunnerVersion, RunnerVersionDockerExit) {
 		return false
 	}
 	for _, rt := range r.Runtimes {
-		if rt.Provider == "terminal" && rt.Status == RuntimeStatusOnline && slices.Contains(rt.Capabilities, WindowsDirectCapability) {
+		if rt.Provider == "terminal" && rt.Status == RuntimeStatusOnline && slices.Contains(rt.Capabilities, WindowsDirectCapability) &&
+			(!system || slices.Contains(rt.Capabilities, WindowsSystemCapability)) {
 			return true
 		}
 	}

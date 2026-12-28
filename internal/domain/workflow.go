@@ -67,6 +67,7 @@ type WorkflowNode struct {
 	// RunOnWorkspaceRebuild replays this script when restoring an already-used environment.
 	RunOnWorkspaceRebuild bool     `json:"runOnWorkspaceRebuild,omitempty"`
 	ScriptLanguage        string   `json:"scriptLanguage,omitempty"` // shell, python; Windows direct also supports powershell, pwsh and cmd
+	WindowsExecution      string   `json:"windowsExecution,omitempty"`
 	ScriptArgs            []string `json:"scriptArgs,omitempty"`
 	Script                string   `json:"script,omitempty"`
 	// CredentialEnv requests platform-managed credentials as environment

@@ -123,3 +123,93 @@ func TestWindowsDirectBinding(t *testing.T) {
 		}
 	}
 }
+
+func TestWindowsSystemDispatch(t *testing.T) {
+	s, err := repo.OpenTest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.Close)
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	e := New(s, nil)
+	e.ConfigureExecution("", "", 0, false)
+	p := domain.Project{ID: "p", OwnerID: 801}
+	must(s.PutProject(p))
+	r := domain.Runner{ID: "win", Name: "win", OwnerUserID: p.OwnerID, OS: "windows", Status: domain.RunnerStatusOnline, RunnerVersion: domain.RunnerVersionDockerExit, Runtimes: []domain.RunnerRuntime{{Provider: "terminal", Status: domain.RuntimeStatusOnline, Capabilities: []string{domain.WindowsDirectCapability}}}}
+	must(s.PutRunner(r))
+	must(s.SetRunnerSharedProjects(r.ID, p.OwnerID, []string{p.ID}))
+	profile := domain.SandboxProfile{ID: "windows-direct-p-win", DirectRunnerID: r.ID, Name: "Windows direct", ProjectID: p.ID, Driver: domain.SandboxDriverWindowsDirect}
+	must(s.PutSandbox(profile))
+	node := domain.WorkflowNode{ID: "step", Type: "script", Script: "echo ok", ScriptArgs: []string{"中文 1"}, ExecutionRunnerID: r.ID, WindowsExecution: domain.WindowsExecutionSystem}
+	wf := domain.WorkflowDefinition{ID: "wf", Name: "script", ProjectID: p.ID, SandboxProfileID: profile.ID, DirectRunnerID: r.ID, Nodes: []domain.WorkflowNode{node}}
+	if validateNodeMode(wf.ID, node, false) == nil {
+		t.Fatal("system on non-direct")
+	}
+	for _, bad := range []domain.WorkflowNode{{Type: "script", Script: "ok", WindowsExecution: "SYSTEM"}, {Type: "agent", WindowsExecution: "system"}} {
+		if validateNodeMode(wf.ID, bad, true) == nil {
+			t.Fatal("invalid execution", bad)
+		}
+	}
+	must(s.PutWorkflow(wf))
+	ec := domain.TelemetryContext{ProjectID: p.ID, ResponsibleUserID: p.OwnerID}
+	if _, err := e.PreflightSOPRun(t.Context(), wf.ID, nil, ec); err == nil {
+		t.Fatal("preflight without system capability")
+	}
+	if _, err := e.StartWithRepositories(t.Context(), wf.ID, "", nil, ec); err == nil {
+		t.Fatal("started without system capability")
+	}
+	r.Runtimes[0].Capabilities = append(r.Runtimes[0].Capabilities, domain.WindowsSystemCapability)
+	must(s.PutRunner(r))
+	_, err = e.PreflightSOPRun(t.Context(), wf.ID, nil, ec)
+	must(err)
+	start := func() domain.Run {
+		t.Helper()
+		run, err := e.StartWithRepositories(t.Context(), wf.ID, "", nil, ec)
+		must(err)
+		return run
+	}
+	run := start()
+	wf, _ = s.Workflow(wf.ID)
+	wf.Nodes[0].WindowsExecution = domain.WindowsExecutionBackground
+	must(s.PutWorkflow(wf))
+	r.Runtimes[0].Capabilities = r.Runtimes[0].Capabilities[:1]
+	must(s.PutRunner(r))
+	if _, err := e.runnerSandboxSpec(run); err == nil {
+		t.Fatal("dispatch after capability removed")
+	}
+	ordinary := start()
+	e.ConfigureExecution("system-test", "test-host", time.Minute, true)
+	run = leaseRunnerDispatch(t, e, run)
+	ordinary = leaseRunnerDispatch(t, e, ordinary)
+	r.Runtimes[0].Capabilities = append(r.Runtimes[0].Capabilities, domain.WindowsSystemCapability)
+	must(s.PutRunner(r))
+	for _, tc := range []struct {
+		run    domain.Run
+		action string
+	}{{run, domain.RunnerTaskActionWindowsSystemScript}, {ordinary, ""}} {
+		e.SetRunnerDispatchNotify(func(string) {
+			task, ok, err := s.ClaimRunnerTask(r.ID, []string{"terminal"}, time.Now(), time.Minute)
+			must(err)
+			if !ok || task.Action != tc.action || task.MaxAttempts != 1 {
+				t.Fatalf("claim=%v action=%q max=%d", ok, task.Action, task.MaxAttempts)
+			}
+			must(e.ValidateDirectClaim(task, r.ID))
+			if tc.action != "" {
+				changed := task
+				changed.Args = nil
+				if e.ValidateDirectClaim(changed, r.ID) == nil {
+					t.Fatal("changed system arguments")
+				}
+			}
+			must(s.CompleteRunnerTask(task.ID, r.ID, domain.RunnerTaskSuccess, nil, "ok", "", nil, nil, time.Now()))
+		})
+		sb := &runEnvironment{sandbox: &cvESandbox{id: "sb", workspace: t.TempDir()}}
+		_, err = e.dispatchRunnerScript(t.Context(), r.ID, tc.run, tc.run.Generation, node.ID, runnerWorkspaceRel(tc.run, node.ID), "powershell", node.Script, "", nil, sb, "", "", "", domain.AgentAssetBundle{}, nil, node.ScriptArgs...)
+		must(err)
+	}
+}

@@ -282,7 +282,7 @@ func (e *Engine) stopInterruptedRunnerTasks(run domain.Run) (bool, error) {
 	waiting := false
 	for _, task := range tasks {
 		// Preview/archive and workspace maintenance have their own lifecycle.
-		if task.Action != "" || task.NodeID == "" {
+		if !task.IsWorkflowNodeTask() {
 			continue
 		}
 		waiting = true

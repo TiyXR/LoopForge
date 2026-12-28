@@ -1098,16 +1098,22 @@ func (h *runnersHandlers) runnerTaskClaim(c *gin.Context) {
 		}
 		for {
 			task, claimed, err := h.repo.ClaimRunnerTask(runner.ID, input.AvailableRuntimes, time.Now().UTC(), runnerTaskLeaseTTL)
-			if err != nil || !claimed || task.Sandbox == nil {
+			if err != nil || !claimed {
 				return task, claimed, err
 			}
-			profile := task.Sandbox.Profile
+			system := task.Action == domain.RunnerTaskActionWindowsSystemScript
+			var profile domain.SandboxProfile
+			if task.Sandbox != nil {
+				profile = task.Sandbox.Profile
+			} else if !system {
+				return task, claimed, nil
+			}
 			switch {
 			case profile.Privileged && c.GetHeader(domain.RunnerPrivilegedSandboxHeader) != "1":
 				err = errors.New(domain.RunnerPrivilegedSandboxUpgradeMessage)
 			case profile.HasCPUMemoryLimits() && !input.SupportsDockerSandboxLimits:
 				err = errors.New(domain.RunnerDockerSandboxLimitsUpgradeMessage)
-			case profile.Driver == domain.SandboxDriverWindowsDirect:
+			case system || profile.Driver == domain.SandboxDriverWindowsDirect:
 				err = h.engine.ValidateDirectClaim(task, runner.ID)
 			case task.RunID != "" && task.Action == "":
 				err = domain.ValidateFrozenSandbox(profile)

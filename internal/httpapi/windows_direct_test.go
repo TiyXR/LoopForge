@@ -54,7 +54,7 @@ func TestWindowsDirectClaim(t *testing.T) {
 		if want == http.StatusOK {
 			var body struct{ Task domain.RunnerTask }
 			must(json.Unmarshal(rec.Body.Bytes(), &body))
-			if body.Task.ID != id {
+			if body.Task.ID != id || body.Task.Action != task.Action {
 				t.Errorf("claim %s got %s", id, body.Task.ID)
 			}
 		} else if saved, _ := s.RunnerTask(id); saved.Status != domain.RunnerTaskFailed {
@@ -84,7 +84,55 @@ func TestWindowsDirectClaim(t *testing.T) {
 	changed.Sandbox.Profile.Environment = map[string]string{"EXTRA": "1"}
 	must(s.PutRunnerTask(changed))
 	claim(task.ID, 204)
+	task.Action = domain.RunnerTaskActionWindowsSystemScript
+	task.ID = "no-selection"
+	must(s.PutRunnerTask(task))
+	claim(task.ID, 204)
+	task.ID = "no-profile"
+	task.Sandbox = nil
+	must(s.PutRunnerTask(task))
+	claim(task.ID, 204)
+	task.Sandbox = run.WorkflowSnapshot.SandboxSnapshot
+	task.Action = ""
 	task.ID = "ok"
+	must(s.PutRunnerTask(task))
+	claim(task.ID, 200)
+
+	system := r
+	system.Runtimes = []domain.RunnerRuntime{{Provider: "terminal", Status: domain.RuntimeStatusOnline, Capabilities: []string{domain.WindowsDirectCapability, domain.WindowsSystemCapability}}}
+	must(s.PutRunner(system))
+	task.Action = domain.RunnerTaskActionWindowsSystemScript
+	task.ID = "capability-without-selection"
+	must(s.PutRunnerTask(task))
+	claim(task.ID, 204)
+	task.Action = ""
+	wf, _ = s.Workflow(wf.ID)
+	wf.Nodes[0].WindowsExecution = domain.WindowsExecutionSystem
+	must(s.PutWorkflow(wf))
+	run, err = e.StartWithRepositories(t.Context(), wf.ID, "", nil, domain.TelemetryContext{ProjectID: p.ID, ResponsibleUserID: p.OwnerID})
+	must(err)
+	task.RunID, task.Invocation.RunID = run.ID, run.ID
+	task.Workspace, task.Sandbox = "runs/"+run.ID+"/workspace", run.WorkflowSnapshot.SandboxSnapshot
+	task.ID = "missing-action"
+	must(s.PutRunnerTask(task))
+	claim(task.ID, 204)
+	task.Action = domain.RunnerTaskActionWindowsSystemScript
+	task.ID = "system-disabled"
+	must(s.PutRunnerTask(task))
+	must(s.PutRunner(r))
+	claim(task.ID, 204)
+	must(s.PutRunner(system))
+	task.ID = "system-retry"
+	task.MaxAttempts = 2
+	must(s.PutRunnerTask(task))
+	claim(task.ID, 204)
+	task.MaxAttempts = 1
+	task.ID = "modified"
+	task.Command = "echo changed"
+	must(s.PutRunnerTask(task))
+	claim(task.ID, 204)
+	task.ID = "system-ok"
+	task.Command = "echo ok"
 	must(s.PutRunnerTask(task))
 	claim(task.ID, 200)
 }

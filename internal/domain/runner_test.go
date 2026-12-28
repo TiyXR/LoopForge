@@ -214,3 +214,20 @@ func TestPublicRunnerRepositoryScrubsCredentialsOnly(t *testing.T) {
 		t.Fatal("publicRunnerRepository must not mutate its argument")
 	}
 }
+
+func TestWindowsSystemCapability(t *testing.T) {
+	direct := RunnerRuntime{Provider: "terminal", Status: RuntimeStatusOnline, Capabilities: []string{WindowsDirectCapability}}
+	system := RunnerRuntime{Provider: "terminal", Status: RuntimeStatusOnline, Capabilities: []string{WindowsSystemCapability}}
+	r := Runner{OS: "windows", Status: RunnerStatusOnline, RunnerVersion: RunnerVersionDockerExit, Runtimes: []RunnerRuntime{direct, system}}
+	if !r.SupportsWindowsDirect() || r.SupportsWindowsSystem() {
+		t.Fatal("capabilities must belong to the same terminal")
+	}
+	r.Runtimes[0].Capabilities = append(direct.Capabilities, WindowsSystemCapability)
+	if !r.SupportsWindowsSystem() {
+		t.Fatal("both capabilities advertised")
+	}
+	r.Runtimes[0].Status = "offline"
+	if r.SupportsWindowsSystem() {
+		t.Fatal("offline terminal")
+	}
+}
