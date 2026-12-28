@@ -65,13 +65,14 @@ const (
 // RunnerTaskDesiredState is carried on lease renewal responses so a cancel
 // reaches the runner without an extra polling channel.
 const (
-	RunnerTaskDesiredCancel        = "cancel"
-	RunnerTaskActionCleanupRun     = "cleanup_run"
-	RunnerTaskActionArchivePreview = "archive_preview"
-	RunnerTaskActionPullWorkBranch = "pull_work_branch"
-	RunnerTaskActionPushWorkBranch = "push_work_branch"
-	RunnerTaskActionIntegrate      = "integrate"
-	RunnerTaskActionAlignBaseline  = "align_baseline"
+	RunnerTaskDesiredCancel             = "cancel"
+	RunnerTaskActionWindowsSystemScript = "windows_system_script"
+	RunnerTaskActionCleanupRun          = "cleanup_run"
+	RunnerTaskActionArchivePreview      = "archive_preview"
+	RunnerTaskActionPullWorkBranch      = "pull_work_branch"
+	RunnerTaskActionPushWorkBranch      = "push_work_branch"
+	RunnerTaskActionIntegrate           = "integrate"
+	RunnerTaskActionAlignBaseline       = "align_baseline"
 )
 
 // RunnerVersionWorkBranchSync is the first runner version that executes the
@@ -600,8 +601,8 @@ type RunnerTask struct {
 	// `sh -lc <command>` in the task workspace. Used for workflow scripts and
 	// verification gates; never for Agent CLI invocations.
 	Command string `json:"command,omitempty"`
-	// Action identifies a built-in daemon operation that must not be executed
-	// through a shell. cleanup_run removes the finished run's runner-side
+	// Action selects a dedicated handler. Only windows_system_script identifies
+	// a workflow script. cleanup_run removes the finished run's runner-side
 	// sandbox resources and workspace after all Agent/gate tasks complete.
 	// archive_preview packs a declared static directory and streams it to the
 	// control-plane preview store. pull_work_branch / push_work_branch bring
@@ -628,10 +629,14 @@ type RunnerTask struct {
 	PreviewArchive *RunnerPreviewArchiveSpec `json:"previewArchive,omitempty"`
 }
 
+func (t RunnerTask) IsWorkflowNodeTask() bool {
+	return t.NodeID != "" && (t.Action == "" || t.Action == RunnerTaskActionWindowsSystemScript)
+}
+
 // ExitUnconfirmed applies to terminal workflow tasks. Old Docker runners
 // acknowledged cancellation after stopping only the local Docker client.
 func (t RunnerTask) ExitUnconfirmed() bool {
-	if t.Action != "" || t.NodeID == "" || t.StartedAt == nil {
+	if !t.IsWorkflowNodeTask() || t.StartedAt == nil {
 		return false
 	}
 	if t.Status == RunnerTaskFailed && t.Error == RunnerTaskLeaseExpired {

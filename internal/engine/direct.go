@@ -3,6 +3,7 @@ package engine
 import (
 	"fmt"
 	"reflect"
+	"slices"
 
 	"agentflow/internal/domain"
 )
@@ -17,7 +18,37 @@ func (e *Engine) ValidateDirectClaim(task domain.RunnerTask, runnerID string) er
 		!reflect.DeepEqual(frozen.Profile, task.Sandbox.Profile) || task.Sandbox.Dockerfile != nil {
 		return fmt.Errorf("direct task does not match the frozen run and runner")
 	}
-	return e.requireDirectBinding(run.WorkflowSnapshot, run.ExecutionContext, frozen.Profile)
+	if err := e.requireDirectBinding(run.WorkflowSnapshot, run.ExecutionContext, frozen.Profile); err != nil {
+		return err
+	}
+	expected, err := directScriptAction(run, task)
+	if err != nil {
+		return err
+	}
+	if task.Action != expected && (task.Action == domain.RunnerTaskActionWindowsSystemScript || expected != "") {
+		return fmt.Errorf("Windows system action does not match frozen script")
+	}
+	return nil
+}
+
+// Only the frozen node can opt into a system action. Check the same payload
+// before enqueue and after lease, without consulting the editable workflow.
+func directScriptAction(run domain.Run, task domain.RunnerTask) (string, error) {
+	node := nodesByID(run.WorkflowSnapshot)[task.NodeID]
+	if node.WindowsExecution != domain.WindowsExecutionSystem {
+		return "", nil
+	}
+	language := node.ScriptLanguage
+	if language == "" || language == "shell" {
+		language = "powershell"
+	}
+	inv := task.Invocation
+	if node.Type != "script" || task.Provider != "terminal" || task.MaxAttempts != 1 || task.Command == "" || task.Command != node.Script ||
+		!slices.Equal(task.Args, node.ScriptArgs) || task.Workspace != runnerWorkspaceRel(run, node.ID) ||
+		inv == nil || inv.RunID != run.ID || inv.NodeID != node.ID || inv.DirectScriptLanguage != language {
+		return "", fmt.Errorf("Windows system task does not match frozen script %q", node.ID)
+	}
+	return domain.RunnerTaskActionWindowsSystemScript, nil
 }
 
 // Check the selected profile against the resolved native workflow binding,
@@ -36,7 +67,9 @@ func (e *Engine) requireDirectBinding(wf domain.WorkflowDefinition, ec domain.Te
 	if ec.WorkspaceRunID != "" || ec.ParentRunID != "" {
 		return fmt.Errorf("Windows direct execution requires a new workspace")
 	}
+	system := false
 	for _, node := range wf.Nodes {
+		system = system || node.WindowsExecution == domain.WindowsExecutionSystem
 		if node.Type != "script" && node.Type != "command" {
 			continue
 		}
@@ -50,6 +83,9 @@ func (e *Engine) requireDirectBinding(wf domain.WorkflowDefinition, ec domain.Te
 	r, _ := e.repo.Runner(p.DirectRunnerID)
 	if !r.SupportsWindowsDirect() {
 		return fmt.Errorf("runner %q does not advertise %s", r.ID, domain.WindowsDirectCapability)
+	}
+	if system && !r.SupportsWindowsSystem() {
+		return fmt.Errorf("runner %q does not advertise %s", r.ID, domain.WindowsSystemCapability)
 	}
 	return nil
 }

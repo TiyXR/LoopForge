@@ -10,15 +10,17 @@ import (
 
 func TestRunnerTakeoverWaitsForRemoteExit(t *testing.T) {
 	for _, tc := range []struct {
-		name, provider string
-		leased, parked bool
-		sameInstance   bool
-		approveDuring  string
-		docker, expire bool
-		dockerExit     string
-		manualRetry    bool
+		name, provider, action string
+		leased, parked         bool
+		sameInstance           bool
+		approveDuring          string
+		docker, expire         bool
+		dockerExit             string
+		manualRetry            bool
 	}{
 		{name: "script", provider: "terminal"},
+		{name: "system script", provider: "terminal", action: domain.RunnerTaskActionWindowsSystemScript},
+		{name: "system expired", provider: "terminal", action: domain.RunnerTaskActionWindowsSystemScript, expire: true, manualRetry: true},
 		{name: "agent", provider: "codex"},
 		{name: "claimed before start", provider: "terminal", leased: true},
 		{name: "parked while stopping", provider: "codex", parked: true},
@@ -78,7 +80,7 @@ func TestRunnerTakeoverWaitsForRemoteExit(t *testing.T) {
 				t.Fatal(err)
 			}
 			old := domain.RunnerTask{
-				ID: "previous", RunnerID: runner.ID, RunID: run.ID, NodeID: node.ID, Provider: tc.provider,
+				ID: "previous", Action: tc.action, RunnerID: runner.ID, RunID: run.ID, NodeID: node.ID, Provider: tc.provider,
 				Workspace: runnerWorkspaceRel(run, node.ID), Command: node.Script,
 				Invocation: &domain.RunnerInvocation{RunID: run.ID, NodeID: node.ID, ResumeSessionID: session},
 			}

@@ -223,6 +223,9 @@ func validateNode(workflowID string, n domain.WorkflowNode) error {
 }
 
 func validateNodeMode(workflowID string, n domain.WorkflowNode, direct bool) error {
+	if err := n.ValidateWindowsExecution(direct); err != nil {
+		return err
+	}
 	if len(n.ScriptArgs) > 0 && (!direct || n.Type != "script") {
 		return fmt.Errorf("node %s scriptArgs require a Windows direct script", n.ID)
 	}

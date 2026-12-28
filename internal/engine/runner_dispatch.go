@@ -528,6 +528,12 @@ func (e *Engine) dispatchRunnerScript(ctx context.Context, runnerID string, run 
 		NodeID:      nodeID,
 		Invocation:  invocation,
 	}
+	if spec.Profile.Driver == domain.SandboxDriverWindowsDirect {
+		task.Action, err = directScriptAction(run, task)
+		if err != nil {
+			return "", err
+		}
+	}
 	task.ProjectCredentialIDs = run.WorkflowSnapshot.ProjectCredentialIDs
 	if err := validateRunnerArtifactPayload(run, task); err != nil {
 		return "", err
