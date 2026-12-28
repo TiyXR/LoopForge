@@ -902,3 +902,80 @@ func TestSOPFailedCheckpointReleasesAdmissionWhilePreservingFiles(t *testing.T) 
 		}
 	})
 }
+
+func TestFailedCheckpointAdmissionRespectsRunLease(t *testing.T) {
+	t.Parallel()
+	for _, end := range []string{"release", "expiry"} {
+		t.Run(end, func(t *testing.T) {
+			e, s := newRecoveryEngine(t)
+			runner := domain.Runner{ID: "personal", OwnerUserID: 7, Status: domain.RunnerStatusOnline}
+			if err := s.PutRunner(runner); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.SetRunnerRunLimit(runner.ID, 1); err != nil {
+				t.Fatal(err)
+			}
+			ec := domain.TelemetryContext{ProjectID: "lease", ExecutionMode: domain.ExecutionModeRunner, ExecutionRunnerID: runner.ID}
+			run := stoppedSOPForReclaim(t, s, ec, "waiting", false)
+			now := time.Now().UTC()
+			old, retry := now.Add(-2*time.Hour), now.Add(time.Hour)
+			run.Events = append(run.Events, domain.RunEvent{ID: "gate", RunID: run.ID, Type: "run.waiting", Timestamp: old})
+			if err := s.PutRun(run); err != nil {
+				t.Fatal(err)
+			}
+			candidate := setSOPIdleTime(t, s, run, old)
+			if err := s.DB.Create(&repo.WorkspaceCheckpoint{
+				RunID: run.ID, LastUsedAt: old, SaveFailures: 3, SaveRetryAt: &retry,
+				Error: "workspace checkpoint request failed (HTTP 403): workspace operations unavailable on the Windows controller",
+			}).Error; err != nil {
+				t.Fatal(err)
+			}
+			next := domain.Run{ID: "next", Status: "running", ExecutionContext: ec, WorkflowID: run.WorkflowID, WorkflowSnapshot: run.WorkflowSnapshot}
+			if err := s.PutRun(next); err != nil {
+				t.Fatal(err)
+			}
+			if queued, _ := s.RunState(next.ID); queued.Status != "queued" {
+				t.Fatal("expected successor to wait for the machine slot")
+			}
+
+			// Approval acquires the lease after the sweep reads its candidate.
+			// The lease advances the generation without changing the revision.
+			if err := s.TryAcquireRunLease(run.ID, "approver", candidate.Generation, time.Minute); err != nil {
+				t.Fatal(err)
+			}
+			leased, ok := s.RunState(run.ID)
+			if !ok || leased.OwnerInstanceID != "approver" || !leased.LeaseUntil.After(now) || leased.Generation == candidate.Generation ||
+				leased.Revision != candidate.Revision || len(leased.Events) == 0 {
+				t.Fatal("expected a new lease on the original waiting revision")
+			}
+			e.cleanupWorkspace(candidate, now)
+			held, _ := s.RunState(run.ID)
+			promoted, err := s.PromoteQueuedRuns()
+			if err != nil || len(promoted) != 0 || held.AdmissionState != "held" || held.Status != "waiting" ||
+				held.Revision != leased.Revision || !slices.Equal(held.Events, leased.Events) || !held.WorkspaceCleanedAt.IsZero() {
+				t.Fatalf("live lease: admission=%q revision=%d (was %d) events=%d (was %d) promoted=%v err=%v",
+					held.AdmissionState, held.Revision, leased.Revision, len(held.Events), len(leased.Events), promoted, err)
+			}
+
+			if end == "release" {
+				if err := s.ReleaseRunLease(run.ID, leased.OwnerInstanceID, leased.Generation); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				now = leased.LeaseUntil
+			}
+			e.cleanupWorkspace(held, now)
+			current, _ := s.RunState(run.ID)
+			e.cleanupWorkspace(current, now)
+			got, _ := s.RunState(run.ID)
+			n := len(leased.Events)
+			if got.AdmissionState != "released" || got.Revision != leased.Revision+1 || !got.WorkspaceCleanedAt.IsZero() ||
+				len(got.Events) != n+1 || !slices.Equal(got.Events[:n], leased.Events) || got.Events[n].Type != "admission.released" {
+				t.Fatalf("expected exactly one release after lease %s: admission=%q revision=%d events=%v", end, got.AdmissionState, got.Revision, got.Events)
+			}
+			if promoted, err := s.PromoteQueuedRuns(); err != nil || !slices.Equal(promoted, []string{next.ID}) {
+				t.Fatalf("promotion after lease %s: %v, err=%v", end, promoted, err)
+			}
+		})
+	}
+}

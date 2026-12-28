@@ -504,6 +504,11 @@ func (r *RunsRepo) ReleaseFailedCheckpointRunAdmission(runID string, revision in
 			return err
 		}
 		run := runFromRow(row)
+		// A scheduler can acquire the run lease without changing the revision
+		// after the cleanup sweep reads its candidate.
+		if run.OwnerInstanceID != "" && run.LeaseUntil.After(now) {
+			return nil
+		}
 		if row.Revision != revision || !isTopLevelSOP(run) || row.WorkspaceCleaned != nil ||
 			(row.Status != "cancelled" && row.Status != "failed" && row.Status != "waiting") ||
 			row.AdmissionState == "unstarted" || row.AdmissionState == "released" ||
