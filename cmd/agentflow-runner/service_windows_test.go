@@ -191,15 +191,15 @@ func TestServiceRoleSeparation(t *testing.T) {
 	}
 	args := []string{"-server", "https://example.invalid", "-state", `C:\private\state.json`, "-workspace", `C:\work`}
 	cfg, ok := parseService(args)
-	if !ok || cfg.systemOperations {
+	if !ok || cfg.SystemOperations {
 		t.Fatal("system operations must default off")
 	}
 	cfg, ok = parseService(append(args, "-system-operations"))
-	if !ok || !cfg.systemOperations {
+	if !ok || !cfg.SystemOperations {
 		t.Fatal("explicit option lost")
 	}
 	worker.BinaryPathName = windows.ComposeCommandLine(append([]string{exe}, serviceArgs(cfg)...))
-	if actual, valid := installedConfig(worker, exe); !valid || !actual.systemOperations {
+	if actual, valid := installedConfig(worker, exe); !valid || !actual.SystemOperations {
 		t.Fatal("installed option lost")
 	}
 	worker.ServiceStartName = workerAccount

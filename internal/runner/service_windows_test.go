@@ -310,17 +310,29 @@ func TestServiceHeartbeatRecovery(t *testing.T) {
 
 func TestServiceDaemonWorker(t *testing.T) {
 	systemToolsOnly(t)
-	for _, mode := range []string{"normal", "cancel", "lost", "stop-unconfirmed"} {
+	for _, mode := range []string{"normal", "cancel", "lost", "stop-unconfirmed", "ordinary-enabled", "system-disabled", "system-enabled", "system-nonzero", "system-cancel"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 			defer cancel()
 			var calls, binds, claims, starts, disconnects atomic.Int32
 			var capable atomic.Bool
+			var systemCapable atomic.Bool
+			system := strings.HasPrefix(mode, "system-")
+			enabled := mode == "ordinary-enabled" || system && mode != "system-disabled"
 			finished := make(chan CompleteRequest, 1)
 			task := fixtureTask()
 			task.Workspace = "runs/run/workspace"
 			task.Command = "Write-Output 'worker-ok'"
-			if mode != "normal" {
+			if system {
+				task.Action = domain.RunnerTaskActionWindowsSystemScript
+				task.LeaseOwner = task.RunnerID
+				task.MaxAttempts = 1
+				task.Command = "Write-Output 'controller-ok'"
+				if mode == "system-nonzero" {
+					task.Command += "; exit 23"
+				}
+			}
+			if mode == "cancel" || mode == "lost" || mode == "system-cancel" {
 				task.Command += "; Start-Sleep -Seconds 30"
 			}
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -338,6 +350,9 @@ func TestServiceDaemonWorker(t *testing.T) {
 							t.Error("unexpected provider")
 						}
 						for _, cap := range rt.Capabilities {
+							if cap == domain.WindowsSystemCapability {
+								systemCapable.Store(true)
+							}
 							if cap == domain.WindowsDirectCapability {
 								capable.Store(true)
 							}
@@ -371,7 +386,7 @@ func TestServiceDaemonWorker(t *testing.T) {
 				case "/runners/tasks/task/events", "/runners/tasks/task/lease/renew":
 					fmt.Fprint(w, "{}")
 				case "/runners/tasks/task/control":
-					if mode == "cancel" {
+					if mode == "cancel" || mode == "system-cancel" {
 						fmt.Fprint(w, `{"desiredState":"cancel"}`)
 					} else {
 						fmt.Fprint(w, "{}")
@@ -424,6 +439,7 @@ func TestServiceDaemonWorker(t *testing.T) {
 			cfg := serviceFixture(t, srv.URL)
 			cfg.DefaultWorkspaceRoot = t.TempDir()
 			cfg.BackgroundWorker = ep
+			cfg.SystemOperations = enabled
 			cfg.ServiceChanges = ep.Changes()
 			done := make(chan error, 1)
 			go func() { done <- RunServicePresence(serviceCtx, cfg, nil) }()
@@ -449,15 +465,37 @@ func TestServiceDaemonWorker(t *testing.T) {
 			if err := <-done; err != nil {
 				t.Fatal(err)
 			}
-			if calls.Load() != 1 || binds.Load() != 1 || claims.Load() != 1 || starts.Load() != 1 || disconnects.Load() != 1 || !capable.Load() {
+			wantWorker, wantStart := int32(1), int32(1)
+			if system {
+				wantWorker = 0
+			}
+			if system && !enabled {
+				wantStart = 0
+			}
+			if systemCapable.Load() != enabled {
+				t.Errorf("windows-system-v1=%v want %v", systemCapable.Load(), enabled)
+			}
+			if calls.Load() != wantWorker || binds.Load() != 1 || claims.Load() != 1 || starts.Load() != wantStart || disconnects.Load() != 1 || !capable.Load() {
 				t.Fatalf("worker=%d bind=%d claims=%d starts=%d disconnect=%d capability=%v result=%+v", calls.Load(), binds.Load(), claims.Load(), starts.Load(), disconnects.Load(), capable.Load(), result)
 			}
 			switch mode {
-			case "normal":
+			case "system-disabled":
+				if result.Status != "failed" || result.ExitCode != nil {
+					t.Fatal(result)
+				}
+			case "system-enabled", "system-nonzero":
+				wantStatus, wantCode := "success", 0
+				if mode == "system-nonzero" {
+					wantStatus, wantCode = "failed", 23
+				}
+				if result.Status != wantStatus || result.ExitCode == nil || *result.ExitCode != wantCode || !strings.Contains(result.Result, "controller-ok") {
+					t.Fatalf("%+v", result)
+				}
+			case "normal", "ordinary-enabled":
 				if result.Status != "success" || result.ExitCode == nil || *result.ExitCode != 0 || !strings.Contains(result.Result, "worker-ok") {
 					t.Fatalf("%+v", result)
 				}
-			case "cancel":
+			case "cancel", "system-cancel":
 				if result.Status != "canceled" {
 					t.Fatalf("%+v", result)
 				}

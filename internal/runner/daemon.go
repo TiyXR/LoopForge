@@ -74,6 +74,7 @@ type Daemon struct {
 
 type Config struct {
 	WindowsService   bool
+	SystemOperations bool
 	BackgroundWorker BackgroundWorker
 	ServiceChanges   <-chan struct{}
 	Direct           bool
@@ -448,6 +449,9 @@ func (d *Daemon) refreshRuntimes(ctx context.Context) {
 		for i := range runtimes {
 			if runtimes[i].Provider == terminalProviderKind {
 				runtimes[i].Capabilities = append(runtimes[i].Capabilities, domain.WindowsDirectCapability)
+				if d.cfg.WindowsService && d.cfg.SystemOperations {
+					runtimes[i].Capabilities = append(runtimes[i].Capabilities, domain.WindowsSystemCapability)
+				}
 			}
 		}
 	}
