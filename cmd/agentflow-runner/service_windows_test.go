@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -289,5 +291,68 @@ func TestServicePipePresenceTransitions(t *testing.T) {
 	cancel()
 	if err := <-done; err != nil {
 		t.Fatal(err)
+	}
+}
+
+type gatedWorker struct{ resume chan struct{} }
+
+func (w gatedWorker) Changes() <-chan struct{}        { <-w.resume; return nil }
+func (w gatedWorker) Snapshot() (uint32, int64, bool) { return 0, 0, false }
+
+func TestServiceStopDuringHeartbeatReport(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want uint32
+	}{{"stopBeforeDelivery", 0}, {"writeFailure", scmFailure}} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/runners/heartbeat":
+					fmt.Fprint(w, "{}")
+				case "/runners/disconnect":
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					t.Error("unexpected request")
+					w.WriteHeader(400)
+				}
+			}))
+			defer server.Close()
+			path := filepath.Join(t.TempDir(), "state.json")
+			if err := os.WriteFile(path, []byte(fmt.Sprintf(`{"runnerId":"fixture","sessionToken":"fixture-session","serverUrl":%q}`, server.URL)), 0600); err != nil {
+				t.Fatal(err)
+			}
+			worker := gatedWorker{make(chan struct{})}
+			if tc.want == scmFailure {
+				if err := os.Mkdir(path+".presence", 0700); err != nil {
+					t.Fatal(err)
+				}
+				close(worker.resume)
+			}
+			requests := make(chan svc.ChangeRequest, 1)
+			states := make(chan svc.Status, 4)
+			reported := make(chan struct{}, 1)
+			specific, code := runHandler(requests, states, fmt.Sprintf(`Local\ReportStopTest-%d`, os.Getpid()), func(ctx context.Context) error {
+				return publishPresence(ctx, path, presence{}, worker, func(ctx context.Context, report func(string, bool) error) error {
+					if tc.want == 0 {
+						defer close(worker.resume)
+					}
+					return runner.RunServicePresence(ctx, runner.Config{ServerURL: server.URL, StatePath: path}, func(id string, online bool) error {
+						if !online || id != "fixture" {
+							t.Error("missing successful heartbeat")
+						}
+						reported <- struct{}{}
+						if tc.want == 0 {
+							// Hold the writer outside select until Stop cancels this report.
+							requests <- svc.ChangeRequest{Cmd: svc.Stop}
+							<-ctx.Done()
+						}
+						return report(id, online)
+					})
+				})
+			})
+			if len(reported) != 1 || code != tc.want || specific != (tc.want != 0) {
+				t.Fatalf("reports=%d specific=%v code=%d want %d", len(reported), specific, code, tc.want)
+			}
+		})
 	}
 }

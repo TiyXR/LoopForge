@@ -405,7 +405,9 @@ func publishPresence(parent context.Context, path string, p presence, worker wor
 			case beats <- beat{id, online, time.Now()}:
 				return nil
 			case <-ctx.Done():
-				return ctx.Err()
+				// Shutdown discards an undelivered sample. Only the writer
+				// below can report a storage failure.
+				return nil
 			}
 		})
 	}()
