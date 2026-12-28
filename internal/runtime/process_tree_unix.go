@@ -12,6 +12,8 @@ import (
 // prepareCommandProcess preserves the existing Unix sandbox process lifecycle.
 func prepareCommandProcess(cmd *exec.Cmd) {}
 
+func configureConsolelessCLI(*exec.Cmd) {}
+
 func configureOwnedProcessGroup(cmd *exec.Cmd, _ bool) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error {

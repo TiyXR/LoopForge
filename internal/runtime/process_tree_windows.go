@@ -28,6 +28,14 @@ func prepareCommandProcess(cmd *exec.Cmd) {
 	}
 }
 
+// The Job setup adds its flags later. Keep the normal token and stdio.
+func configureConsolelessCLI(cmd *exec.Cmd) {
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{}
+	}
+	cmd.SysProcAttr.CreationFlags |= windows.CREATE_NO_WINDOW
+}
+
 // Every Windows command gets a Job regardless of OwnProcessGroup.
 func configureOwnedProcessGroup(cmd *exec.Cmd, newConsole bool) {
 	if newConsole {

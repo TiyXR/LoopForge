@@ -3,7 +3,6 @@ package gitwork
 import (
 	"context"
 	"io"
-	"os/exec"
 	"strings"
 
 	"agentflow/internal/procwatch"
@@ -39,7 +38,7 @@ func RunWorkspaceCommand(ctx context.Context, dir string, spec WorkspaceCommand)
 	if run := workspaceExecutor(ctx); run != nil {
 		return run(ctx, dir, spec)
 	}
-	cmd := exec.CommandContext(ctx, "git", spec.Args...)
+	cmd := gitCommandContext(ctx, spec.Args...)
 	cmd.Dir, cmd.Stdin = dir, spec.Stdin
 	output := cmd.CombinedOutput
 	if spec.StdoutOnly {
