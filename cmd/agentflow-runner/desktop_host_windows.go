@@ -109,6 +109,11 @@ func (h *desktopHost) Snapshot() (uint32, int64, bool) {
 	}
 	return 0, 0, false
 }
+func (h *desktopHost) CodexReady() bool {
+	ep := h.current.Load()
+	return ep != nil && h.ctx.Err() == nil && ep.CodexReady()
+}
+
 func (h *desktopHost) Ready() bool {
 	_, _, ready := h.Snapshot()
 	return ready

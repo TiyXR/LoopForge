@@ -122,14 +122,24 @@ func listenLocal(ctx context.Context, path string, peer *windows.SID, check peer
 }
 
 func RunDesktopClient(ctx context.Context, execute LocalExecute) error {
-	return runLocalClient(ctx, desktopPipe, servicePeer(controlService, `NT SERVICE\`+controlService), true, execute)
+	return RunDesktopClientWithCodex(ctx, execute, nil, nil)
+}
+
+// RunDesktopClientWithCodex reads existing adapter state. It never discovers
+// tools or credentials. Changes coalesce and are owned by this client.
+func RunDesktopClientWithCodex(ctx context.Context, execute LocalExecute, codexReady func() bool, changes <-chan struct{}) error {
+	return runLocalClient(ctx, desktopPipe, servicePeer(controlService, `NT SERVICE\`+controlService), true, execute, codexSource{codexReady, changes})
 }
 
 func RunWorkerClient(ctx context.Context, execute LocalExecute) error {
 	return runLocalClient(ctx, workerPipe, servicePeer(controlService, `NT SERVICE\`+controlService), false, execute)
 }
 
-func runLocalClient(ctx context.Context, path string, check peerCheck, desktop bool, execute LocalExecute) error {
+func runLocalClient(ctx context.Context, path string, check peerCheck, desktop bool, execute LocalExecute, sources ...codexSource) error {
+	var source codexSource
+	if desktop && len(sources) != 0 {
+		source = sources[0]
+	}
 	delay := 100 * time.Millisecond
 	for ctx.Err() == nil {
 		dial, cancel := context.WithTimeout(ctx, 3*time.Second)
@@ -137,7 +147,7 @@ func runLocalClient(ctx context.Context, path string, check peerCheck, desktop b
 		cancel()
 		if err == nil {
 			if checkPipePeer(c, false, check) {
-				serveLocal(ctx, c, desktop, execute)
+				serveLocal(ctx, c, desktop, execute, source)
 				delay = 100 * time.Millisecond
 			}
 			c.Close()

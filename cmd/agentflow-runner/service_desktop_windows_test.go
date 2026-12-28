@@ -281,6 +281,7 @@ func TestServiceDesktopHostEvents(t *testing.T) {
 
 type serviceTestEndpoint struct {
 	ready   atomic.Bool
+	codex   atomic.Bool
 	changes chan struct{}
 }
 
@@ -288,6 +289,7 @@ func (*serviceTestEndpoint) Execute(context.Context, domain.RunnerTask, func(dom
 	return runner.CompleteRequest{}, runner.ErrLocalUnavailable
 }
 
+func (e *serviceTestEndpoint) CodexReady() bool         { return e.ready.Load() && e.codex.Load() }
 func (e *serviceTestEndpoint) Ready() bool              { return e.ready.Load() }
 func (e *serviceTestEndpoint) Changes() <-chan struct{} { return e.changes }
 func (e *serviceTestEndpoint) Snapshot() (uint32, int64, bool) {
@@ -299,7 +301,7 @@ func (e *serviceTestEndpoint) Snapshot() (uint32, int64, bool) {
 
 func TestServiceDesktopDaemonChanges(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
-	type capabilities struct{ background, desktop bool }
+	type capabilities struct{ background, desktop, codex bool }
 	beats := make(chan capabilities, 16)
 	release := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -321,6 +323,8 @@ func TestServiceDesktopDaemonChanges(t *testing.T) {
 						caps.background = true
 					case domain.WindowsDesktopProvider:
 						caps.desktop = true
+					case "codex":
+						caps.codex = true
 					}
 				}
 			}
@@ -354,10 +358,14 @@ func TestServiceDesktopDaemonChanges(t *testing.T) {
 	worker.ready.Store(true)
 	host := new(serviceTestEndpoint)
 	updates := make(chan desktopPresence)
-	cfg := runner.Config{ServerURL: server.URL, StatePath: path, DesktopWorker: host, HeartbeatInterval: time.Hour}
+	cfg, ok := parseService([]string{"-server", server.URL, "-state", path, "-workspace", t.TempDir(), "-desktop-user-sid", "S-1-5-21-1-2-3-1001"})
+	if !ok {
+		t.Fatal("loopback service configuration")
+	}
+	cfg.DesktopWorker, cfg.HeartbeatInterval = host, time.Hour
 	done := make(chan error, 1)
 	go func() {
-		done <- runServiceDaemon(ctx, cfg, presence{PID: pid, Started: started}, worker, updates)
+		done <- runServiceDaemon(ctx, cfg.Config, presence{PID: pid, Started: started}, worker, updates)
 	}()
 	expect := func(want capabilities) {
 		t.Helper()
@@ -379,7 +387,7 @@ func TestServiceDesktopDaemonChanges(t *testing.T) {
 		host.ready.Store(ready)
 		sample := desktopPresence{DesktopConfigured: true, DesktopCode: desktopWaiting}
 		if ready {
-			sample = desktopPresence{DesktopConfigured: true, DesktopSession: 7, DesktopConnected: true, DesktopAdapterReady: true}
+			sample = desktopPresence{DesktopConfigured: true, DesktopSession: 7, DesktopConnected: true, DesktopAdapterReady: true, CodexReady: host.CodexReady()}
 		}
 		select {
 		case updates <- sample:
@@ -388,9 +396,9 @@ func TestServiceDesktopDaemonChanges(t *testing.T) {
 		}
 	}
 	change(false)
-	expect(capabilities{true, false})
+	expect(capabilities{background: true})
 	change(true)
-	expect(capabilities{true, true})
+	expect(capabilities{background: true, desktop: true})
 	// Both sources change while the online heartbeat is in flight.
 	worker.ready.Store(false)
 	worker.changes <- struct{}{}
@@ -403,14 +411,20 @@ func TestServiceDesktopDaemonChanges(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("worker update stalled")
 	}
-	expect(capabilities{true, false})
+	expect(capabilities{background: true})
 	change(true)
-	expect(capabilities{true, true})
+	expect(capabilities{background: true, desktop: true})
+	host.codex.Store(true)
+	change(true)
+	expect(capabilities{background: true, desktop: true, codex: true})
+	host.codex.Store(false)
+	change(true)
+	expect(capabilities{background: true, desktop: true})
 	s := &stopFixture{st: svc.Status{State: svc.Running, ProcessId: pid}}
 	for {
 		p := readPresence(path, pid)
 		_, _, ready := workerStatus(p, []serviceControl{s})
-		if readiness("ready", p, ready) == 0 {
+		if readiness("ready", p, ready) == 0 && !p.CodexReady {
 			break
 		}
 		if ctx.Err() != nil {

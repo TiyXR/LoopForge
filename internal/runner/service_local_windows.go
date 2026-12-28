@@ -34,12 +34,20 @@ type LocalEndpoint struct {
 
 type localConn struct {
 	net.Conn
+	codex   bool // guarded by LocalEndpoint.mu, meaningful only while idle
 	replies chan localReply
 	done    chan struct{}
 }
 type localReply struct {
-	Event    *domain.RunnerTaskEvent
-	Complete *CompleteRequest
+	CodexReady *bool `json:",omitempty"`
+	Event      *domain.RunnerTaskEvent
+	Complete   *CompleteRequest
+}
+
+func (e *LocalEndpoint) CodexReady() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.desktop && e.idle != nil && e.idle.codex
 }
 
 func (e *LocalEndpoint) Ready() bool {
@@ -81,7 +89,7 @@ func (e *LocalEndpoint) accept(ctx context.Context, c net.Conn, pid uint32, seen
 		return
 	}
 	c.SetReadDeadline(time.Time{})
-	link := &localConn{c, make(chan localReply), make(chan struct{})}
+	link := &localConn{Conn: c, replies: make(chan localReply), done: make(chan struct{})}
 	e.mu.Lock()
 	e.peerPID, e.seen = pid, seen
 	if ready {
@@ -106,6 +114,19 @@ func (e *LocalEndpoint) accept(ctx context.Context, c net.Conn, pid uint32, seen
 		var reply localReply
 		if dec.Decode(&reply) != nil {
 			return
+		}
+		if v := reply.CodexReady; v != nil {
+			if !e.desktop || reply.Event != nil || reply.Complete != nil {
+				return
+			}
+			e.mu.Lock()
+			// A change may cross an outgoing task. Never restore a busy link.
+			if e.idle == link && link.codex != *v {
+				link.codex = *v
+				e.changedLocked()
+			}
+			e.mu.Unlock()
+			continue
 		}
 		e.mu.Lock()
 		unsolicited := e.idle == link
@@ -143,9 +164,21 @@ func localTask(t domain.RunnerTask, desktop bool) (domain.RunnerTask, error) {
 	return projected, nil
 }
 
+func projectLocalTask(t domain.RunnerTask, desktop, codex bool) (domain.RunnerTask, error) {
+	if t.Provider != "codex" {
+		return localTask(t, desktop)
+	}
+	if desktop && codex {
+		if projected, err := ProjectDesktopCodexTask(t); err == nil {
+			return projected, nil
+		}
+	}
+	return domain.RunnerTask{}, ErrLocalTask
+}
+
 func (e *LocalEndpoint) Execute(ctx context.Context, task domain.RunnerTask, emit func(domain.RunnerTaskEvent) error) (CompleteRequest, error) {
 	var empty CompleteRequest
-	input, err := localTask(task, e.desktop)
+	input, err := projectLocalTask(task, e.desktop, task.Provider == "codex" && e.CodexReady())
 	if err != nil {
 		return empty, err
 	}
@@ -154,6 +187,10 @@ func (e *LocalEndpoint) Execute(ctx context.Context, task domain.RunnerTask, emi
 	}
 	e.mu.Lock()
 	link := e.idle
+	if task.Provider == "codex" && (link == nil || !link.codex) {
+		e.mu.Unlock()
+		return empty, ErrLocalUnavailable
+	}
 	e.idle = nil
 	if link != nil {
 		e.changedLocked()
@@ -209,6 +246,9 @@ func (e *LocalEndpoint) Execute(ctx context.Context, task domain.RunnerTask, emi
 				return empty, ErrLocalUnknown
 			}
 			if r := reply.Complete; r != nil {
+				if input.Provider == "codex" && !validDesktopCodexResult(input.Invocation, *r) {
+					return empty, ErrLocalUnknown
+				}
 				switch r.Status {
 				case domain.RunnerTaskSuccess, domain.RunnerTaskFailed, domain.RunnerTaskCanceled:
 					return *r, nil
@@ -225,18 +265,55 @@ func (e *LocalEndpoint) Execute(ctx context.Context, task domain.RunnerTask, emi
 	}
 }
 
-func serveLocal(parent context.Context, c net.Conn, desktop bool, execute LocalExecute) {
+type codexSource struct {
+	ready   func() bool
+	changes <-chan struct{}
+}
+
+// Keep the original boolean handshake. Only an opted-in desktop sends
+// capability changes, and only until it receives its single request.
+func (s codexSource) receive(enc *json.Encoder, dec *json.Decoder) (domain.RunnerTask, bool) {
+	var raw domain.RunnerTask
+	if s.ready == nil {
+		err := dec.Decode(&raw)
+		return raw, err == nil
+	}
+	read := make(chan error, 1)
+	go func() { read <- dec.Decode(&raw) }()
+	advertised := false
+	for {
+		if ready := s.ready(); ready != advertised {
+			if enc.Encode(localReply{CodexReady: &ready}) != nil {
+				return domain.RunnerTask{}, false
+			}
+			advertised = ready
+		}
+		select {
+		case err := <-read:
+			return raw, err == nil && (raw.Provider != "codex" || (advertised && s.ready()))
+		case _, ok := <-s.changes:
+			if !ok {
+				return domain.RunnerTask{}, false
+			}
+		}
+	}
+}
+
+func serveLocal(parent context.Context, c net.Conn, desktop bool, execute LocalExecute, source codexSource) {
 	stop := context.AfterFunc(parent, func() { c.Close() })
 	defer stop()
 	enc, dec := json.NewEncoder(c), json.NewDecoder(c)
 	if enc.Encode(execute != nil) != nil {
 		return
 	}
-	var raw domain.RunnerTask
-	if dec.Decode(&raw) != nil || execute == nil {
+	if !desktop || execute == nil {
+		source = codexSource{}
+	}
+	raw, ok := source.receive(enc, dec)
+	if !ok || execute == nil {
 		return
 	}
-	task, err := localTask(raw, desktop)
+	task, err := projectLocalTask(raw, desktop, source.ready != nil)
 	if err != nil {
 		return
 	}
@@ -255,7 +332,7 @@ func serveLocal(parent context.Context, c net.Conn, desktop bool, execute LocalE
 		defer writes.Unlock()
 		return enc.Encode(localReply{Event: &ev})
 	})
-	if err == nil && parent.Err() == nil {
+	if err == nil && parent.Err() == nil && (raw.Provider != "codex" || validDesktopCodexResult(raw.Invocation, result)) {
 		_ = enc.Encode(localReply{Complete: &result})
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -61,13 +62,20 @@ func parseService(args []string) (serviceConfig, bool) {
 		return serviceConfig{}, false
 	}
 	u, err := url.Parse(cfg.ServerURL)
-	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
+	if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
 		return serviceConfig{}, false
+	}
+	if u.Scheme != "https" {
+		// Only a canonical, explicitly ported local endpoint may use HTTP.
+		port, err := strconv.ParseUint(u.Port(), 10, 16)
+		if err != nil || port == 0 || cfg.ServerURL != "http://127.0.0.1:"+strconv.FormatUint(port, 10) {
+			return serviceConfig{}, false
+		}
 	}
 	if !filepath.IsAbs(cfg.StatePath) || filepath.Base(cfg.StatePath) != "state.json" || !filepath.IsAbs(cfg.DefaultWorkspaceRoot) {
 		return serviceConfig{}, false
 	}
-	cfg.ServerURL = "https://" + u.Host
+	cfg.ServerURL = u.Scheme + "://" + u.Host
 	cfg.DisableAutoUpdate = true
 	return cfg, true
 }
@@ -387,6 +395,7 @@ func printStatus(state string, p presence, workerRunning, connected, ready bool)
 		"scm": state, "runnerId": p.ID, "online": p.Online,
 		"workerRunning": workerRunning, "workerConnected": connected,
 		"workerReady": ready, "desktopReady": p.desktopReady(ready),
+		"codexReady":        p.desktopReady(ready) && p.CodexReady,
 		"desktopConfigured": p.DesktopConfigured, "desktopConnected": p.DesktopConnected, "desktopAdapterReady": p.DesktopAdapterReady,
 		"desktopSession": p.DesktopSession, "desktopCode": p.DesktopCode,
 		"systemOperationsConfigured": p.SystemOperations, "executionEnabled": p.Online && ready,

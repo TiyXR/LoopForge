@@ -19,7 +19,7 @@ import (
 
 var testPipeSequence atomic.Uint64
 
-func localFixture(t *testing.T, desktop bool, check peerCheck, execute LocalExecute) (*LocalEndpoint, context.CancelFunc) {
+func localFixture(t *testing.T, desktop bool, check peerCheck, execute LocalExecute, sources ...codexSource) (*LocalEndpoint, context.CancelFunc) {
 	t.Helper()
 	user, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil {
@@ -35,7 +35,7 @@ func localFixture(t *testing.T, desktop bool, check peerCheck, execute LocalExec
 	client, stop := context.WithCancel(ctx)
 	done := make(chan error, 1)
 	go func() {
-		done <- runLocalClient(client, path, func(pid uint32) bool { return pid == uint32(os.Getpid()) }, desktop, execute)
+		done <- runLocalClient(client, path, func(pid uint32) bool { return pid == uint32(os.Getpid()) }, desktop, execute, sources...)
 	}()
 	t.Cleanup(func() {
 		stop()
