@@ -18,6 +18,15 @@ if (Test-Path -LiteralPath $output) { throw 'Output already exists' }
 $receipt = @(Get-Content -LiteralPath (Join-Path $Payload 'manifest.txt'))
 if ($receipt[0] -cne $Revision) { throw 'Source revision mismatch' }
 
+# The T02 receipt pairs the binaries. Also bind the scripts and licenses to that commit.
+function Assert-SetupRevision {
+    $head = git -C $PSScriptRoot rev-parse HEAD
+    if ($LASTEXITCODE -ne 0 -or $head -cne $Revision) { throw 'Setup revision mismatch' }
+    $changes = git -C $PSScriptRoot status --porcelain -- . ../../LICENSE ../../cmd/agentflow-runner/service_go_winio_LICENSE.txt
+    if ($LASTEXITCODE -ne 0 -or $changes) { throw 'Uncommitted setup inputs' }
+}
+Assert-SetupRevision
+
 function Get-PayloadRecord([string]$Name) {
     $file = Get-Item -LiteralPath (Join-Path $Payload $Name)
     $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash
@@ -41,6 +50,7 @@ foreach ($path in $Payload,$output) {
 }
 & $MakeNSIS /NOCONFIG /WX /V3 "/DVERSION=$Version" "/DPAYLOAD=$Payload" "/DOUTPUT=$output" "$PSScriptRoot\setup.nsi" | Out-Host
 if ($LASTEXITCODE -ne 0) { throw 'NSIS compile failed' }
+Assert-SetupRevision
 $package = Get-Item -LiteralPath $output
 if ($package.VersionInfo.FileVersion -cne $Version) { throw 'Setup version mismatch' }
 foreach ($file in $files) {
@@ -49,5 +59,5 @@ foreach ($file in $files) {
 [ordered]@{
     version=$Version; revision=$Revision; inputs=$files; compiler='NSIS 3.13'
     name=$package.Name; bytes=$package.Length; sha256=(Get-FileHash -LiteralPath $output).Hash
-    installable=$false
+    installable=$false; blocker='local-site-provisioning'
 } | ConvertTo-Json -Depth 4

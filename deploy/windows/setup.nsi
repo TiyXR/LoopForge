@@ -12,7 +12,7 @@ VIAddVersionKey "LegalCopyright" "See bundled licenses"
 
 ; Unconditional, including /S. No command line or build flag can enable setup.
 Function .onInit
-  MessageBox MB_ICONSTOP|MB_OK "Installation unavailable. Runner lacks -desktop-user-sid and -require-ready." /SD IDOK
+  MessageBox MB_ICONSTOP|MB_OK "Installation unavailable. Local site provisioning for Control\bind.once is unavailable." /SD IDOK
   SetErrorLevel 13
   Abort
 FunctionEnd
@@ -36,11 +36,17 @@ Section
   IfErrors failed
   StrCmp $0 100 done
   StrCmp $0 0 failed
+  StrCmp $0 9 waiting
   MessageBox MB_ICONSTOP|MB_OK "Setup incomplete ($0). Check the last stage before retrying." /SD IDOK
   SetErrorLevel $0
+  Abort
+waiting:
+  MessageBox MB_ICONINFORMATION|MB_OK "Background service ready. Waiting for the designated user to sign in or unlock." /SD IDOK
+  SetErrorLevel 9
   Abort
 failed:
   SetErrorLevel 14
   Abort
 done:
+  SetErrorLevel 0
 SectionEnd
