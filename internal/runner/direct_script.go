@@ -21,11 +21,14 @@ func directScript(task domain.RunnerTask, workspace string) (runtime.CommandSpec
 	switch inv.DirectScriptLanguage {
 	case "powershell", "pwsh":
 		// -Command works on Windows PowerShell without changing execution policy.
-		// Splat literal strings so argument contents cannot become expressions.
+		// Keep all argument data out of the PowerShell parser, including
+		// typographic quotes and newlines. Empty values remain empty strings.
 		var code strings.Builder
 		code.WriteString("[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n$ErrorActionPreference = 'Stop'\n$lfArgs = @(\n")
-		for _, arg := range task.Args {
-			code.WriteString("'" + strings.ReplaceAll(arg, "'", "''") + "'\n")
+		for i, arg := range task.Args {
+			key := fmt.Sprintf("AGENTFLOW_PS_ARG_%d", i)
+			env[key] = arg
+			code.WriteString("[string]$env:" + key + "\n")
 		}
 		code.WriteString(")\n& {\n" + task.Command + "\n} @lfArgs\nif (!$?) { if ($LASTEXITCODE) {exit $LASTEXITCODE}; exit 1 }")
 		cmd.Argv = []string{inv.DirectScriptLanguage + ".exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", code.String()}

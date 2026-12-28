@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -65,6 +66,23 @@ func TestWindowsDirectScript(t *testing.T) {
 	check(run("powershell", task.Command), 23, "现场 0.1.0.23")
 	check(run("powershell", `if ($PWD.Path -ne $env:AGENTFLOW_WORKSPACE -or $env:AGENTFLOW_EXECUTION_SCOPE -ne "run") {throw "cwd"}
  $args -join "|"`, "中 文", "a'\"$b", "", "尾"), 0, "中 文|a'\"$b||尾")
+	for _, shell := range []string{"powershell", "pwsh"} {
+		if shell == "pwsh" {
+			dir := os.Getenv("TEST_PWSH_DIR")
+			if dir == "" {
+				continue
+			}
+			t.Setenv("PATH", os.Getenv("PATH")+";"+dir)
+		}
+		args := []string{"O’Brien", "‘中文’", "a'\"$b", "", "line1\r\nline2\n", "2026-01-02T03:04:05Z"}
+		report := run(shell, "ConvertTo-Json -InputObject $args -Compress", args...)
+		var got []string
+		if report.Status != domain.RunnerTaskSuccess || report.ExitCode == nil || *report.ExitCode != 0 || json.Unmarshal([]byte(report.Result), &got) != nil || !slices.Equal(got, args) {
+			t.Errorf("%s argument mismatch: %q err=%s", shell, report.Result, report.Error)
+		} else {
+			t.Logf("%s literal arguments: %q", shell, got)
+		}
+	}
 	check(run("cmd", "echo 现场 %~1\r\nexit /b 23", "0.1.0.23 测试"), 23, "现场 0.1.0.23 测试")
 	check(run("cmd", "echo 现场 0.1.0.23"), 0, "现场 0.1.0.23")
 	for _, args := range [][]string{nil, {"argument"}} {
