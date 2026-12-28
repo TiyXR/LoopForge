@@ -20,8 +20,12 @@ type desktopPresence struct {
 	DesktopSession      uint32
 	DesktopConnected    bool
 	DesktopAdapterReady bool
-	DesktopReady        bool
 	DesktopCode         int
+}
+
+func (p presence) desktopReady(workerReady bool) bool {
+	return p.Online && workerReady && p.DesktopConfigured && p.DesktopCode == 0 &&
+		p.DesktopSession != 0 && p.DesktopConnected && p.DesktopAdapterReady
 }
 
 func desktopResult(err error) int {
