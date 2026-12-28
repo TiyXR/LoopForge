@@ -44,6 +44,17 @@ function Get-RunnerOwner($Reply) {
     return $user
 }
 
+function Read-RunnerSiteSignIn([string]$Origin) {
+    $login = Read-Host "Login at $Origin (leave blank for prearranged local delivery)"
+    if ([string]::IsNullOrWhiteSpace($login)) {
+        if ((Read-Host 'Type LOCAL to wait for the authorized site process on this machine') -ceq 'LOCAL') {
+            return @{LocalDelivery=$true}
+        }
+        return
+    }
+    return @{Login=$login; Password=(Read-Host 'Site password' -AsSecureString)}
+}
+
 function Connect-RunnerSite($Layout) {
     try {
         $client = New-RunnerSiteClient $Layout.Origin
@@ -51,16 +62,21 @@ function Connect-RunnerSite($Layout) {
         $current = Invoke-RunnerSiteRequest $client '/api/auth/current'
         if ($current.accountDisabled) { return 13 }
         if ($current.user.isGuest -is [bool] -and $current.user.isGuest) {
-            $login = Read-Host "Login at $($Layout.Origin) (leave blank for prearranged local delivery)"
-            if ([string]::IsNullOrWhiteSpace($login)) {
-                if ((Read-Host 'Type LOCAL to wait for the authorized site process on this machine') -cne 'LOCAL') { return 13 }
+            $signIn = if ($Layout.SiteInteraction) {
+                & $Layout.SiteInteraction.SignIn $Layout.Origin
+            } else {
+                Read-RunnerSiteSignIn $Layout.Origin
+            }
+            if (!$signIn) { return 13 }
+            if ($signIn.LocalDelivery) {
                 $Layout.LocalDelivery = $true
                 return 0
             }
-            $password = Read-Host 'Site password' -AsSecureString
+            $password = $signIn.Password
+            if ($password -isnot [Security.SecureString]) { return 13 }
             try {
                 $loginReply = Invoke-RunnerSiteRequest $client '/api/auth/password' @{
-                    login=$login
+                    login=$signIn.Login
                     password=[Net.NetworkCredential]::new('', $password).Password
                 }
             } finally { $password.Dispose() }
@@ -69,7 +85,12 @@ function Connect-RunnerSite($Layout) {
             if ($current.user.id -ne $signedIn.id -or $current.user.loginName -cne $signedIn.loginName) { return 13 }
         }
         $owner = Get-RunnerOwner $current
-        if ((Read-Host "Register at $($Layout.Origin) for $($owner.loginName)? Type YES to confirm") -cne 'YES') { return 13 }
+        $confirmed = if ($Layout.SiteInteraction) {
+            & $Layout.SiteInteraction.ConfirmOwner $Layout.Origin $owner.loginName
+        } else {
+            (Read-Host "Register at $($Layout.Origin) for $($owner.loginName)? Type YES to confirm") -ceq 'YES'
+        }
+        if ($confirmed -isnot [bool] -or !$confirmed) { return 13 }
         $Layout.OwnerId = $owner.id
         return 0
     } catch { return 13 }

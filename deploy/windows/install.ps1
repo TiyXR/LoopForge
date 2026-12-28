@@ -1,6 +1,19 @@
 # Private orchestration for a fresh install. No top-level actions.
 . "$PSScriptRoot\provision.ps1"
 
+function Get-RunnerSiteOrigin([string]$Server) {
+    # Reject aliases before URI normalization can turn them into loopback.
+    if ($Server -cmatch '\Ahttp://127\.0\.0\.1:([1-9][0-9]{0,4})\z' -and [int]$Matches[1] -le 65535) {
+        return $Server
+    }
+    $uri = $null
+    if ($Server -match '\Ahttps://[a-z0-9.\-:\[\]]+/?\z' -and
+        [uri]::TryCreate($Server,[UriKind]::Absolute,[ref]$uri) -and
+        $uri.HostNameType -in 'Dns','IPv4','IPv6' -and $uri.Port -ge 1) {
+        return $uri.GetLeftPart([UriPartial]::Authority)
+    }
+}
+
 function Invoke-RunnerSetup {
     [CmdletBinding()]
     param(
@@ -10,6 +23,7 @@ function Invoke-RunnerSetup {
         [Parameter(Mandatory)][string]$DesktopUserSid,
         [switch]$SystemOperations,
         [string]$DesktopCodexExe,
+        [hashtable]$SiteInteraction,
         [scriptblock]$Step = ${function:Invoke-LocalSetupStep}
     )
     $ErrorActionPreference = 'Stop'
@@ -41,17 +55,8 @@ function Invoke-RunnerSetup {
     # Match desktop.ValidCodexExe without probing the designated user's filesystem.
     if ($PSBoundParameters.ContainsKey('DesktopCodexExe') -and
         $DesktopCodexExe -cnotmatch '\A[A-Za-z]:[\\/][^"\x00\r\n]*(?i:\.exe)\z') { return New-SetupResult 2 }
-    # Match service install and SCM readback before URI normalization can turn
-    # an alias into loopback or remove the explicit default port.
-    if ($Server -cmatch '\Ahttp://127\.0\.0\.1:([1-9][0-9]{0,4})\z' -and [int]$Matches[1] -le 65535) {
-        $origin = $Server
-    } else {
-        $uri = $null
-        if ($Server -notmatch '\Ahttps://[a-z0-9.\-:\[\]]+/?\z' -or
-            ![uri]::TryCreate($Server,[UriKind]::Absolute,[ref]$uri) -or
-            $uri.HostNameType -notin 'Dns','IPv4','IPv6' -or $uri.Port -lt 1) { return New-SetupResult 2 }
-        $origin = $uri.GetLeftPart([UriPartial]::Authority)
-    }
+    $origin = Get-RunnerSiteOrigin $Server
+    if (!$origin) { return New-SetupResult 2 }
     foreach ($root in $ProgramFiles64,$ProgramData) {
         if ($root -notmatch '\A[A-Za-z]:\\[^":*?<>|\x00-\x1f/]+\z' -or
             $root -match '[. ](\\|$)') { return New-SetupResult 2 }
@@ -61,6 +66,7 @@ function Invoke-RunnerSetup {
     if ($bin -eq $data) { return New-SetupResult 2 }
     $layout = @{
         Origin=$origin
+        SiteInteraction=$SiteInteraction
         DesktopUserSid=$sid
         Bin=$bin
         Data=$data

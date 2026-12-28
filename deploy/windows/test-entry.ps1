@@ -1,60 +1,46 @@
-# Run the entry prompts in memory with synthetic local users and no installation code.
+# Exercise the packaged entry with a fake GUI. No Windows UI or installation runs.
 $ErrorActionPreference = 'Stop'
 $source = Get-Content -Raw -LiteralPath "$PSScriptRoot\entry.ps1"
-$import = '. "$PSScriptRoot\install.ps1"'
-if (!$source.Contains($import)) { throw 'unexpected entry imports' }
-$entry = [scriptblock]::Create($source.Replace($import,'').Replace('exit ','return '))
+$imports = @('. "$PSScriptRoot\install.ps1"','. "$PSScriptRoot\ui.ps1"')
+foreach ($import in $imports) {
+    if (!$source.Contains($import)) { throw 'Unexpected entry imports' }
+    $source = $source.Replace($import,'')
+}
+$entry = [scriptblock]::Create($source.Replace('exit ','return '))
 
 function Test-RunnerElevation { return $case -ne 'unelevated-installer' }
-function Read-Host($Prompt) {
-    if ($Prompt -like 'Site *') { return 'https://example.invalid' }
-    if ($Prompt -like 'Local desktop*') {
-        if ($case -eq 'wildcard') { return 'fix*' }
-        return 'fixture'
-    }
-    if ($case -eq 'opt-in') { return 'YES' }
-    return ''
-}
-function Get-LocalUser($Name) {
-    $trace.Lookup = $true
-    [pscustomobject]@{ Name='fixture'; Enabled=($case -ne 'disabled'); SID=$fixtureSID }
-}
-function Get-LocalGroupMember($SID) {
-    $trace.GroupLookup = $true
-    if ($case -eq 'member') { return [pscustomobject]@{SID=$fixtureSID} }
-}
-function Invoke-RunnerSetup($Server,$DesktopUserSid,$ProgramFiles64,$ProgramData,[switch]$SystemOperations,[string]$DesktopCodexExe) {
+function Add-Type([string[]]$AssemblyName) { $trace.Assemblies = $AssemblyName }
+function Invoke-RunnerGraphicalSetup([string]$Server,[bool]$SystemOperations,[string]$CodexExe) {
     $trace.Setup = $true
-    if ($PSBoundParameters.ContainsKey('DesktopCodexExe')) { $trace.Path = $DesktopCodexExe }
-    $trace.SID = $DesktopUserSid
-    $trace.System = $SystemOperations.IsPresent
-    $code = switch ($case) { 'waiting' { 9 } 'unavailable' { 11 } default { 0 } }
-    return @{code=$code}
+    $trace.Server = $Server
+    $trace.System = $SystemOperations
+    $trace.Codex = $CodexExe
+    return $cases[$case]
 }
 
-$fixtureSID = [Security.Principal.SecurityIdentifier]::new('S-1-5-21-100-200-300-1001')
-$cases = [ordered]@{member=100; standard=100; 'opt-in'=100; waiting=9; unavailable=11; disabled=2; wildcard=2; 'unelevated-installer'=15}
+$cases = [ordered]@{ default=100; 'opt-in'=100; withCodex=100; waiting=9; unavailable=11; 'unelevated-installer'=15 }
+$site = 'http://127.0.0.1:18090'
+$setup = 'C:\Setup Package\Setup.exe'
 $path = 'C:\' + [char]0x5408 + [char]0x6210 + ' & test\Codex CLI\codex.exe'
 $flag = '-desktop-codex-exe'
-foreach ($bad in @($flag),@('-other',$path),@($flag,$path,$flag,$path),@($flag,$path,'-system-operations')) {
+foreach ($bad in @($setup),@($site,'YES',$setup),@($site,'0',$setup,$flag),
+    @($site,'0',$setup,'-other',$path),@($site,'0',$setup,$flag,''),@($site,'0',$setup,$flag,$path,$flag,$path)) {
     $trace = @{}
-    $code = & $entry 'Setup.exe' @bad 6>$null
-    if ($code -ne 2 -or $trace.Lookup -or $trace.Setup) { throw "FAIL unexpected option code=$code" }
-    'PASS reject unexpected arguments before lookup'
+    $code = & $entry @bad
+    if ($code -ne 2 -or $trace.Assemblies -or $trace.Setup) { throw "FAIL unexpected option code=$code" }
+    'PASS reject unexpected arguments before GUI'
 }
 foreach ($case in $cases.Keys) {
     $trace = @{}
-    $options = @('C:\Setup Package\Setup.exe')
-    if ($case -eq 'member') { $options += @($flag,$path) }
-    $code = & $entry @options 6>$null
-    if (($case -eq 'member' -and $trace.Path -cne $path) -or
-        ($case -ne 'member' -and $trace.ContainsKey('Path'))) { throw "FAIL $case path" }
-    $setup = $cases[$case] -in 100,9,11
-    if ($code -ne $cases[$case] -or $trace.GroupLookup -or
-        [bool]$trace.Lookup -ne ($case -notin 'wildcard','unelevated-installer') -or
-        [bool]$trace.Setup -ne $setup -or
-        ($setup -and ($trace.SID -ne $fixtureSID.Value -or $trace.System -ne ($case -eq 'opt-in')))) {
-        throw "FAIL $case code=$code groupLookup=$([bool]$trace.GroupLookup) setup=$([bool]$trace.Setup)"
+    $options = @($site, $(if ($case -eq 'opt-in') { '1' } else { '0' }), $setup)
+    if ($case -eq 'withCodex') { $options += @($flag,$path) }
+    $code = & $entry @options
+    $opens = $case -ne 'unelevated-installer'
+    if ($code -ne $cases[$case] -or [bool]$trace.Assemblies -ne $opens -or [bool]$trace.Setup -ne $opens) {
+        throw "FAIL $case code=$code"
     }
-    "PASS $case code=$code setup=$([bool]$trace.Setup) system=$([bool]$trace.System)"
+    if ($opens -and ($trace.Server -cne $site -or $trace.System -ne ($case -eq 'opt-in') -or
+        ($case -eq 'withCodex' -and $trace.Codex -cne $path) -or
+        ($case -ne 'withCodex' -and $trace.Codex))) { throw "FAIL $case arguments" }
+    "PASS $case code=$code"
 }
