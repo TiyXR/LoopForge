@@ -160,6 +160,8 @@ function Grant-RunnerAccess($Layout, $ControlSid, $WorkerSid) {
         Invoke-RunnerAcl $Layout.Runs /grant:r ($prefix + '(RD,AD,REA,X,RA,RC,S)')
         Invoke-RunnerAcl $Layout.Runs /grant ($prefix + '(OI)(CI)(IO)M')
     }
+    # Git checks the data root's attributes when resolving absolute ref paths.
+    Invoke-RunnerAcl $Layout.Data /grant ('*' + $Layout.DesktopUserSid.Value + ':(RA)')
     Invoke-RunnerAcl $Layout.Control /grant:r ('*' + $ControlSid.Value + ':(OI)(CI)M')
     Invoke-RunnerAcl $Layout.Bin /verify /T
     Invoke-RunnerAcl $Layout.Data /verify /T

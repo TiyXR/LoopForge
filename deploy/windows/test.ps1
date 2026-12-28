@@ -126,7 +126,15 @@ Assert-Case ($failed.stage -eq 'start' -and $failed.code -eq 14) 'missing execut
     $controlAccess = @($grants | Where-Object { $_.StartsWith("$data\Control|") })
     Assert-Case ($controlAccess.Count -eq 1 -and $controlAccess[0] -eq
         "$data\Control|/grant:r|*$($control.Value):(OI)(CI)M") 'controller only for private state'
-    Assert-Case ($grants.Count -eq 24 -and $grants.Contains("$bin|/verify|/T") -and
+    $dataAccess = @($grants | Where-Object { $_.StartsWith("$data|/grant") })
+    $expectedDataAccess = @(
+        "$data|/grant:r|*$($control.Value):(X)"
+        "$data|/grant:r|*$($worker.Value):(X)"
+        "$data|/grant:r|*$($settings.DesktopUserSid):(X)"
+        "$data|/grant|*$($settings.DesktopUserSid):(RA)"
+    )
+    Assert-Case (($dataAccess -join "`n") -ceq ($expectedDataAccess -join "`n")) 'data root adds only desktop read attributes'
+    Assert-Case ($grants.Count -eq 25 -and $grants.Contains("$bin|/verify|/T") -and
         $grants.Contains("$data|/verify|/T")) 'only specified rights and verification'
 }
 
