@@ -21,16 +21,17 @@ import (
 )
 
 const (
-	serviceName    = "AgentFlowRunner"
-	serviceAccount = `NT SERVICE\AgentFlowRunner`
-	workerName     = "AgentFlowRunnerWorker"
-	workerAccount  = `NT AUTHORITY\LocalService`
-	badConfig      = 2
-	scmFailure     = 3
-	needsBinding   = 4
-	offline        = 5
-	unknownBinding = 6
-	stopTimeout    = 7
+	serviceName       = "AgentFlowRunner"
+	serviceAccount    = `NT SERVICE\AgentFlowRunner`
+	workerName        = "AgentFlowRunnerWorker"
+	workerAccount     = `NT AUTHORITY\LocalService`
+	badConfig         = 2
+	scmFailure        = 3
+	needsBinding      = 4
+	offline           = 5
+	unknownBinding    = 6
+	stopTimeout       = 7
+	workerUnavailable = 8
 )
 
 type serviceConfig struct {
@@ -82,7 +83,7 @@ func installedConfig(c mgr.Config, exe string) (serviceConfig, bool) {
 func serviceCLI(args []string) int {
 	code := serviceCommand(args)
 	if code != 0 {
-		fmt.Fprintln(os.Stderr, "service:", map[int]string{badConfig: "invalid configuration or unsupported option", scmFailure: "SCM or service storage failure", needsBinding: "binding required", offline: "heartbeat not confirmed", unknownBinding: "registration uncertain; check platform", stopTimeout: "stop unconfirmed"}[code])
+		fmt.Fprintln(os.Stderr, "service:", map[int]string{badConfig: "invalid configuration or unsupported option", scmFailure: "SCM or service storage failure", needsBinding: "binding required", offline: "heartbeat not confirmed", unknownBinding: "registration uncertain; check platform", stopTimeout: "stop unconfirmed", workerUnavailable: "worker not ready"}[code])
 	}
 	return code
 }
@@ -92,6 +93,7 @@ func serviceCommand(args []string) int {
 		return badConfig
 	}
 	action := args[0]
+	var requireReady bool
 	var cfg serviceConfig
 	var ok bool
 	timeout := 30 * time.Second
@@ -119,6 +121,9 @@ func serviceCommand(args []string) int {
 		fs := flag.NewFlagSet(action, flag.ContinueOnError)
 		fs.SetOutput(io.Discard)
 		fs.DurationVar(&timeout, "timeout", timeout, "wait for confirmation")
+		if action == "status" {
+			fs.BoolVar(&requireReady, "require-ready", false, "wait for execution readiness")
+		}
 		if fs.Parse(args[1:]) != nil || fs.NArg() != 0 || timeout <= 0 {
 			return badConfig
 		}
@@ -212,6 +217,9 @@ func serviceCommand(args []string) int {
 		}
 		return 0
 	}
+	if requireReady {
+		action = "ready"
+	}
 	return waitService(entries[0].handle, action, installed.Config, timeout, entries[1].handle)
 }
 
@@ -247,8 +255,9 @@ func waitService(s serviceControl, action string, installed runner.Config, timeo
 			return scmFailure
 		}
 		if st.State == svc.Stopped {
-			if action == "status" {
-				printStatus("stopped", presence{}, workers)
+			if action == "status" || action == "ready" {
+				running, _, _ := workerStatus(presence{}, workers)
+				printStatus("stopped", presence{}, running, false, false)
 			}
 			code := int(st.ServiceSpecificExitCode)
 			if st.Win32ExitCode == uint32(windows.ERROR_SERVICE_SPECIFIC_ERROR) && code >= badConfig && code <= stopTimeout {
@@ -271,23 +280,20 @@ func waitService(s serviceControl, action string, installed runner.Config, timeo
 				if action == "start" {
 					return 0
 				}
-				if p := readPresence(installed.StatePath, st.ProcessId); p.Online {
-					printStatus("running", p, workers)
-					return 0
+				p := readPresence(installed.StatePath, st.ProcessId)
+				running, connected, ready := workerStatus(p, workers)
+				code := readiness(action, p, ready)
+				if code == 0 || time.Now().After(deadline) {
+					printStatus("running", p, running, connected, ready)
+					return code
 				}
+				time.Sleep(200 * time.Millisecond)
+				continue
 			}
 		}
 		if time.Now().After(deadline) {
 			if action == "stop" {
 				return stopTimeout
-			}
-			if action == "status" && st.State == svc.Running {
-				p := readPresence(installed.StatePath, st.ProcessId)
-				printStatus("running", p, workers)
-				if p.Online {
-					return 0
-				}
-				return offline
 			}
 			return scmFailure
 		}
@@ -314,13 +320,22 @@ func workerStatus(p presence, workers []serviceControl) (bool, bool, bool) {
 	return true, connected, connected && p.WorkerReady
 }
 
-func printStatus(state string, p presence, workers []serviceControl) {
-	workerRunning, connected, ready := workerStatus(p, workers)
+func readiness(action string, p presence, ready bool) int {
+	if !p.Online {
+		return offline
+	}
+	if action == "ready" && !ready {
+		return workerUnavailable
+	}
+	return 0
+}
+
+func printStatus(state string, p presence, workerRunning, connected, ready bool) {
 	_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
 		"scm": state, "runnerId": p.ID, "online": p.Online,
 		"workerRunning": workerRunning, "workerConnected": connected,
 		"workerReady": ready, "desktopReady": false,
-		"systemOperationsConfigured": p.SystemOperations, "executionEnabled": false,
+		"systemOperationsConfigured": p.SystemOperations, "executionEnabled": p.Online && ready,
 	})
 }
 
@@ -368,7 +383,11 @@ func readPresence(path string, pid uint32) presence {
 func serve(ctx context.Context, cfg serviceConfig) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	worker, err := runner.ListenWorker(ctx)
+	// Keep the pipe open for the active attempt's cancellation and final
+	// acknowledgement while the daemon stops claiming work.
+	pipeCtx, stopPipe := context.WithCancel(context.WithoutCancel(ctx))
+	defer stopPipe()
+	worker, err := runner.ListenWorker(pipeCtx)
 	if err != nil {
 		return err
 	}
@@ -378,9 +397,12 @@ func serve(ctx context.Context, cfg serviceConfig) error {
 		return err
 	}
 	p := presence{PID: pid, Started: started, SystemOperations: cfg.systemOperations}
+	cfg.BackgroundWorker = worker
+	changes := make(chan struct{}, 1)
+	cfg.ServiceChanges = changes
 	return publishPresence(ctx, cfg.StatePath, p, worker, func(ctx context.Context, report func(string, bool) error) error {
 		return runner.RunServicePresence(ctx, cfg.Config, report)
-	})
+	}, changes)
 }
 
 type workerSnapshot interface {
@@ -389,7 +411,7 @@ type workerSnapshot interface {
 }
 
 // One writer handles both sources. Pipe changes must never renew a heartbeat.
-func publishPresence(parent context.Context, path string, p presence, worker workerSnapshot, run func(context.Context, func(string, bool) error) error) error {
+func publishPresence(parent context.Context, path string, p presence, worker workerSnapshot, run func(context.Context, func(string, bool) error) error, notify ...chan<- struct{}) error {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	type beat struct {
@@ -418,6 +440,12 @@ func publishPresence(parent context.Context, path string, p presence, worker wor
 		case b := <-beats:
 			p.ID, p.Online, p.At = b.id, b.online, b.at
 		case <-worker.Changes():
+			if len(notify) > 0 {
+				select {
+				case notify[0] <- struct{}{}:
+				default:
+				}
+			}
 			if p.At.IsZero() {
 				continue
 			}
@@ -443,7 +471,7 @@ type serviceHandler struct {
 
 func (h *serviceHandler) Execute(_ []string, requests <-chan svc.ChangeRequest, changes chan<- svc.Status) (bool, uint32) {
 	if h.worker {
-		return runHandler(requests, changes, `Global\`+workerName, func(ctx context.Context) error { return runner.RunWorkerClient(ctx, nil) })
+		return runHandler(requests, changes, `Global\`+workerName, func(ctx context.Context) error { return runner.RunWorkerClient(ctx, runner.RunBackgroundScript) })
 	}
 	return runHandler(requests, changes, `Global\`+serviceName, func(ctx context.Context) error { return serve(ctx, h.cfg) })
 }

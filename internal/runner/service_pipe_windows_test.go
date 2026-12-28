@@ -62,15 +62,16 @@ func waitLocal(t *testing.T, e *LocalEndpoint, want bool) {
 }
 
 func fixtureTask() domain.RunnerTask {
-	return domain.RunnerTask{ID: "task", RunID: "run", NodeID: "node", Attempt: 1, Provider: "terminal", Workspace: `C:\test dir`, Command: "fixture",
-		RunnerID: "target", ProjectCredentialEnv: map[string]string{"fixture": "omit"}, Invocation: &domain.RunnerInvocation{ResumeSessionID: "omit"}}
+	return domain.RunnerTask{ID: "task", RunID: "run", NodeID: "node", Attempt: 1, Provider: "terminal", Workspace: `C:\test dir\runs\run\workspace`, Command: "fixture", RunnerID: "target",
+		Sandbox:    &domain.RunnerSandboxSpec{Profile: domain.SandboxProfile{ID: "windows-direct-p-target", ProjectID: "p", DirectRunnerID: "target", Driver: domain.SandboxDriverWindowsDirect}},
+		Invocation: &domain.RunnerInvocation{RunID: "run", NodeID: "node", DirectScriptLanguage: "powershell", ResumeSessionID: "omit"}}
 }
 
 func TestServicePipeTaskAndReconnect(t *testing.T) {
 	var calls atomic.Int32
 	e, stop := localFixture(t, false, testPeer, func(ctx context.Context, task domain.RunnerTask, emit func(domain.RunnerTaskEvent) error) (CompleteRequest, error) {
 		calls.Add(1)
-		if task.ProjectCredentialEnv != nil || task.Invocation != nil || task.RunnerID != "target" || task.Command != "fixture" || task.ID != "task" || task.RunID != "run" || task.NodeID != "node" || task.Attempt != 1 {
+		if task.ProjectCredentialEnv != nil || task.Invocation == nil || task.Invocation.ResumeSessionID != "" || task.RunnerID != "target" || task.Command != "fixture" || task.ID != "task" || task.RunID != "run" || task.NodeID != "node" || task.Attempt != 1 {
 			t.Error("projection")
 		}
 		if err := emit(domain.RunnerTaskEvent{Type: "stdout", Data: "sample"}); err != nil {
@@ -175,6 +176,7 @@ func TestServicePipeDesktop(t *testing.T) {
 		t.Fatal("background reached desktop")
 	}
 	task.Provider = "codex"
+	task.Sandbox = nil
 	task.Prompt, task.Command = "fixture", ""
 	if r, err := e.Execute(t.Context(), task, nil); err != nil || r.Status != "success" {
 		t.Fatal(err)

@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-	"time"
 )
 
 var (
@@ -17,49 +16,43 @@ var (
 	ErrServiceStorage = errors.New("service state unavailable")
 )
 
-// RunServicePresence runs only the machine connection. No runtime discovery,
-// claims or control dispatch until the execution identity is wired.
-func RunServicePresence(ctx context.Context, cfg Config, report func(string, bool) error) error {
+// RunServicePresence binds the sole daemon before starting its native loops.
+func RunServicePresence(parent context.Context, cfg Config, report func(string, bool) error) error {
 	if cfg.BootstrapToken != "" || cfg.ServerURL == "" || !filepath.IsAbs(cfg.StatePath) {
 		return ErrServiceBinding
 	}
-	cfg.ServerURL = trimTrailingSlash(cfg.ServerURL)
-	cfg.DisableAutoUpdate = true
-	// Only the native state and HTTP client are needed for presence. New also
-	// initializes execution workspaces and the process-wide repository cache.
-	d := &Daemon{cfg: cfg, client: NewClient(cfg.ServerURL)}
+	cfg.WindowsService, cfg.Direct = true, true
+	if cfg.DefaultWorkspaceRoot == "" {
+		cfg.DefaultWorkspaceRoot = cfg.StatePath + ".work"
+	}
+	d, err := newDaemon(cfg, true)
+	if err != nil {
+		return err
+	}
 	d.client.http.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	ctx, fail := context.WithCancelCause(parent)
+	defer fail(nil)
 	if err := d.serviceSession(ctx); err != nil {
 		return err
 	}
-	defer func() {
-		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = d.client.Disconnect(closeCtx)
-	}()
-	for ctx.Err() == nil {
-		hb, cancel := context.WithTimeout(ctx, 20*time.Second)
-		reply, err := d.client.Heartbeat(hb, HeartbeatRequest{Status: "idle", Version: runnerVersion})
-		cancel()
-		if ctx.Err() != nil {
-			break
-		}
-		if errors.Is(err, ErrUnauthorized) {
-			return ErrServiceBinding
-		}
-		if err == nil {
-			d.refreshSessionExpiry(reply.ExpiresAt)
-		}
-		if report != nil && report(d.state.RunnerID, err == nil) != nil {
-			return ErrServiceStorage
-		}
-		select {
-		case <-ctx.Done():
+	d.awaitingRunLimit.Store(true)
+	d.serviceFail = fail
+	if report != nil {
+		d.serviceReport = func(id string, online bool) error {
+			if report(id, online) != nil {
+				return ErrServiceStorage
+			}
 			return nil
-		case <-time.After(30 * time.Second):
 		}
 	}
-	return nil
+	err = d.Run(ctx)
+	switch context.Cause(ctx) {
+	case ErrUnauthorized:
+		return ErrServiceBinding
+	case ErrServiceStorage:
+		return ErrServiceStorage
+	}
+	return err
 }
 
 func (d *Daemon) serviceSession(ctx context.Context) error {

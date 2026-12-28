@@ -356,3 +356,20 @@ func TestServiceStopDuringHeartbeatReport(t *testing.T) {
 		})
 	}
 }
+
+func TestServiceExecutionReadiness(t *testing.T) {
+	for _, tc := range []struct {
+		action        string
+		online, ready bool
+		want          int
+	}{
+		{"status", true, false, 0}, {"ready", false, true, offline}, {"ready", true, false, workerUnavailable}, {"ready", true, true, 0},
+	} {
+		if got := readiness(tc.action, presence{Online: tc.online}, tc.ready); got != tc.want {
+			t.Errorf("%+v got %d", tc, got)
+		}
+	}
+	if serviceCommand([]string{"start", "-require-ready"}) != badConfig {
+		t.Fatal("accepted status option on start")
+	}
+}
