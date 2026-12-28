@@ -77,7 +77,17 @@ func (d desktopExecutor) runCodex(ctx context.Context, t domain.RunnerTask, emit
 	if err := prepareInvocationWorkspace(workspace, inv); err != nil {
 		return fail("prepare workspace", err), nil
 	}
-	baseline, err := runtime.SnapshotArtifactOutputs(workspace, inv.FreshOutputFiles)
+	// First attempts have no replay list. Track all declared artifacts and
+	// never recover a missing Gate or check from another checkout path.
+	// ProjectDesktopCodexTask gave us our own invocation.
+	inv.RecoverOutputs = false
+	var artifacts []string
+	for _, path := range inv.OutputFiles {
+		if path != inv.GateResultPath {
+			artifacts = append(artifacts, path)
+		}
+	}
+	baseline, err := runtime.SnapshotArtifactOutputs(workspace, artifacts)
 	if err != nil {
 		return fail("check prior outputs", err), nil
 	}
@@ -115,14 +125,27 @@ func (d desktopExecutor) runCodex(ctx context.Context, t domain.RunnerTask, emit
 	}
 	cmd = runtime.WithCommandEnvironment(cmd, gitEnv)
 	cmd = runtime.WithCommandEnvironment(cmd, loginEnv)
-	result, err := executeDesktopCodex(ctx, sb, cmd, inv.Executor, emit)
+	// Login preparation may block. Recheck at the launch boundary and
+	// release the prepared login even when the desktop was withdrawn.
+	var result CompleteRequest
+	started := false
+	if ctx.Err() != nil {
+		result.Status = domain.RunnerTaskCanceled
+	} else if err = d.checkSession(); err == nil {
+		if !d.codexReady() {
+			result = backgroundFailure("desktop Codex unavailable")
+		} else {
+			started = true
+			result, err = executeDesktopCodex(ctx, sb, cmd, inv.Executor, emit)
+		}
+	}
 	// Release the local login before collecting any workspace outputs.
 	if cleanup != nil {
 		if cleanupErr := cleanup(); cleanupErr != nil && err == nil {
 			return backgroundFailure(fmt.Sprintf("clean local login: %v", cleanupErr)), nil
 		}
 	}
-	if err == nil && result.Status != domain.RunnerTaskCanceled {
+	if started && err == nil && result.Status != domain.RunnerTaskCanceled {
 		result.Outputs = collectTaskOutputs(workspace, inv, baseline)
 	}
 	return result, err
