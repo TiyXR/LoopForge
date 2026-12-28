@@ -29,7 +29,7 @@ func Install(ctx context.Context, userSID string) error {
 	if kind != windows.SidTypeUser {
 		return ErrUser
 	}
-	return schedule(ctx, userSID, 0)
+	return schedule(ctx, userSID, 0, registerTask)
 }
 
 // StartCurrent requests activation, not readiness. ErrWaiting or ErrLocked
@@ -39,13 +39,22 @@ func StartCurrent(ctx context.Context, userSID string) (Session, error) {
 	if err != nil {
 		return Session{}, err
 	}
-	if err = schedule(ctx, userSID, s.ID); err != nil {
+	if err = schedule(ctx, userSID, s.ID, startTask); err != nil {
 		return Session{}, err
 	}
 	return s, nil
 }
 
-func schedule(ctx context.Context, sid string, id uint32) error {
+// StopCurrent is an installer operation after the controller has drained.
+// Keep the logon task installed and never stop a conflicting definition.
+func StopCurrent(ctx context.Context, userSID string) error {
+	if _, err := parseUser(userSID); err != nil {
+		return err
+	}
+	return schedule(ctx, userSID, 0, stopTask)
+}
+
+func schedule(ctx context.Context, sid string, id uint32, action string) error {
 	exe, err := os.Executable()
 	if err != nil {
 		return err
@@ -56,10 +65,7 @@ func schedule(ctx context.Context, sid string, id uint32) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	script := connectScheduler + registerTask
-	if id != 0 {
-		script = connectScheduler + startTask
-	}
+	script := connectScheduler + action
 	cmd := exec.CommandContext(ctx, filepath.Join(system, "WindowsPowerShell", "v1.0", "powershell.exe"), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	cmd.Dir = system
@@ -129,8 +135,7 @@ const registerTask = taskDefinition + `
 $null = $folder.RegisterTaskDefinition($name,$d,2,$sid,$null,3,$null)
 `
 
-const startTask = `
-$id = [int]$env:AF_DESKTOP_SESSION
+const checkedTask = `
 $task = $folder.GetTask($name)
 $d = $task.Definition
 $p = $d.Principal
@@ -138,8 +143,25 @@ $user = $p.UserId
 if ($user -ne $sid) {
     $user = ([Security.Principal.NTAccount]::new($user)).Translate([Security.Principal.SecurityIdentifier]).Value
 }
-if ($id -le 0 -or $user -ne $sid -or $p.LogonType -ne 3 -or $p.RunLevel -ne 0 -or $d.Actions.Count -ne 1) { exit 87 }
+if ($user -ne $sid -or $p.LogonType -ne 3 -or $p.RunLevel -ne 0 -or $d.Actions.Count -ne 1) { exit 87 }
 $a = $d.Actions.Item(1)
 if ($a.Type -ne 0 -or $a.Path -ne $exe -or $a.Arguments -cne $argsDesktop -or $a.WorkingDirectory -ne [IO.Path]::GetDirectoryName($exe)) { exit 87 }
-$null = $task.RunEx($null,12,$id,$sid)
+`
+
+const startTask = checkedTask + `
+$id = [int]$env:AF_DESKTOP_SESSION
+if ($id -le 0) { exit 87 }
+if ($task.State -notin 2,3,4) { throw 'desktop task is disabled or unavailable' }
+if ($task.State -eq 3) { $null = $task.RunEx($null,12,$id,$sid) }
+`
+
+const stopTask = checkedTask + `
+if ($task.State -in 2,4) {
+    $task.Stop(0)
+    for ($i=0; $i -lt 20 -and $task.State -in 2,4; $i++) {
+        Start-Sleep -Milliseconds 100
+        $task = $folder.GetTask($name)
+    }
+}
+if ($task.State -notin 1,3) { throw 'desktop task stop unconfirmed' }
 `

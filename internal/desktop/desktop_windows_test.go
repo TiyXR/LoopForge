@@ -88,16 +88,23 @@ func TestSchedulerDefinition(t *testing.T) {
 if ($d.Triggers.Count -ne 4 -or $d.Triggers.Item(1).Type -ne 9 -or $d.Principal.UserId -ne $sid -or $d.Settings.ExecutionTimeLimit -ne 'PT0S') { exit 41 }
 foreach ($t in $d.Triggers) { if ($t.UserId -ne $sid) { exit 42 } }
 if ($a.Arguments -ne "desktop -desktop-user-sid $sid") { exit 43 }
-$task = [pscustomobject]@{Definition=$d; Called=$false}
+$task = [pscustomobject]@{Definition=$d; State=3; Starts=0; Stops=0}
 $task | Add-Member ScriptMethod RunEx {
  param($data,$flags,$session,$target)
  if ($flags -ne 12 -or $session -ne 17 -or $target -ne $sid) { throw 'wrong session' }
- $this.Called=$true
+ $this.Starts++
+ $this.State=4
+}
+$task | Add-Member ScriptMethod Stop {
+ param($flags)
+ if ($flags -ne 0) { throw 'invalid stop flags' }
+ $this.Stops++
+ $this.State=3
 }
 $folder = [pscustomobject]@{}
 $folder | Add-Member ScriptMethod GetTask { param($name) return $task }
-` + startTask + `
-if (!$task.Called) { exit 44 }
+` + startTask + startTask + stopTask + stopTask + `
+if ($task.Starts -ne 1 -or $task.Stops -ne 1) { exit 44 }
 `
 	cmd := exec.CommandContext(ctx, filepath.Join(system, "WindowsPowerShell", "v1.0", "powershell.exe"), "-NoProfile", "-NonInteractive", "-Command", script)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
