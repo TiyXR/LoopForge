@@ -113,16 +113,20 @@ function Test-RunnerConflicts($Layout, [string[]]$Services, [string[]]$Tasks) {
 }
 
 # Only fixed, validated values enter the Windows command line. Never invoke a shell.
-function Invoke-RunnerCommand([string]$Runner, [string[]]$Arguments) {
+function New-RunnerProcessStartInfo([string]$Executable, [string[]]$Arguments) {
     $info = [Diagnostics.ProcessStartInfo]::new()
-    $info.FileName = $Runner
+    $info.FileName = $Executable
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
     $info.Arguments = ($Arguments | ForEach-Object {
         if ($_ -match '["\r\n]|\\$') { throw 'Invalid argument' }
         '"' + $_ + '"'
     }) -join ' '
-    $process = [Diagnostics.Process]::Start($info)
+    return $info
+}
+
+function Invoke-RunnerCommand([string]$Runner, [string[]]$Arguments) {
+    $process = [Diagnostics.Process]::Start((New-RunnerProcessStartInfo $Runner $Arguments))
     try {
         if (!$process.WaitForExit(100000)) { return 14 }
         return $process.ExitCode
@@ -148,8 +152,14 @@ function New-RunnerRoot($Path) {
 
 function Invoke-RunnerAcl {
     $tool = Join-Path ([Environment]::SystemDirectory) 'icacls.exe'
-    & $tool @args | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw 'Directory permissions failed' }
+    $info = New-RunnerProcessStartInfo $tool $args
+    $info.RedirectStandardOutput = $true
+    $process = [Diagnostics.Process]::Start($info)
+    try {
+        $process.StandardOutput.BaseStream.CopyTo([IO.Stream]::Null)
+        $process.WaitForExit()
+        if ($process.ExitCode -ne 0) { throw 'Directory permissions failed' }
+    } finally { $process.Dispose() }
 }
 
 function Grant-RunnerAccess($Layout, $ControlSid, $WorkerSid) {

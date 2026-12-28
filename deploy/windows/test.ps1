@@ -86,6 +86,38 @@ $failed = Invoke-RunnerSetup @settings -Step {
 }
 Assert-Case ($failed.stage -eq 'start' -and $failed.code -eq 14) 'missing executable does not pass'
 
+& {
+    $system = [Environment]::SystemDirectory
+    $tool = Microsoft.PowerShell.Management\Join-Path $system 'icacls.exe'
+    $path = 'C:\Shared ' + [char]0x4E2D + '\TiyLoop\Runner'
+    $permission = '*S-1-5-80-1-2-3-4-5:(OI)(CI)RX'
+    $info = New-RunnerProcessStartInfo $tool @($path,'/grant:r',$permission)
+    Assert-Case ($info.FileName -ceq $tool -and !$info.UseShellExecute -and $info.CreateNoWindow -and
+        $info.Arguments -ceq ('"{0}" "/grant:r" "{1}"' -f $path,$permission)) 'ACL launches without a console and preserves arguments'
+
+    # Substitute a harmless executable at the fixed system-tool lookup.
+    function Join-Path($Path,$ChildPath) {
+        if ($ChildPath -eq 'icacls.exe') {
+            if ($Path -cne $system) { throw 'Unexpected ACL executable directory' }
+            return $native
+        }
+        Microsoft.PowerShell.Management\Join-Path $Path $ChildPath
+    }
+    $output = @(Invoke-RunnerAcl -NoProfile -NonInteractive -Command 'Write-Output synthetic; exit 0')
+    Assert-Case ($output.Count -eq 0) 'ACL zero exit is silent'
+    $stages = [Collections.Generic.List[string]]::new()
+    $result = Invoke-RunnerSetup @settings -Step {
+        param($stage)
+        $stages.Add($stage)
+        if ($stage -eq 'permissions') {
+            Invoke-RunnerAcl -NoProfile -NonInteractive -Command 'exit 23'
+        }
+        0
+    }
+    Assert-Case ($result.code -eq 14 -and $result.stage -eq 'permissions' -and
+        $stages.Count -eq 6 -and $result.completed -notcontains 'permissions') 'ACL nonzero stops before binding and start'
+}
+
 
 # Intercept only the native calls. Exercise the real preflight and ACL arguments.
 & {
