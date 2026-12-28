@@ -4,6 +4,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
+	"syscall"
 	"testing"
 )
 
@@ -26,13 +28,17 @@ func TestFdDirHoldsFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	// fdDir builds a fake /proc/<pid>/fd directory whose entries are symlinks.
-	fdDir := func(targets ...string) string {
+	fdDir := func(t *testing.T, targets ...string) string {
+		t.Helper()
 		dir := filepath.Join(t.TempDir(), "fd")
 		if err := os.Mkdir(dir, 0o755); err != nil {
 			t.Fatal(err)
 		}
 		for i, target := range targets {
 			if err := os.Symlink(target, filepath.Join(dir, string(rune('0'+i)))); err != nil {
+				if runtime.GOOS == "windows" && errors.Is(err, syscall.Errno(1314)) {
+					t.Skip("simulated /proc descriptors require symlink creation privileges on Windows")
+				}
 				t.Fatal(err)
 			}
 		}
@@ -50,7 +56,7 @@ func TestFdDirHoldsFile(t *testing.T) {
 		"same-inode-alt": {[]string{alias}, true},
 	} {
 		t.Run(name, func(t *testing.T) {
-			held, err := fdDirHoldsFile(fdDir(tc.targets...), lockPath, lock)
+			held, err := fdDirHoldsFile(fdDir(t, tc.targets...), lockPath, lock)
 			if err != nil || held != tc.held {
 				t.Fatalf("held=%v err=%v, want held=%v", held, err, tc.held)
 			}

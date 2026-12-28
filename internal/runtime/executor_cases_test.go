@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -336,15 +337,27 @@ func TestSmallExecutionAndIsolationBranches(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	inUse, confirmed, err := gitIndexLockInUse(context.Background(), lock)
-	if err != nil || !confirmed || !inUse {
-		t.Fatalf("open lock inUse=%v confirmed=%v err=%v", inUse, confirmed, err)
+	checkLock := func(state string, wantInUse bool) {
+		t.Helper()
+		inUse, confirmed, err := gitIndexLockInUse(context.Background(), lock)
+		if runtime.GOOS == "windows" {
+			if inUse || confirmed || !errors.Is(err, errors.ErrUnsupported) {
+				t.Errorf("%s lock inUse=%v confirmed=%v err=%v", state, inUse, confirmed, err)
+			}
+			if _, err := os.Stat(lock); err != nil {
+				t.Errorf("%s lock missing: %v", state, err)
+			}
+			return
+		}
+		if err != nil || !confirmed || inUse != wantInUse {
+			t.Errorf("%s lock inUse=%v confirmed=%v err=%v", state, inUse, confirmed, err)
+		}
 	}
-	_ = file.Close()
-	inUse, confirmed, err = gitIndexLockInUse(context.Background(), lock)
-	if err != nil || !confirmed || inUse {
-		t.Fatalf("closed lock inUse=%v confirmed=%v err=%v", inUse, confirmed, err)
+	checkLock("open", true)
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
 	}
+	checkLock("closed", false)
 }
 
 func TestMaterializePathSafetyBranches(t *testing.T) {
