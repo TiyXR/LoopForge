@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -10,6 +11,20 @@ import (
 	"agentflow/internal/domain"
 	"agentflow/internal/runtime"
 )
+
+// Only a completed process has an exit code. A launch error is a known
+// failure, but has no process status to report.
+func directProcessExit(err error) *int {
+	code := 0
+	if err != nil {
+		var exited *exec.ExitError
+		if !errors.As(err, &exited) || exited.ProcessState == nil || !exited.Exited() {
+			return nil
+		}
+		code = exited.ExitCode()
+	}
+	return &code
+}
 
 // directScript uses structured arguments and the original source. Never feed
 // commands prepared for a POSIX gate or a legacy task into a Windows shell.

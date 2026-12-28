@@ -111,8 +111,7 @@ func RunBackgroundScript(ctx context.Context, task domain.RunnerTask, emit func(
 		result.Status = domain.RunnerTaskCanceled
 		return result, nil
 	}
-	code := exitCode(err)
-	result.ExitCode = &code
+	result.ExitCode = directProcessExit(err)
 	if err != nil {
 		result.Status = domain.RunnerTaskFailed
 		result.Error = err.Error()

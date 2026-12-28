@@ -31,6 +31,22 @@ func systemToolsOnly(t *testing.T) {
 	}
 }
 
+func windowsNegativeOne() int {
+	code := ^uint32(0)
+	return int(code)
+}
+
+func checkMissingInterpreter(t *testing.T, r CompleteRequest, tool string) {
+	t.Helper()
+	t.Logf("missing %s status=%s exit=%v error=%s", tool, r.Status, r.ExitCode, r.Error)
+	if r.ExitCode != nil {
+		t.Errorf("missing interpreter returned exit %d: %s", *r.ExitCode, r.Error)
+	}
+	if r.Status != domain.RunnerTaskFailed || !strings.Contains(r.Error, tool) || (r.Outputs != nil && r.Outputs.RecoveryState == domain.RunRecoveryRetryDecision) {
+		t.Errorf("missing interpreter: %+v", r)
+	}
+}
+
 func TestWindowsDirectScript(t *testing.T) {
 	python := os.Getenv("TEST_PYTHON_DIR")
 	systemToolsOnly(t)
@@ -81,6 +97,7 @@ func TestWindowsDirectScript(t *testing.T) {
 	check(run("powershell", task.Command), 23, "现场 0.1.0.23")
 	check(run("powershell", `if ($PWD.Path -ne $env:AGENTFLOW_WORKSPACE -or $env:AGENTFLOW_EXECUTION_SCOPE -ne "run") {throw "cwd"}
  $args -join "|"`, "中 文", "a'\"$b", "", "尾"), 0, "中 文|a'\"$b||尾")
+	checkMissingInterpreter(t, run("pwsh", "exit 0"), "pwsh.exe")
 	for _, shell := range []string{"powershell", "pwsh"} {
 		if shell == "pwsh" {
 			dir := os.Getenv("TEST_PWSH_DIR")
@@ -108,9 +125,8 @@ func TestWindowsDirectScript(t *testing.T) {
 		t.Fatal(matches)
 	}
 	missing := run("python", "print('no')")
-	if missing.Status != domain.RunnerTaskFailed || !strings.Contains(missing.Error, "python.exe") {
-		t.Fatal(missing)
-	}
+	checkMissingInterpreter(t, missing, "python.exe")
+	check(run("cmd", "echo negative\nexit /b -1"), windowsNegativeOne(), "negative")
 	if python != "" {
 		t.Setenv("PATH", os.Getenv("PATH")+";"+python)
 		check(run("python", "import sys; print('现场', sys.argv[1]);sys.exit(23)", "0.1.0.23 测试"), 23, "现场 0.1.0.23 测试")

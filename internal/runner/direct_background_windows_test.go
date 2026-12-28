@@ -33,6 +33,10 @@ func (w *testBackgroundWorker) Execute(ctx context.Context, t domain.RunnerTask,
 
 func TestWindowsDirectBackground(t *testing.T) {
 	systemToolsOnly(t)
+	negative := -1
+	if !validBackgroundResult(CompleteRequest{Status: domain.RunnerTaskFailed, ExitCode: &negative}) {
+		t.Fatal("explicit negative exit was treated as unknown")
+	}
 	reports := make(chan CompleteRequest, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/complete") {
@@ -129,8 +133,20 @@ func TestWindowsDirectBackground(t *testing.T) {
 	if r := run(task); r.Status != domain.RunnerTaskSuccess || r.ExitCode == nil || *r.ExitCode != 0 || r.Result != "现场 0.1.0.23\n" {
 		t.Fatal(r)
 	}
+	task.Invocation.DirectScriptLanguage = "python"
+	task.Command = "print('no')"
+	checkMissingInterpreter(t, run(task), "python.exe")
+	task.Invocation.DirectScriptLanguage = "pwsh"
+	task.Command = "exit 0"
+	checkMissingInterpreter(t, run(task), "pwsh.exe")
+	task.Invocation.DirectScriptLanguage = "cmd"
+	task.Command = "echo negative\nexit /b -1"
+	task.Args = nil
+	if r := run(task); r.Status != domain.RunnerTaskFailed || r.ExitCode == nil || *r.ExitCode != windowsNegativeOne() || !strings.Contains(r.Result, "negative") {
+		t.Fatal(r)
+	}
 	worker.ready = false
-	if len(d.currentRuntimes()) != 0 || d.claimCapacity() != 0 || worker.calls.Load() != 4 {
+	if len(d.currentRuntimes()) != 0 || d.claimCapacity() != 0 || worker.calls.Load() != 7 {
 		t.Fatal("stale readiness or duplicate execution")
 	}
 }

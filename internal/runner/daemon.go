@@ -810,7 +810,9 @@ func (d *Daemon) executeTask(ctx context.Context, task domain.RunnerTask) {
 	}
 	releaseGate()
 	req := CompleteRequest{Status: result.status, Result: result.result, Error: result.errMsg, Artifacts: artifacts, Outputs: result.outputs}
-	if result.status == domain.RunnerTaskFailed || result.status == domain.RunnerTaskSuccess {
+	if task.Action == "" && task.Command != "" && runnerTaskSandboxDriver(task) == domain.SandboxDriverWindowsDirect {
+		req.ExitCode = result.directExit
+	} else if result.status == domain.RunnerTaskFailed || result.status == domain.RunnerTaskSuccess {
 		exit := result.exitCode
 		req.ExitCode = &exit
 	}
@@ -1009,7 +1011,7 @@ func (d *Daemon) executeTerminal(ctx context.Context, task domain.RunnerTask) ex
 		var cleanup func()
 		command, cleanup, err = directScript(task, workspace)
 		if err != nil {
-			return execResult{status: domain.RunnerTaskFailed, exitCode: -1, errMsg: err.Error()}
+			return execResult{status: domain.RunnerTaskFailed, errMsg: err.Error()}
 		}
 		defer cleanup()
 	}
