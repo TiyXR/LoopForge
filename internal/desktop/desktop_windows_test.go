@@ -78,6 +78,21 @@ func TestSID(t *testing.T) {
 // Create a real definition in memory only. Never register or run a task.
 // The activation branch sees only the synthetic object below.
 func TestSchedulerDefinition(t *testing.T) {
+	t.Run("graphics", func(t *testing.T) {
+		checkSchedulerDefinition(t, "", "desktop -desktop-user-sid "+fakeSID, "")
+	})
+	t.Run("development", func(t *testing.T) {
+		checkSchedulerDefinition(t, `C:\合成 & test\Codex CLI\codex.exe`,
+			"desktop -desktop-user-sid "+fakeSID+` -desktop-codex-exe "C:\合成 & test\Codex CLI\codex.exe"`, "")
+	})
+	t.Run("changedPath", func(t *testing.T) {
+		checkSchedulerDefinition(t, `C:\Tools\codex.exe`,
+			"desktop -desktop-user-sid "+fakeSID+` -desktop-codex-exe C:\Tools\codex.exe`, `C:\Other\codex.exe`)
+	})
+}
+
+func checkSchedulerDefinition(t *testing.T, codexExe, expected, changed string) {
+	t.Helper()
 	system, err := windows.GetSystemDirectory()
 	if err != nil {
 		t.Fatal(err)
@@ -87,7 +102,7 @@ func TestSchedulerDefinition(t *testing.T) {
 	script := connectScheduler + taskDefinition + `
 if ($d.Triggers.Count -ne 4 -or $d.Triggers.Item(1).Type -ne 9 -or $d.Principal.UserId -ne $sid -or $d.Settings.ExecutionTimeLimit -ne 'PT0S') { exit 41 }
 foreach ($t in $d.Triggers) { if ($t.UserId -ne $sid) { exit 42 } }
-if ($a.Arguments -ne "desktop -desktop-user-sid $sid") { exit 43 }
+if ($a.Arguments -cne $env:EXPECTED_TASK_ARGS) { exit 43 }
 $task = [pscustomobject]@{Definition=$d; State=3; Starts=0; Stops=0}
 $task | Add-Member ScriptMethod RunEx {
  param($data,$flags,$session,$target)
@@ -106,11 +121,21 @@ $folder | Add-Member ScriptMethod GetTask { param($name) return $task }
 ` + startTask + startTask + stopTask + stopTask + `
 if ($task.Starts -ne 1 -or $task.Stops -ne 1) { exit 44 }
 `
+	if changed != "" {
+		script += `$argsDesktop = $env:CHANGED_TASK_ARGS` + startTask
+	}
 	cmd := exec.CommandContext(ctx, filepath.Join(system, "WindowsPowerShell", "v1.0", "powershell.exe"), "-NoProfile", "-NonInteractive", "-Command", script)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	cmd.Env = append(os.Environ(), "AF_DESKTOP_SID="+fakeSID, "AF_DESKTOP_EXE=C:\\Synthetic & test\\runner.exe", "AF_DESKTOP_SESSION=17")
+	cmd.Env = append(taskEnvironment(`C:\Synthetic & test\runner.exe`, fakeSID, codexExe, 17),
+		"EXPECTED_TASK_ARGS="+expected, "CHANGED_TASK_ARGS=desktop -desktop-user-sid "+fakeSID+" -desktop-codex-exe "+changed)
 	if out, err := cmd.CombinedOutput(); err != nil {
+		if changed != "" && ctx.Err() == nil && cmd.ProcessState != nil && cmd.ProcessState.ExitCode() == 87 {
+			return
+		}
 		t.Fatalf("definition: %v %s", err, out)
+	}
+	if changed != "" {
+		t.Fatal("accepted different Codex path")
 	}
 }
 

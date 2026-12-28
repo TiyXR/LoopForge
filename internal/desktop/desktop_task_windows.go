@@ -8,16 +8,35 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
 	"golang.org/x/sys/windows"
 )
 
+const CodexExeFlag = "desktop-codex-exe"
+
+// ValidCodexExe checks the local path syntax only. The interactive user
+// checks the installed tool after entering the designated session.
+func ValidCodexExe(path string) bool {
+	return filepath.IsAbs(path) && len(filepath.VolumeName(path)) == 2 &&
+		strings.EqualFold(filepath.Ext(path), ".exe") && !strings.ContainsAny(path, "\"\x00\r\n")
+}
+
+// TaskArgs is shared by the service command line and the scheduled action.
+func TaskArgs(sid, codexExe string) []string {
+	args := []string{"-" + UserSIDFlag, sid}
+	if codexExe != "" {
+		args = append(args, "-"+CodexExeFlag, codexExe)
+	}
+	return args
+}
+
 // Install registers only a new task. A name collision must be reconciled by
 // the installer, never silently overwritten. Call StartCurrent after the
 // controller is listening. The executable must already be at its final path.
-func Install(ctx context.Context, userSID string) error {
+func Install(ctx context.Context, userSID, codexExe string) error {
 	sid, err := parseUser(userSID)
 	if err != nil {
 		return err
@@ -29,17 +48,17 @@ func Install(ctx context.Context, userSID string) error {
 	if kind != windows.SidTypeUser {
 		return ErrUser
 	}
-	return schedule(ctx, userSID, 0, registerTask)
+	return schedule(ctx, userSID, codexExe, 0, registerTask)
 }
 
 // StartCurrent requests activation, not readiness. ErrWaiting or ErrLocked
 // leaves the logon/unlock triggers installed. Only the pipe can prove readiness.
-func StartCurrent(ctx context.Context, userSID string) (Session, error) {
+func StartCurrent(ctx context.Context, userSID, codexExe string) (Session, error) {
 	s, err := Select(userSID)
 	if err != nil {
 		return Session{}, err
 	}
-	if err = schedule(ctx, userSID, s.ID, startTask); err != nil {
+	if err = schedule(ctx, userSID, codexExe, s.ID, startTask); err != nil {
 		return Session{}, err
 	}
 	return s, nil
@@ -47,14 +66,20 @@ func StartCurrent(ctx context.Context, userSID string) (Session, error) {
 
 // StopCurrent is an installer operation after the controller has drained.
 // Keep the logon task installed and never stop a conflicting definition.
-func StopCurrent(ctx context.Context, userSID string) error {
+func StopCurrent(ctx context.Context, userSID, codexExe string) error {
 	if _, err := parseUser(userSID); err != nil {
 		return err
 	}
-	return schedule(ctx, userSID, 0, stopTask)
+	return schedule(ctx, userSID, codexExe, 0, stopTask)
 }
 
-func schedule(ctx context.Context, sid string, id uint32, action string) error {
+func taskEnvironment(exe, sid, codexExe string, id uint32) []string {
+	args := windows.ComposeCommandLine(append([]string{"desktop"}, TaskArgs(sid, codexExe)...))
+	return append(os.Environ(), "AF_DESKTOP_SID="+sid, "AF_DESKTOP_EXE="+exe,
+		"AF_DESKTOP_ARGS="+args, "AF_DESKTOP_SESSION="+strconv.FormatUint(uint64(id), 10))
+}
+
+func schedule(ctx context.Context, sid, codexExe string, id uint32, action string) error {
 	exe, err := os.Executable()
 	if err != nil {
 		return err
@@ -69,7 +94,7 @@ func schedule(ctx context.Context, sid string, id uint32, action string) error {
 	cmd := exec.CommandContext(ctx, filepath.Join(system, "WindowsPowerShell", "v1.0", "powershell.exe"), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	cmd.Dir = system
-	cmd.Env = append(os.Environ(), "AF_DESKTOP_SID="+sid, "AF_DESKTOP_EXE="+exe, "AF_DESKTOP_SESSION="+strconv.FormatUint(uint64(id), 10))
+	cmd.Env = taskEnvironment(exe, sid, codexExe, id)
 	err = cmd.Run()
 	if ctx.Err() != nil {
 		return fmt.Errorf("desktop scheduler outcome unknown: %w", ctx.Err())
@@ -106,7 +131,7 @@ $folder = $scheduler.GetFolder('\')
 $name = 'AgentFlowRunnerDesktop'
 $sid = $env:AF_DESKTOP_SID
 $exe = $env:AF_DESKTOP_EXE
-$argsDesktop = 'desktop -desktop-user-sid ' + $sid
+$argsDesktop = $env:AF_DESKTOP_ARGS
 `
 
 const taskDefinition = `

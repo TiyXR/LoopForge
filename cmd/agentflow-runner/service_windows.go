@@ -38,7 +38,8 @@ const (
 
 type serviceConfig struct {
 	runner.Config
-	desktopSID string
+	desktopSID      string
+	desktopCodexExe string
 }
 
 func parseService(args []string) (serviceConfig, bool) {
@@ -53,12 +54,22 @@ func parseService(args []string) (serviceConfig, bool) {
 		cfg.desktopSID = value
 		return nil
 	})
+	fs.Func(desktop.CodexExeFlag, "absolute path of the designated user's Codex executable", func(value string) error {
+		if cfg.desktopCodexExe != "" || !desktop.ValidCodexExe(value) {
+			return fmt.Errorf("invalid or repeated desktop Codex path")
+		}
+		cfg.desktopCodexExe = value
+		return nil
+	})
 	fs.StringVar(&cfg.ServerURL, "server", "", "site root")
 	fs.StringVar(&cfg.StatePath, "state", "", "machine state.json")
 	fs.StringVar(&cfg.DefaultWorkspaceRoot, "workspace", "", "workspace")
 	fs.BoolVar(&cfg.SystemOperations, "system-operations", false, "allow explicitly selected system operations")
 	update := fs.Bool("auto-update", false, "unsupported by service")
 	if fs.Parse(args) != nil || fs.NArg() != 0 || *update {
+		return serviceConfig{}, false
+	}
+	if cfg.desktopCodexExe != "" && cfg.desktopSID == "" {
 		return serviceConfig{}, false
 	}
 	u, err := url.Parse(cfg.ServerURL)
@@ -86,7 +97,7 @@ func serviceArgs(c serviceConfig) []string {
 		args = append(args, "-system-operations")
 	}
 	if c.desktopSID != "" {
-		args = append(args, "-"+desktop.UserSIDFlag, c.desktopSID)
+		args = append(args, desktop.TaskArgs(c.desktopSID, c.desktopCodexExe)...)
 	}
 	return args
 }
@@ -219,7 +230,7 @@ func serviceCommand(args []string) int {
 			}
 		}
 		if result == 0 && installed.desktopSID != "" {
-			return desktopResult(desktop.StopCurrent(context.Background(), installed.desktopSID))
+			return desktopResult(desktop.StopCurrent(context.Background(), installed.desktopSID, installed.desktopCodexExe))
 		}
 		return result
 	}
@@ -227,7 +238,7 @@ func serviceCommand(args []string) int {
 		return result
 	}
 	if action == "install" {
-		return installServices(cfg.desktopSID, func() int {
+		return installServices(cfg, func() int {
 			for _, entry := range entries {
 				if entry.handle != nil {
 					continue
@@ -324,7 +335,7 @@ func waitService(s serviceControl, action string, installed serviceConfig, timeo
 					if p.DesktopConfigured && (p.DesktopSession != 0 || p.DesktopCode != 0) {
 						ctx, cancel := context.WithDeadline(context.Background(), deadline)
 						defer cancel()
-						return activateDesktop(ctx, installed.desktopSID, p.desktopPresence, desktop.StartCurrent)
+						return activateDesktop(ctx, installed, p.desktopPresence, desktop.StartCurrent)
 					}
 					if time.Now().After(deadline) {
 						return desktopUnconfirmed

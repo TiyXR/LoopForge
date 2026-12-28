@@ -46,7 +46,8 @@ func desktopResult(err error) int {
 	}
 }
 
-func installServices(sid string, create func() int, register func(context.Context, string) error) int {
+func installServices(cfg serviceConfig, create func() int, register func(context.Context, string, string) error) int {
+	sid := cfg.desktopSID
 	// Match desktop.Install's Windows account type before persisting the SID
 	// in SCM. System identities and groups are not SidTypeUser accounts.
 	if sid != "" {
@@ -65,7 +66,7 @@ func installServices(sid string, create func() int, register func(context.Contex
 	if code := create(); code != 0 || sid == "" {
 		return code
 	}
-	return desktopInstallResult(register(context.Background(), sid))
+	return desktopInstallResult(register(context.Background(), sid, cfg.desktopCodexExe))
 }
 
 func desktopInstallResult(err error) int {
@@ -77,7 +78,7 @@ func desktopInstallResult(err error) int {
 }
 
 // Installer only. A scheduling request does not prove that the pipe is ready.
-func activateDesktop(ctx context.Context, sid string, p desktopPresence, start func(context.Context, string) (desktop.Session, error)) int {
+func activateDesktop(ctx context.Context, cfg serviceConfig, p desktopPresence, start func(context.Context, string, string) (desktop.Session, error)) int {
 	if p.DesktopCode == desktopWaiting || p.DesktopCode == desktopConflict {
 		return 0
 	} // preserve the trigger, status reports the reason
@@ -90,7 +91,7 @@ func activateDesktop(ctx context.Context, sid string, p desktopPresence, start f
 	if p.DesktopConnected {
 		return 0
 	}
-	session, err := start(ctx, sid)
+	session, err := start(ctx, cfg.desktopSID, cfg.desktopCodexExe)
 	if desktop.IsWaiting(err) {
 		return 0
 	}
