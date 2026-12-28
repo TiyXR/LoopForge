@@ -27,6 +27,27 @@ type Session struct {
 	Protocol uint16 // 0 console, 2 RDP
 }
 
+// Failure exposes only a fixed operation and a numeric code to service status.
+// The cause preserves the original classification for callers and retries.
+type Failure struct {
+	Stage string
+	Win32 uint32
+	cause error
+}
+
+func Win32Code(err error) uint32 {
+	var code windows.Errno
+	errors.As(err, &code)
+	return uint32(code)
+}
+
+func NewFailure(stage string, err error) *Failure {
+	return &Failure{Stage: stage, Win32: Win32Code(err), cause: err}
+}
+
+func (f *Failure) Error() string { return f.Stage }
+func (f *Failure) Unwrap() error { return f.cause }
+
 func parseUser(raw string) (*windows.SID, error) {
 	sid, err := windows.StringToSid(raw)
 	if err != nil || !sid.IsValid() || sid.String() != raw ||
@@ -46,7 +67,7 @@ func Select(userSID string) (Session, error) {
 	var list *windows.WTS_SESSION_INFO
 	var count uint32
 	if err = windows.WTSEnumerateSessions(0, 0, 1, &list, &count); err != nil {
-		return Session{}, fmt.Errorf("enumerate desktop sessions: %w", err)
+		return Session{}, NewFailure("session_enumerate", err)
 	}
 	defer windows.WTSFreeMemory(uintptr(unsafe.Pointer(list)))
 	return selectActive(unsafe.Slice(list, count), func(id uint32) (bool, error) {
@@ -63,7 +84,7 @@ func Select(userSID string) (Session, error) {
 		}
 		owner, _, kind, err := windows.LookupSID("", domain+"\\"+name)
 		if err != nil {
-			return false, fmt.Errorf("resolve session owner: %w", err)
+			return false, NewFailure("session_owner_lookup", err)
 		}
 		return kind == windows.SidTypeUser && sid.Equals(owner), nil
 	}, inspect)
@@ -131,7 +152,7 @@ func query(id, class uint32) ([]byte, error) {
 	var size uint32
 	ok, _, err := querySession.Call(0, uintptr(id), uintptr(class), uintptr(unsafe.Pointer(&ptr)), uintptr(unsafe.Pointer(&size)))
 	if ok == 0 {
-		return nil, fmt.Errorf("query desktop session %d class %d: %w", id, class, err)
+		return nil, NewFailure(fmt.Sprintf("session_query_%d", class), err)
 	}
 	if ptr == nil {
 		return nil, ErrSession

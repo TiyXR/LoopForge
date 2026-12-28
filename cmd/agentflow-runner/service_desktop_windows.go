@@ -22,6 +22,8 @@ type desktopPresence struct {
 	DesktopAdapterReady bool
 	CodexReady          bool
 	DesktopCode         int
+	DesktopStage        string
+	DesktopWin32        uint32
 }
 
 func (p presence) desktopReady(workerReady bool) bool {
@@ -117,6 +119,10 @@ func observeDesktop(ctx context.Context, host *desktopHost, events <-chan uint32
 	for ctx.Err() == nil {
 		pid, _, ready := host.Snapshot()
 		p := desktopPresence{DesktopConfigured: true, DesktopSession: host.session.ID, DesktopConnected: pid != 0, DesktopAdapterReady: ready, DesktopCode: desktopResult(err)}
+		var failure *desktop.Failure
+		if errors.As(err, &failure) {
+			p.DesktopStage, p.DesktopWin32 = failure.Stage, failure.Win32
+		}
 		p.CodexReady = ready && host.CodexReady()
 		select {
 		case <-ctx.Done():

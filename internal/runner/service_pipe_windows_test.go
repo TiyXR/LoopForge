@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"agentflow/internal/desktop"
 	"agentflow/internal/domain"
 	"golang.org/x/sys/windows"
 )
@@ -143,6 +144,38 @@ func TestServicePipeCancellationAndLoss(t *testing.T) {
 	}
 }
 
+func TestDesktopTargetFailure(t *testing.T) {
+	for _, code := range []windows.Errno{windows.ERROR_ACCESS_DENIED, windows.ERROR_NONE_MAPPED} {
+		err := desktopTargetFailure("target_lookup", fmt.Errorf("private fixture: %w", code))
+		var f *desktop.Failure
+		if !errors.As(err, &f) || f.Stage != "target_lookup" || f.Win32 != uint32(code) ||
+			errors.Is(err, code) || err.Error() != "target_lookup" {
+			t.Fatalf("lookup changed classification or leaked details: %v", err)
+		}
+	}
+}
+
+func TestDesktopPipeDiagnostic(t *testing.T) {
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := fmt.Sprintf(`\\.\pipe\AgentFlowRunner.Test.%d.%d`, os.Getpid(), testPipeSequence.Add(1))
+	listen := func() error {
+		_, err := listenLocal(t.Context(), path, user.User.Sid, testPeer, true)
+		return err
+	}
+	if err := listen(); err != nil {
+		t.Fatal(err)
+	}
+	err = listen()
+	var f *desktop.Failure
+	if !errors.As(err, &f) || f.Stage != "pipe_listen" || f.Win32 != 5 || !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+		t.Fatalf("unexpected duplicate listener result: %v", err)
+	}
+	t.Logf("duplicate fixture listener: %s Win32=%d", f.Stage, f.Win32)
+}
+
 func TestServicePipeWrongPeerOrMissingAdapter(t *testing.T) {
 	var checked atomic.Bool
 	wrong, _ := localFixture(t, false, func(pid uint32) bool { checked.Store(testPeer(pid)); return false }, func(context.Context, domain.RunnerTask, func(domain.RunnerTaskEvent) error) (CompleteRequest, error) {
@@ -153,8 +186,9 @@ func TestServicePipeWrongPeerOrMissingAdapter(t *testing.T) {
 	if !checked.Load() || wrong.Connected() || !idle.Connected() || idle.Ready() {
 		t.Fatal("unexpected readiness")
 	}
-	if _, err := ListenDesktop(t.Context(), "S-1-1-0", 1); err == nil {
-		t.Fatal("allowed broad desktop SID")
+	var failure *desktop.Failure
+	if _, err := ListenDesktop(t.Context(), "S-1-1-0", 1); !errors.As(err, &failure) || failure.Stage != "target_type" || failure.Win32 != 0 {
+		t.Fatalf("unexpected broad desktop SID result: %v", err)
 	}
 }
 

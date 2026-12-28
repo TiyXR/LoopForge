@@ -2,12 +2,12 @@ package runner
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net"
 	"strings"
 	"time"
 
+	"agentflow/internal/desktop"
 	"github.com/Microsoft/go-winio"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
@@ -73,13 +73,22 @@ func ListenWorker(ctx context.Context) (*LocalEndpoint, error) {
 func ListenDesktop(ctx context.Context, userSID string, sessionID uint32) (*LocalEndpoint, error) {
 	sid, err := windows.StringToSid(userSID)
 	if err != nil || sessionID == 0 {
-		return nil, errors.New("invalid desktop target")
+		return nil, desktopTargetFailure("target_invalid", err)
 	}
 	_, _, kind, err := sid.LookupAccount("")
-	if err != nil || kind != windows.SidTypeUser {
-		return nil, errors.New("desktop target must be a user")
+	if err != nil {
+		return nil, desktopTargetFailure("target_lookup", err)
+	}
+	if kind != windows.SidTypeUser {
+		return nil, desktopTargetFailure("target_type", nil)
 	}
 	return listenLocal(ctx, desktopPipe, sid, desktopPeer(sessionID), true)
+}
+
+func desktopTargetFailure(stage string, err error) error {
+	// These checks have always returned a generic error. A failed lookup
+	// must not trigger the listener's access-denied handover retries.
+	return &desktop.Failure{Stage: stage, Win32: desktop.Win32Code(err)}
 }
 
 func desktopPeer(sessionID uint32) peerCheck {
@@ -89,18 +98,24 @@ func desktopPeer(sessionID uint32) peerCheck {
 	}
 }
 
-func listenLocal(ctx context.Context, path string, peer *windows.SID, check peerCheck, desktop bool) (*LocalEndpoint, error) {
+func listenLocal(ctx context.Context, path string, peer *windows.SID, check peerCheck, isDesktop bool) (*LocalEndpoint, error) {
 	user, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil {
+		if isDesktop {
+			return nil, desktop.NewFailure("pipe_token", err)
+		}
 		return nil, err
 	}
 	// go-winio also sets FILE_PIPE_REJECT_REMOTE_CLIENTS.
 	acl := fmt.Sprintf("D:P(A;;GA;;;%s)(A;;0x%x;;;%s)", user.User.Sid.String(), pipeAccess, peer.String())
 	l, err := winio.ListenPipe(path, &winio.PipeConfig{SecurityDescriptor: acl})
 	if err != nil {
+		if isDesktop {
+			return nil, desktop.NewFailure("pipe_listen", err)
+		}
 		return nil, err
 	}
-	e := &LocalEndpoint{desktop: desktop, changes: make(chan struct{}, 1)}
+	e := &LocalEndpoint{desktop: isDesktop, changes: make(chan struct{}, 1)}
 	go func() {
 		defer l.Close()
 		stop := context.AfterFunc(ctx, func() { l.Close() })

@@ -409,6 +409,7 @@ func printStatus(state string, p presence, workerRunning, connected, ready bool)
 		"codexReady":        p.desktopReady(ready) && p.CodexReady,
 		"desktopConfigured": p.DesktopConfigured, "desktopConnected": p.DesktopConnected, "desktopAdapterReady": p.DesktopAdapterReady,
 		"desktopSession": p.DesktopSession, "desktopCode": p.DesktopCode,
+		"desktopStage": p.DesktopStage, "desktopWin32": p.DesktopWin32,
 		"systemOperationsConfigured": p.SystemOperations, "executionEnabled": p.Online && ready,
 	})
 }
