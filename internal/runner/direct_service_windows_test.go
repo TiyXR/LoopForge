@@ -290,8 +290,22 @@ func TestDesktopServiceBusyHeartbeat(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	started, release := make(chan struct{}), make(chan struct{})
-	var calls atomic.Int32
-	ep, stop := localFixture(t, false, testPeer, func(ctx context.Context, v domain.RunnerTask, emit func(domain.RunnerTaskEvent) error) (CompleteRequest, error) {
+	var calls, connections atomic.Int32
+	// Pause the second handshake after the first connection has closed.
+	// This exercises the rotation gap without depending on the retry delay.
+	rotating, resume := make(chan struct{}), make(chan struct{})
+	peer := func(pid uint32) bool {
+		if connections.Add(1) == 2 {
+			close(rotating)
+			select {
+			case <-resume:
+			case <-ctx.Done():
+				return false
+			}
+		}
+		return testPeer(pid)
+	}
+	ep, stop := localFixture(t, false, peer, func(ctx context.Context, v domain.RunnerTask, emit func(domain.RunnerTaskEvent) error) (CompleteRequest, error) {
 		if calls.Add(1) == 1 {
 			close(started)
 		}
@@ -362,8 +376,30 @@ func TestDesktopServiceBusyHeartbeat(t *testing.T) {
 	if !busy.SupportsWindowsDirect() || busy.WindowsDesktopStatus() != domain.RuntimeStatusOffline || v.Status != domain.RunnerTaskQueued || v.Attempt != 0 {
 		t.Fatalf("waiting task=%s attempt=%d error=%s", v.Status, v.Attempt, v.Error)
 	}
-	waitLocal(t, ep, true)
+	select {
+	case <-rotating:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if ep.Connected() || ep.Ready() || d.claimCapacity() != 0 || len(d.availableProviders()) != 0 {
+		t.Fatal("disconnected worker accepted work")
+	}
+	gap := beat()
+	_, err = store.ExpireRunnerTasks(time.Now().Add(3 * time.Minute))
+	must(err)
+	v, _ = store.RunnerTask("waiting")
+	if gap.SupportsWindowsDirect() || gap.WindowsDesktopStatus() != domain.RuntimeStatusOffline || v.Status != domain.RunnerTaskQueued || v.Attempt != 0 {
+		t.Fatalf("rotation task=%s attempt=%d error=%s", v.Status, v.Attempt, v.Error)
+	}
 	desk.ready = true
+	if beat().WindowsDesktopStatus() != domain.RuntimeStatusOffline || d.claimCapacity() != 0 || len(d.availableProviders()) != 0 {
+		t.Fatal("desktop alone enabled a claim")
+	}
+	if _, ok, err := store.ClaimRunnerTask(r.ID, []string{domain.WindowsDesktopProvider}, time.Now(), time.Minute); err != nil || ok {
+		t.Fatal("stale desktop claim during pipe rotation", err)
+	}
+	close(resume)
+	waitLocal(t, ep, true)
 	if beat().WindowsDesktopStatus() != domain.RuntimeStatusOnline || d.claimCapacity() != 1 {
 		t.Fatal("not restored")
 	}

@@ -575,13 +575,15 @@ func (d *Daemon) heartbeat(ctx context.Context) {
 		Version:                runnerVersion,
 		NativeSandboxAvailable: runtime.NativeSandboxAvailable(domain.SandboxDriverNative),
 	}
-	// A service attempt consumes the idle pipe until the worker reconnects.
-	// Keep the configured capabilities in the busy heartbeat only. Claims
-	// and start checks still require a ready endpoint.
+	// Busy occupies the Worker pipe. Between connections a configured
+	// desktop is still waiting, but no provider is eligible for a claim.
 	if d.cfg.WindowsService && req.RunningTasks > 0 && d.cfg.Direct && d.cfg.BackgroundWorker != nil {
 		req.Runtimes = d.configuredRuntimes()
 	} else {
 		req.Runtimes = d.currentRuntimes()
+		if d.cfg.WindowsService && d.cfg.Direct && d.cfg.DesktopWorker != nil && len(req.Runtimes) == 0 {
+			req.Runtimes = []domain.RunnerRuntime{{Provider: domain.WindowsDesktopProvider, Status: domain.RuntimeStatusOffline}}
+		}
 	}
 	if !d.awaitingRunLimit.Load() {
 		concurrency := d.taskConcurrency()
