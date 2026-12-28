@@ -1,6 +1,8 @@
 # Invoked only by the elevated x86 NSIS host through native x64 Windows PowerShell.
 $ErrorActionPreference = 'Stop'
 try {
+    # NSIS $CMDLINE starts with the installer name. -File keeps the rest as data.
+    if ($args.Count -ne 1 -and ($args.Count -ne 3 -or $args[1] -cne '-desktop-codex-exe')) { exit 2 }
     . "$PSScriptRoot\install.ps1"
     if (!(Test-RunnerElevation)) { exit 15 }
     $server = Read-Host 'Site HTTPS root or http://127.0.0.1:port'
@@ -17,6 +19,7 @@ try {
         ProgramFiles64=[Environment]::GetFolderPath('ProgramFiles')
         ProgramData=[Environment]::GetFolderPath('CommonApplicationData')
     }
+    if ($args.Count -eq 3) { $settings.DesktopCodexExe = $args[2] }
     $result = Invoke-RunnerSetup @settings
     Write-Host ($result.completed -join ' -> ')
     Write-Host $result.stage $result.reason

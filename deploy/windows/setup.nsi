@@ -33,7 +33,13 @@ Section
   File "entry.ps1"
   IfErrors failed
   ClearErrors
-  ExecWait '"$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -File "$PLUGINSDIR\entry.ps1"' $0
+  ; Pass the original command line as script arguments, including the setup name.
+  ; Reject a full NSIS buffer instead of accepting a truncated path.
+  StrCpy $1 '"$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -File "$PLUGINSDIR\entry.ps1" $CMDLINE'
+  !define /math LastChar ${NSIS_MAX_STRLEN} - 1
+  StrLen $2 $1
+  IntCmp $2 ${LastChar} invalid 0 invalid
+  ExecWait $1 $0
   IfErrors failed
   StrCmp $0 100 done
   StrCmp $0 0 failed
@@ -44,6 +50,9 @@ Section
 waiting:
   MessageBox MB_ICONINFORMATION|MB_OK "Background service ready. Waiting for the designated user to sign in or unlock." /SD IDOK
   SetErrorLevel 9
+  Abort
+invalid:
+  SetErrorLevel 2
   Abort
 failed:
   SetErrorLevel 14
