@@ -798,6 +798,16 @@ func markLegacyProjectAgentConfig(t *testing.T, workspace string) {
 	}
 }
 
+func requireUnconfirmedIndexLock(t *testing.T, err error, path, want string) {
+	t.Helper()
+	if err == nil || !strings.Contains(err.Error(), "cannot safely inspect index lock: "+errors.ErrUnsupported.Error()) {
+		t.Fatalf("expected unsupported index lock inspection, got %v", err)
+	}
+	if got, readErr := os.ReadFile(path); readErr != nil || string(got) != want {
+		t.Fatalf("index lock changed: got %q, want %q, error %v", got, want, readErr)
+	}
+}
+
 func TestRestoreProjectAgentGitIndexRemovesStaleIndexLock(t *testing.T) {
 	workspace := t.TempDir()
 	testRuntimeGit(t, workspace, "init", "-b", "main")
@@ -810,10 +820,19 @@ func TestRestoreProjectAgentGitIndexRemovesStaleIndexLock(t *testing.T) {
 	testRuntimeGit(t, workspace, "commit", "-m", "baseline")
 	markLegacyProjectAgentConfig(t, workspace)
 	lockPath := filepath.Join(workspace, ".git", "index.lock")
-	if err := os.WriteFile(lockPath, nil, 0o600); err != nil {
+	var contents []byte
+	if runtime.GOOS == "windows" {
+		contents = []byte("unknown lock owner")
+	}
+	if err := os.WriteFile(lockPath, contents, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := RestoreLegacyProjectAgentConfig(context.Background(), workspace); err != nil {
+	err := RestoreLegacyProjectAgentConfig(context.Background(), workspace)
+	if runtime.GOOS == "windows" {
+		requireUnconfirmedIndexLock(t, err, lockPath, string(contents))
+		return
+	}
+	if err != nil {
 		t.Fatalf("restore with stale index lock: %v", err)
 	}
 	if _, err := os.Stat(lockPath); !os.IsNotExist(err) {
@@ -846,6 +865,10 @@ func TestRestoreProjectAgentGitIndexKeepsLiveIndexLock(t *testing.T) {
 	gitIndexLockWait, gitIndexLockPoll = 300*time.Millisecond, 20*time.Millisecond
 	defer func() { gitIndexLockWait, gitIndexLockPoll = wait, poll }()
 	err = RestoreLegacyProjectAgentConfig(context.Background(), workspace)
+	if runtime.GOOS == "windows" {
+		requireUnconfirmedIndexLock(t, err, lockPath, "")
+		return
+	}
 	if err == nil || !strings.Contains(err.Error(), "held by a live process") {
 		t.Fatalf("restore error = %v, want live-process protection", err)
 	}
@@ -2335,10 +2358,19 @@ func TestProjectAgentGitIndexLockWaitStopsOnCancel(t *testing.T) {
 	}
 	defer os.Remove(lockPath)
 	defer lock.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	timeout := 200 * time.Millisecond
+	if runtime.GOOS == "windows" {
+		// Windows must reject the unknown holder before entering the wait loop.
+		timeout = 10 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	started := time.Now()
 	err = RestoreLegacyProjectAgentConfig(ctx, workspace)
+	if runtime.GOOS == "windows" {
+		requireUnconfirmedIndexLock(t, err, lockPath, "")
+		return
+	}
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("cancelled wait error = %v, want context deadline", err)
 	}
