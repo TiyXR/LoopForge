@@ -84,7 +84,6 @@ function Publish-RunnerBinding($Control, [string]$Code) {
             $stream.Write($bytes,0,$bytes.Length)
         } finally { $stream.Dispose() }
         $status = Get-RunnerBindingStatus $Control
-        if ($status -eq 0) { return 2 }
         if ($status -ne 4) { return $status }
         [IO.File]::Move($temp,(Join-Path $Control 'bind.once'))
         $temp = $null
@@ -95,14 +94,14 @@ function Publish-RunnerBinding($Control, [string]$Code) {
 }
 
 function Invoke-RunnerBinding($Layout) {
-    $status = Get-RunnerBindingStatus $Layout.Control
+    $status = Get-RunnerBindingStatus $Layout.Control -LocalDelivery:([bool]$Layout.LocalDelivery)
     if ($status -ne 4) { return $status }
     if ($Layout.LocalDelivery) {
         Write-Host "Waiting for local site delivery in $($Layout.Control)"
         $timer = [Diagnostics.Stopwatch]::StartNew()
         while ($timer.Elapsed.TotalSeconds -lt 90) {
             Start-Sleep -Milliseconds 500
-            $status = Get-RunnerBindingStatus $Layout.Control
+            $status = Get-RunnerBindingStatus $Layout.Control -LocalDelivery
             if ($status -ne 4) { return $status }
         }
         return 4
@@ -112,6 +111,9 @@ function Invoke-RunnerBinding($Layout) {
         $owner = Get-RunnerOwner (Invoke-RunnerSiteRequest $Layout.Client '/api/auth/current')
         if ($owner.id -ne $Layout.OwnerId) { return 13 }
     } catch { return 13 }
+    # Local delivery may have arrived during the owner check.
+    $status = Get-RunnerBindingStatus $Layout.Control
+    if ($status -ne 4) { return $status }
     # A lost response may mean the site already issued a code. Never resubmit.
     try {
         $reply = Invoke-RunnerSiteRequest $Layout.Client '/api/runners/bind-codes' @{}

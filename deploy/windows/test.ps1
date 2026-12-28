@@ -134,20 +134,21 @@ Assert-Case ($failed.stage -eq 'start' -and $failed.code -eq 14) 'missing execut
     }
     $folder = 'C:\Synthetic\Control'
     $files = @()
-    Assert-Case ((Get-RunnerBindingStatus $folder) -eq 4) 'no site handoff'
+    Assert-Case ((Get-RunnerBindingStatus $folder -LocalDelivery) -eq 4) 'no site handoff'
     $files = @('bind.once')
     $length = 0
     $attributes = [IO.FileAttributes]::Normal
-    Assert-Case ((Get-RunnerBindingStatus $folder) -eq 2) 'empty handoff'
+    Assert-Case ((Get-RunnerBindingStatus $folder -LocalDelivery) -eq 2) 'empty handoff'
     $length = 1
     $attributes = [IO.FileAttributes]::ReparsePoint
-    Assert-Case ((Get-RunnerBindingStatus $folder) -eq 2) 'refuse redirected handoff'
+    Assert-Case ((Get-RunnerBindingStatus $folder -LocalDelivery) -eq 2) 'refuse redirected handoff'
     $attributes = [IO.FileAttributes]::Normal
-    Assert-Case ((Get-RunnerBindingStatus $folder) -eq 0) 'complete handoff metadata'
+    Assert-Case ((Get-RunnerBindingStatus $folder) -eq 2) 'direct login rejects other handoff'
+    Assert-Case ((Get-RunnerBindingStatus $folder -LocalDelivery) -eq 0) 'complete handoff metadata'
     $files += 'state.json'
-    Assert-Case ((Get-RunnerBindingStatus $folder) -eq 2) 'pre-existing state prevents fresh binding'
+    Assert-Case ((Get-RunnerBindingStatus $folder -LocalDelivery) -eq 2) 'pre-existing state prevents fresh binding'
     $files += 'bind.pending'
-    Assert-Case ((Get-RunnerBindingStatus $folder) -eq 6) 'registration outcome unknown'
+    Assert-Case ((Get-RunnerBindingStatus $folder -LocalDelivery) -eq 6) 'registration outcome unknown'
 }
 
 $order = 'elevation','inventory','owner','protectedFiles','install','permissions','binding','start','status'

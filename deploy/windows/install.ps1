@@ -169,11 +169,13 @@ function Test-RunnerElevation {
 }
 
 # A fresh installation has no saved session. Never consume or replace registration data.
-function Get-RunnerBindingStatus($Control) {
+function Get-RunnerBindingStatus($Control, [switch]$LocalDelivery) {
     if (Test-Path -LiteralPath (Join-Path $Control 'bind.pending') -ErrorAction Stop) { return 6 }
     if (Test-Path -LiteralPath (Join-Path $Control 'state.json') -ErrorAction Stop) { return 2 }
     $once = Join-Path $Control 'bind.once'
     if (!(Test-Path -LiteralPath $once -PathType Leaf -ErrorAction Stop)) { return 4 }
+    # File metadata cannot identify the confirmed site owner.
+    if (!$LocalDelivery) { return 2 }
     $item = Get-Item -LiteralPath $once -Force -ErrorAction Stop
     if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.Length -eq 0) { return 2 }
     return 0
