@@ -2,16 +2,13 @@
 $ErrorActionPreference = 'Stop'
 try {
     . "$PSScriptRoot\install.ps1"
-    foreach ($stage in 'contract','elevation') {
-        $rc = Invoke-LocalSetupStep $stage $null $null
-        if ($rc -ne 0) { exit $rc }
-    }
-    $server = Read-Host 'Site HTTPS root'
+    if (!(Test-RunnerElevation)) { exit 15 }
+    $server = Read-Host 'Site HTTPS root or http://127.0.0.1:port'
     $name = Read-Host 'Local desktop user name'
     if ([string]::IsNullOrWhiteSpace($name) -or [Management.Automation.WildcardPattern]::ContainsWildcardCharacters($name)) { exit 2 }
     $user = Get-LocalUser -Name $name
     if (!$user.Enabled -or $user.Name -ne $name) { exit 2 }
-    if ((Get-LocalGroupMember -SID 'S-1-5-32-544').SID -contains $user.SID) { exit 2 }
+    # The desktop task uses RunLevel 0. CheckCurrent rejects elevated process tokens.
     $choice = Read-Host 'Allow explicitly authorized system operations? Type YES to enable [default off]'
     $settings = @{
         Server=$server

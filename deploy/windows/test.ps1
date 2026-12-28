@@ -26,6 +26,31 @@ foreach ($bad in 'http://example.invalid','https://u:p@example.invalid','https:/
     $result = Invoke-RunnerSetup @invalid -Step { throw 'unexpected' }
     Assert-Case ($result.code -eq 2 -and $result.stage -eq 'configuration') 'reject invalid origin'
 }
+foreach ($suffix in '0','01','65536','18090/','18090/path','18090?','18090#','-1','+1','xyz','') {
+    $bad = $settings.Clone()
+    $bad.Server = 'http://127.0.0.1:' + $suffix
+    Assert-Case ((Invoke-RunnerSetup @bad -Step { throw 'unexpected' }).code -eq 2) 'reject noncanonical port or suffix'
+}
+foreach ($url in 'http://127.0.0.1','http://127.0.0.2:18090','http://localhost:18090','http://[::1]:18090',
+    'http://2130706433:18090','http://127.1:18090','http://user@127.0.0.1:18090','http://127.0.0.1.example.invalid:18090',
+    'http://example.invalid:18090','HTTP://127.0.0.1:18090','ws://127.0.0.1:18090') {
+    $bad = $settings.Clone()
+    $bad.Server = $url
+    Assert-Case ((Invoke-RunnerSetup @bad -Step { throw 'unexpected' }).code -eq 2) 'reject other plaintext origin'
+}
+foreach ($port in 1,80,18090,19653,65535) {
+    $localSettings = $settings.Clone()
+    $localSettings.Server = "http://127.0.0.1:$port"
+    $observed = @{}
+    $result = Invoke-RunnerSetup @localSettings -Step {
+        param($stage,$layout,$argv)
+        if ($stage -eq 'owner') { $observed.Origin = $layout.Origin }
+        if ($stage -eq 'install') { $observed.Server = $argv[3] }
+        0
+    }
+    Assert-Case ($result.code -eq 0 -and $observed.Server -ceq $localSettings.Server -and
+        $observed.Origin -ceq $localSettings.Server) "preserve local origin and service argument $port"
+}
 $paths = @{ Bin="$PSScriptRoot\build.ps1"; Data="$PSScriptRoot\test.ps1" }
 Assert-Case ((Test-RunnerConflicts $paths @() @()) -eq 2) 'existing program path'
 $paths.Bin = "$PSScriptRoot\missing-bin"
@@ -36,12 +61,10 @@ foreach ($name in 'agentflowrunner','AgentFlowRunnerWorker') {
     Assert-Case ((Test-RunnerConflicts $paths @($name) @()) -eq 2) "conflict $name"
 }
 Assert-Case ((Test-RunnerConflicts $paths @() @('AgentFlowRunnerDesktop')) -eq 2) 'desktop conflict'
-$blocked = Invoke-RunnerSetup @settings
-Assert-Case ($blocked.stage -eq 'contract' -and $blocked.code -eq 13 -and !$blocked.completed) 'local contract closed before inventory'
 foreach ($badSid in 'S-1-5-18','S-1-5-19','S-1-5-32-544','user','S-1-5-21-1-2-3-4 -system-operations') {
     $invalid = $settings.Clone()
     $invalid.DesktopUserSid = $badSid
-    Assert-Case ((Invoke-RunnerSetup @invalid).code -eq 2) 'reject unsuitable SID'
+    Assert-Case ((Invoke-RunnerSetup @invalid -Step { throw 'unexpected' }).code -eq 2) 'reject unsuitable SID'
 }
 $native = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
 foreach ($exitCode in 0,2,5,9,11,12,23) {
@@ -111,23 +134,24 @@ Assert-Case ($failed.stage -eq 'start' -and $failed.code -eq 14) 'missing execut
     }
     $folder = 'C:\Synthetic\Control'
     $files = @()
-    Assert-Case ((Get-RunnerBindingStatus $folder) -eq 4) 'no site handoff'
+    Assert-Case ((Get-RunnerBindingStatus $folder -LocalDelivery) -eq 4) 'no site handoff'
     $files = @('bind.once')
     $length = 0
     $attributes = [IO.FileAttributes]::Normal
-    Assert-Case ((Get-RunnerBindingStatus $folder) -eq 2) 'empty handoff'
+    Assert-Case ((Get-RunnerBindingStatus $folder -LocalDelivery) -eq 2) 'empty handoff'
     $length = 1
     $attributes = [IO.FileAttributes]::ReparsePoint
-    Assert-Case ((Get-RunnerBindingStatus $folder) -eq 2) 'refuse redirected handoff'
+    Assert-Case ((Get-RunnerBindingStatus $folder -LocalDelivery) -eq 2) 'refuse redirected handoff'
     $attributes = [IO.FileAttributes]::Normal
-    Assert-Case ((Get-RunnerBindingStatus $folder) -eq 0) 'complete handoff metadata'
+    Assert-Case ((Get-RunnerBindingStatus $folder) -eq 2) 'direct login rejects other handoff'
+    Assert-Case ((Get-RunnerBindingStatus $folder -LocalDelivery) -eq 0) 'complete handoff metadata'
     $files += 'state.json'
-    Assert-Case ((Get-RunnerBindingStatus $folder) -eq 2) 'pre-existing state prevents fresh binding'
+    Assert-Case ((Get-RunnerBindingStatus $folder -LocalDelivery) -eq 2) 'pre-existing state prevents fresh binding'
     $files += 'bind.pending'
-    Assert-Case ((Get-RunnerBindingStatus $folder) -eq 6) 'registration outcome unknown'
+    Assert-Case ((Get-RunnerBindingStatus $folder -LocalDelivery) -eq 6) 'registration outcome unknown'
 }
 
-$order = 'contract','elevation','inventory','protectedFiles','install','permissions','binding','start','status'
+$order = 'elevation','inventory','owner','protectedFiles','install','permissions','binding','start','status'
 foreach ($enabled in $false,$true) {
     $seen = @{}
     $result = Invoke-RunnerSetup @settings -SystemOperations:$enabled -Step {

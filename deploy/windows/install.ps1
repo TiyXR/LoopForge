@@ -1,4 +1,6 @@
 # Private orchestration for a fresh install. No top-level actions.
+. "$PSScriptRoot\provision.ps1"
+
 function Invoke-RunnerSetup {
     [CmdletBinding()]
     param(
@@ -15,14 +17,14 @@ function Invoke-RunnerSetup {
         3='SCM or storage failure'
         4='Binding required'
         5='Heartbeat unconfirmed'
-        6='Registration uncertain. Check platform before retrying'
+        6='Issuance or registration uncertain. Check the original site record'
         7='Stop unconfirmed'
         8='Background execution not ready'
         9='Background ready. Waiting for desktop sign-in or unlock'
         10='Desktop session conflict'
         11='Desktop launch or pipe readiness unconfirmed'
         12='Desktop permission denied'
-        13='Local site handoff for Control\bind.once is unavailable'
+        13='Site unavailable, sign-in failed or owner not confirmed'
         14='Step failed or outcome unknown. Inspect before retrying'
         15='Setup requires an elevated administrator token'
         0='Runner and desktop ready'
@@ -35,10 +37,17 @@ function Invoke-RunnerSetup {
     if ($DesktopUserSid -cnotmatch '\AS-1-5-21-(?:[0-9]{1,10}-){3}[0-9]{1,10}\z') { return New-SetupResult 2 }
     try { $sid = [Security.Principal.SecurityIdentifier]::new($DesktopUserSid) } catch { return New-SetupResult 2 }
     if ($sid.Value -cne $DesktopUserSid) { return New-SetupResult 2 }
-    $uri = $null
-    if ($Server -notmatch '\Ahttps://[a-z0-9.\-:\[\]]+/?\z' -or
-        ![uri]::TryCreate($Server,[UriKind]::Absolute,[ref]$uri) -or
-        $uri.HostNameType -notin 'Dns','IPv4','IPv6' -or $uri.Port -lt 1) { return New-SetupResult 2 }
+    # Match service install and SCM readback before URI normalization can turn
+    # an alias into loopback or remove the explicit default port.
+    if ($Server -cmatch '\Ahttp://127\.0\.0\.1:([1-9][0-9]{0,4})\z' -and [int]$Matches[1] -le 65535) {
+        $origin = $Server
+    } else {
+        $uri = $null
+        if ($Server -notmatch '\Ahttps://[a-z0-9.\-:\[\]]+/?\z' -or
+            ![uri]::TryCreate($Server,[UriKind]::Absolute,[ref]$uri) -or
+            $uri.HostNameType -notin 'Dns','IPv4','IPv6' -or $uri.Port -lt 1) { return New-SetupResult 2 }
+        $origin = $uri.GetLeftPart([UriPartial]::Authority)
+    }
     foreach ($root in $ProgramFiles64,$ProgramData) {
         if ($root -notmatch '\A[A-Za-z]:\\[^":*?<>|\x00-\x1f/]+\z' -or
             $root -match '[. ](\\|$)') { return New-SetupResult 2 }
@@ -47,6 +56,7 @@ function Invoke-RunnerSetup {
     $data = Join-Path $ProgramData 'TiyLoop\Runner'
     if ($bin -eq $data) { return New-SetupResult 2 }
     $layout = @{
+        Origin=$origin
         DesktopUserSid=$sid
         Bin=$bin
         Data=$data
@@ -55,7 +65,7 @@ function Invoke-RunnerSetup {
         Work=Join-Path $data 'Work'
         Runs=Join-Path $data 'Work\runs'
     }
-    $install = @('service','install','-server',$uri.GetLeftPart([UriPartial]::Authority),
+    $install = @('service','install','-server',$layout.Origin,
         '-state',(Join-Path $layout.Control 'state.json'),'-workspace',$layout.Work,'-auto-update=false')
     if ($SystemOperations) { $install += '-system-operations' }
     $install += @('-desktop-user-sid',$DesktopUserSid)
@@ -65,19 +75,23 @@ function Invoke-RunnerSetup {
         status=@('service','status','-timeout','90s','-require-ready')
     }
     # Only an explicit integer zero advances. Never retry a partial registration.
-    foreach ($stage in 'contract','elevation','inventory','protectedFiles','install','permissions','binding','start','status') {
-        try {
-            $rc = & $Step $stage $layout $commands[$stage]
-        } catch { return New-SetupResult 14 }
-        if ($rc -isnot [int]) { return New-SetupResult 14 }
-        if ($rc -ne 0) {
-            if ($stage -ne 'status' -and $rc -in 8,9) { return New-SetupResult 14 }
-            if (!$messages.ContainsKey($rc)) { return New-SetupResult 14 }
-            return New-SetupResult $rc
+    try {
+        foreach ($stage in 'elevation','inventory','owner','protectedFiles','install','permissions','binding','start','status') {
+            try {
+                $rc = & $Step $stage $layout $commands[$stage]
+            } catch { return New-SetupResult 14 }
+            if ($rc -isnot [int]) { return New-SetupResult 14 }
+            if ($rc -ne 0) {
+                if ($stage -ne 'status' -and $rc -in 8,9) { return New-SetupResult 14 }
+                if (!$messages.ContainsKey($rc)) { return New-SetupResult 14 }
+                return New-SetupResult $rc
+            }
+            $completed += $stage
         }
-        $completed += $stage
+        New-SetupResult 0
+    } finally {
+        if ($layout.Client) { $layout.Client.Dispose() }
     }
-    New-SetupResult 0
 }
 
 function Test-RunnerConflicts($Layout, [string[]]$Services, [string[]]$Tasks) {
@@ -155,11 +169,13 @@ function Test-RunnerElevation {
 }
 
 # A fresh installation has no saved session. Never consume or replace registration data.
-function Get-RunnerBindingStatus($Control) {
+function Get-RunnerBindingStatus($Control, [switch]$LocalDelivery) {
     if (Test-Path -LiteralPath (Join-Path $Control 'bind.pending') -ErrorAction Stop) { return 6 }
     if (Test-Path -LiteralPath (Join-Path $Control 'state.json') -ErrorAction Stop) { return 2 }
     $once = Join-Path $Control 'bind.once'
     if (!(Test-Path -LiteralPath $once -PathType Leaf -ErrorAction Stop)) { return 4 }
+    # File metadata cannot identify the confirmed site owner.
+    if (!$LocalDelivery) { return 2 }
     $item = Get-Item -LiteralPath $once -Force -ErrorAction Stop
     if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.Length -eq 0) { return 2 }
     return 0
@@ -167,8 +183,7 @@ function Get-RunnerBindingStatus($Control) {
 
 function Invoke-LocalSetupStep($Stage, $Layout, $Arguments) {
     switch ($Stage) {
-        # Local site provisioning must be available before any machine changes.
-        'contract' { return 13 }
+        'owner' { return Connect-RunnerSite $Layout }
         'elevation' {
             if (!(Test-RunnerElevation)) { return 15 }
             return 0
@@ -198,18 +213,7 @@ function Invoke-LocalSetupStep($Stage, $Layout, $Arguments) {
             Grant-RunnerAccess $Layout $control $worker
             return 0
         }
-        'binding' {
-            # The site supplies the file directly inside the protected folder.
-            $once = Join-Path $Layout.Control 'bind.once'
-            Write-Host "Waiting up to 90 seconds for site provisioning at $once"
-            $timer = [Diagnostics.Stopwatch]::StartNew()
-            while ($timer.Elapsed.TotalSeconds -lt 90) {
-                $status = Get-RunnerBindingStatus $Layout.Control
-                if ($status -ne 4) { return $status }
-                Start-Sleep -Milliseconds 500
-            }
-            return 4
-        }
+        'binding' { return Invoke-RunnerBinding $Layout }
         { $_ -in 'install','start','status' } {
             return Invoke-RunnerCommand $Layout.Runner $Arguments
         }

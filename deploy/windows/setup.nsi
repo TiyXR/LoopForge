@@ -1,24 +1,24 @@
 Unicode true
 SetCompressor zlib
 RequestExecutionLevel admin
-Name "TiyLoop Runner ${VERSION} (compile check)"
+Name "TiyLoop Runner ${VERSION}"
 OutFile "${OUTPUT}"
 VIProductVersion "${VERSION}"
 VIAddVersionKey "ProductName" "TiyLoop Runner"
-VIAddVersionKey "FileDescription" "Runner setup - installation disabled"
+VIAddVersionKey "FileDescription" "Runner setup"
 VIAddVersionKey "FileVersion" "${VERSION}"
 VIAddVersionKey "ProductVersion" "${VERSION}"
 VIAddVersionKey "LegalCopyright" "See bundled licenses"
 
-; Unconditional, including /S. No command line or build flag can enable setup.
 Function .onInit
-  MessageBox MB_ICONSTOP|MB_OK "Installation unavailable. Local site provisioning for Control\bind.once is unavailable." /SD IDOK
-  SetErrorLevel 13
+  ; Setup requires an interactive owner decision.
+  IfSilent 0 interactive
+  SetErrorLevel 2
   Abort
+interactive:
 FunctionEnd
 
 Section
-  ; Compile the exact payload without allowing extraction on this candidate.
   InitPluginsDir
   SetOutPath "$PLUGINSDIR"
   SetOverwrite off
@@ -28,6 +28,7 @@ Section
   File "..\..\cmd\agentflow-runner\service_go_winio_LICENSE.txt"
   File "x-sys-LICENSE.txt"
   File "NSIS-LICENSE.txt"
+  File "provision.ps1"
   File "install.ps1"
   File "entry.ps1"
   IfErrors failed
