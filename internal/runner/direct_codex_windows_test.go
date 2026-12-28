@@ -196,3 +196,47 @@ func TestDesktopCodexPreflight(t *testing.T) {
 		t.Fatal("busy")
 	}
 }
+
+func TestDesktopCodexRepositoryScope(t *testing.T) {
+	for _, tc := range []struct {
+		name, remote, scope string
+		allow               bool
+	}{
+		{"loopback", "http://127.0.0.1:18080/sample.git", "other.example.org", true},
+		{"other-host", "https://sample.example.org/sample.git", "other.example.org", true},
+		{"other-port", "https://sample.example.org:8443/sample.git", "sample.example.org", true},
+		{"other-protocol", "http://sample.example.org/sample.git", "sample.example.org", true},
+		{"target-https", "https://SAMPLE.example.org:443/sample.git", "sample.example.org", false},
+		{"target-http", "http://127.0.0.1:18080/sample.git", "http://127.0.0.1:18080", false},
+		{"ssh", "git@example.org:group/sample.git", "", false},
+		{"file", "file:///D:/sample.git", "", false},
+		{"drive", "D:/sample.git", "", false},
+		{"backslash", `D:\sample.git`, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v := codexFixture()
+			inv := v.Invocation
+			inv.Repository.CloneURL = tc.remote
+			inv.Repositories = []domain.RunnerRepository{*inv.Repository}
+			inv.GitHTTPUserID = 0
+			if tc.scope != "" {
+				inv.GitHTTPCredentials = map[string]domain.GitHTTPExecutionCredential{tc.scope: {Token: "synthetic-marker"}}
+			}
+			wire, err := ProjectDesktopCodexTask(v)
+			if !tc.allow {
+				if err == nil {
+					t.Fatal("accepted unsupported checkout")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			again, err := ProjectDesktopCodexTask(wire)
+			if err != nil || !reflect.DeepEqual(wire, again) || wire.Invocation.GitHTTPCredentials != nil ||
+				wire.Invocation.Repositories[0].CloneURL != tc.remote || inv.GitHTTPCredentials[tc.scope].Token != "synthetic-marker" {
+				t.Fatal("unexpected repository projection")
+			}
+		})
+	}
+}

@@ -3,7 +3,6 @@ package runner
 import (
 	"errors"
 	"maps"
-	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
@@ -49,12 +48,21 @@ func ProjectDesktopCodexTask(t domain.RunnerTask) (domain.RunnerTask, error) {
 		return domain.RunnerTask{}, errors.New("unsupported desktop Codex inputs or output mode")
 	}
 	repos := invocationRepositories(inv)
-	if len(repos) != 1 || len(inv.GitSSHKeys)+len(inv.GitHTTPCredentials) != 0 {
+	if len(repos) != 1 || len(inv.GitSSHKeys) != 0 {
 		return domain.RunnerTask{}, errors.New("desktop Codex requires one repository without supplied credentials")
 	}
 	repo := repos[0]
 	_, _, urlErr := gitwork.GitHTTPRepositoryURL(repo.CloneURL)
-	if (urlErr != nil && !filepath.IsAbs(repo.CloneURL)) || repo.UseSSH || repo.GitToken != "" || repo.PreserveCheckout ||
+	endpoint, ok := gitwork.GitHTTPRemoteEndpoint(repo.CloneURL)
+	if urlErr != nil || !ok || repo.UseSSH || repo.GitToken != "" {
+		return domain.RunnerTask{}, errors.New("desktop Codex requires an HTTP(S) clone URL without credentials")
+	}
+	// Claims hydrate all supported sites. Match the Git helper's protocol
+	// and authority, then omit the entire snapshot from the desktop task.
+	if _, bound := inv.GitHTTPCredentials[endpoint.Scope()]; bound {
+		return domain.RunnerTask{}, errors.New("desktop Codex does not support credentials for this repository")
+	}
+	if repo.PreserveCheckout ||
 		repo.PushIntegrate || repo.IntegrateBranch != "" || repo.SharedPushTarget != "" || repo.DefaultBranch != "" ||
 		(repo.Dir != "" && !validCodexPath(repo.Dir)) {
 		return domain.RunnerTask{}, errors.New("unsupported desktop Codex checkout")
