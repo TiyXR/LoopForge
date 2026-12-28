@@ -56,8 +56,11 @@ func TestCancelledWindowsDirectWorkspaceWaitsForCheckpointBeforeCleanup(t *testi
 	t.Parallel()
 	e, store := newRecoveryEngine(t)
 	now := time.Now().UTC()
-	runner := domain.Runner{ID: "win", OS: "windows", Status: domain.RunnerStatusOnline}
+	runner := domain.Runner{ID: "win", OS: "windows", OwnerUserID: 7, Status: domain.RunnerStatusOnline}
 	if err := store.PutRunner(runner); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetRunnerRunLimit(runner.ID, 1); err != nil {
 		t.Fatal(err)
 	}
 	profile := domain.SandboxProfile{
@@ -75,6 +78,7 @@ func TestCancelledWindowsDirectWorkspaceWaitsForCheckpointBeforeCleanup(t *testi
 	run := domain.Run{
 		ID: "run-cancelled-direct", WorkflowID: workflow.ID, WorkflowSnapshot: workflow,
 		Status: "cancelled", AdmissionState: "held", CreatedAt: now, UpdatedAt: now,
+		Events: []domain.RunEvent{{ID: "cancel", Type: "run.cancelled", Timestamp: now}},
 		ExecutionContext: domain.TelemetryContext{
 			ProjectID: profile.ProjectID, ExecutionMode: domain.ExecutionModeRunner,
 			ExecutionRunnerID: runner.ID, WorkflowRunnerPinned: true,
@@ -92,6 +96,19 @@ func TestCancelledWindowsDirectWorkspaceWaitsForCheckpointBeforeCleanup(t *testi
 	if err := store.PutRunnerTask(script); err != nil {
 		t.Fatal(err)
 	}
+	next := domain.Run{ID: "next-direct", WorkflowID: workflow.ID, WorkflowSnapshot: workflow,
+		ExecutionContext: run.ExecutionContext, Status: "running", Nodes: map[string]*domain.NodeRun{}}
+	if err := store.PutRun(next); err != nil {
+		t.Fatal(err)
+	}
+	assertLoad := func(want domain.RunnerLoad) {
+		t.Helper()
+		loads, err := store.RunnerLoadSnapshots([]string{runner.ID})
+		if err != nil || loads[runner.ID] != want {
+			t.Fatalf("machine load = %v, want %v, err=%v", loads, want, err)
+		}
+	}
+	assertLoad(domain.RunnerLoad{OccupiedRuns: 1, QueuedRuns: 1})
 	workspace := t.TempDir()
 	const fixture = "files left by the cancelled script"
 	if err := os.WriteFile(filepath.Join(workspace, "marker.txt"), []byte(fixture), 0600); err != nil {
@@ -141,6 +158,45 @@ func TestCancelledWindowsDirectWorkspaceWaitsForCheckpointBeforeCleanup(t *testi
 		t.Fatalf("checkpoint denial duplicated a request or dispatched a task: requests=%v notifications=%v", requests, notifications)
 	}
 
+	// The controller's 403 is retryable. Only the third failure frees the
+	// machine slot, without authorizing deletion or replaying the script.
+	const denied = "workspace checkpoint request failed (HTTP 403): workspace operations unavailable on the Windows controller"
+	for attempt, want := range []string{"held", "held", "released"} {
+		if attempt > 0 {
+			e.cleanupWorkspace(settled, *failed.SaveRetryAt)
+			e.reconcileTerminalWorkspaceCleanup()
+			settled, _ = store.RunState(run.ID)
+			failed, _ = store.WorkspaceCheckpoint(run.ID)
+		}
+		if failed.Error != denied || failed.SaveFailures != attempt+1 || failed.SaveRetryAt == nil || failed.SavedAt != nil ||
+			len(requests) != attempt+1 || requests[attempt] != domain.RunnerWorkspaceOperationCheckpointExport {
+			t.Fatalf("attempt %d: requests=%v checkpoint=%+v", attempt+1, requests, failed)
+		}
+		if settled.AdmissionState != want || settled.Status != "cancelled" || !settled.WorkspaceCleanedAt.IsZero() {
+			t.Fatalf("attempt %d: admission=%q want %q, status=%q cleaned=%v", attempt+1, settled.AdmissionState, want, settled.Status, settled.WorkspaceCleanedAt)
+		}
+		if want == "held" {
+			if promoted, err := store.PromoteQueuedRuns(); err != nil || len(promoted) != 0 {
+				t.Fatalf("premature promotion: %v, err=%v", promoted, err)
+			}
+		}
+	}
+	assertLoad(domain.RunnerLoad{QueuedRuns: 1})
+	if promoted, err := store.PromoteQueuedRuns(); err != nil || !slices.Equal(promoted, []string{next.ID}) {
+		t.Fatalf("same-machine promotion: %v, err=%v", promoted, err)
+	}
+	assertLoad(domain.RunnerLoad{RunningRuns: 1, OccupiedRuns: 1})
+	if len(settled.Events) != 2 || settled.Events[0].ID != "cancel" || settled.Events[1].Type != "admission.released" {
+		t.Fatalf("expected original history and one release event, got %+v", settled.Events)
+	}
+	if tasks := store.RunnerTasks(); len(tasks) != 1 || tasks[0].ID != script.ID || tasks[0].Status != script.Status ||
+		tasks[0].Attempt != 1 || len(notifications) != 0 {
+		t.Fatalf("unexpected dispatch after release: tasks=%v notifications=%v", tasks, notifications)
+	}
+	if data, err := os.ReadFile(filepath.Join(workspace, "marker.txt")); err != nil || string(data) != fixture {
+		t.Fatalf("unsaved workspace changed: %q, %v", data, err)
+	}
+
 	denyCheckpoint = false
 	e.cleanupWorkspace(settled, failed.SaveRetryAt.Add(time.Second))
 	e.reconcileTerminalWorkspaceCleanup()
@@ -155,6 +211,7 @@ func TestCancelledWindowsDirectWorkspaceWaitsForCheckpointBeforeCleanup(t *testi
 		t.Fatalf("cleanup was not queued and notified exactly once: task count=%d notifications=%v", len(tasks), notifications)
 	}
 	wantRequests := []string{
+		domain.RunnerWorkspaceOperationCheckpointExport, domain.RunnerWorkspaceOperationCheckpointExport,
 		domain.RunnerWorkspaceOperationCheckpointExport, domain.RunnerWorkspaceOperationCheckpointExport,
 		domain.RunnerWorkspaceOperationCheckpointRead, domain.RunnerWorkspaceOperationCheckpointClose,
 	}
