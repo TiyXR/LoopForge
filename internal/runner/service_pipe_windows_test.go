@@ -1,0 +1,181 @@
+package runner
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"agentflow/internal/domain"
+	"golang.org/x/sys/windows"
+)
+
+var testPipeSequence atomic.Uint64
+
+func localFixture(t *testing.T, desktop bool, check peerCheck, execute LocalExecute) (*LocalEndpoint, context.CancelFunc) {
+	t.Helper()
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := fmt.Sprintf(`\\.\pipe\AgentFlowRunner.Test.%d.%d`, os.Getpid(), testPipeSequence.Add(1))
+	ctx, closeServer := context.WithCancel(t.Context())
+	t.Cleanup(closeServer)
+	ep, err := listenLocal(ctx, path, user.User.Sid, check, desktop)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, stop := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() {
+		done <- runLocalClient(client, path, func(pid uint32) bool { return pid == uint32(os.Getpid()) }, desktop, execute)
+	}()
+	t.Cleanup(func() {
+		stop()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Error(err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Error("client did not stop")
+		}
+	})
+	return ep, stop
+}
+
+func testPeer(pid uint32) bool { return pid == uint32(os.Getpid()) }
+
+func waitLocal(t *testing.T, e *LocalEndpoint, want bool) {
+	t.Helper()
+	deadline := time.Now().Add(4 * time.Second)
+	for e.Ready() != want {
+		if time.Now().After(deadline) {
+			t.Fatalf("ready=%t want %t", e.Ready(), want)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func fixtureTask() domain.RunnerTask {
+	return domain.RunnerTask{ID: "task", RunID: "run", NodeID: "node", Attempt: 1, Provider: "terminal", Workspace: `C:\test dir`, Command: "fixture",
+		RunnerID: "target", ProjectCredentialEnv: map[string]string{"fixture": "omit"}, Invocation: &domain.RunnerInvocation{ResumeSessionID: "omit"}}
+}
+
+func TestServicePipeTaskAndReconnect(t *testing.T) {
+	var calls atomic.Int32
+	e, stop := localFixture(t, false, testPeer, func(ctx context.Context, task domain.RunnerTask, emit func(domain.RunnerTaskEvent) error) (CompleteRequest, error) {
+		calls.Add(1)
+		if task.ProjectCredentialEnv != nil || task.Invocation != nil || task.RunnerID != "target" || task.Command != "fixture" || task.ID != "task" || task.RunID != "run" || task.NodeID != "node" || task.Attempt != 1 {
+			t.Error("projection")
+		}
+		if err := emit(domain.RunnerTaskEvent{Type: "stdout", Data: "sample"}); err != nil {
+			return CompleteRequest{}, err
+		}
+		code := 17
+		return CompleteRequest{Status: domain.RunnerTaskFailed, ExitCode: &code}, nil
+	})
+	waitLocal(t, e, true)
+	bad := fixtureTask()
+	bad.Action = "windows_system_script"
+	if _, err := e.Execute(t.Context(), bad, nil); !errors.Is(err, ErrLocalTask) {
+		t.Fatal("system action reached worker")
+	}
+	var line string
+	result, err := e.Execute(t.Context(), fixtureTask(), func(ev domain.RunnerTaskEvent) error { line = ev.Data; return nil })
+	if err != nil || line != "sample" || result.ExitCode == nil || *result.ExitCode != 17 || result.Status != "failed" {
+		t.Fatalf("result=%+v line=%q err=%v", result, line, err)
+	}
+	waitLocal(t, e, true)
+	stop()
+	waitLocal(t, e, false)
+	if _, err := e.Execute(t.Context(), fixtureTask(), nil); err != ErrLocalUnavailable {
+		t.Fatal("fallback to control")
+	}
+	if calls.Load() != 1 {
+		t.Fatal("task replayed")
+	}
+}
+
+func TestServicePipeCancellationAndLoss(t *testing.T) {
+	for _, lost := range []bool{false, true} {
+		t.Run(fmt.Sprint(lost), func(t *testing.T) {
+			ended := make(chan struct{})
+			e, stop := localFixture(t, false, testPeer, func(ctx context.Context, task domain.RunnerTask, emit func(domain.RunnerTaskEvent) error) (CompleteRequest, error) {
+				defer close(ended)
+				if err := emit(domain.RunnerTaskEvent{Type: "stdout"}); err != nil {
+					return CompleteRequest{}, err
+				}
+				<-ctx.Done()
+				return CompleteRequest{Status: domain.RunnerTaskCanceled}, nil
+			})
+			waitLocal(t, e, true)
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			result, err := e.Execute(ctx, fixtureTask(), func(domain.RunnerTaskEvent) error {
+				if lost {
+					stop()
+				} else {
+					cancel()
+				}
+				return nil
+			})
+			if lost && err != ErrLocalUnknown {
+				t.Fatalf("loss: %v %+v", err, result)
+			}
+			if !lost && (err != nil || result.Status != "canceled") {
+				t.Fatalf("cancel: %v %+v", err, result)
+			}
+			select {
+			case <-ended:
+			case <-time.After(time.Second):
+				t.Fatal("executor still active")
+			}
+		})
+	}
+}
+
+func TestServicePipeWrongPeerOrMissingAdapter(t *testing.T) {
+	var checked atomic.Bool
+	wrong, _ := localFixture(t, false, func(pid uint32) bool { checked.Store(testPeer(pid)); return false }, func(context.Context, domain.RunnerTask, func(domain.RunnerTaskEvent) error) (CompleteRequest, error) {
+		panic("wrong peer")
+	})
+	idle, _ := localFixture(t, false, testPeer, nil)
+	time.Sleep(300 * time.Millisecond)
+	if !checked.Load() || wrong.Connected() || !idle.Connected() || idle.Ready() {
+		t.Fatal("unexpected readiness")
+	}
+	if _, err := ListenDesktop(t.Context(), "S-1-1-0", 1); err == nil {
+		t.Fatal("allowed broad desktop SID")
+	}
+}
+
+func TestServicePipeDesktop(t *testing.T) {
+	var session uint32
+	pid := uint32(os.Getpid())
+	if err := windows.ProcessIdToSessionId(pid, &session); err != nil {
+		t.Fatal(err)
+	}
+	if desktopPeer(0)(pid) || desktopPeer(session+1)(pid) || session != 0 && !desktopPeer(session)(pid) {
+		t.Fatal("wrong desktop session")
+	}
+	e, _ := localFixture(t, true, testPeer, func(ctx context.Context, task domain.RunnerTask, emit func(domain.RunnerTaskEvent) error) (CompleteRequest, error) {
+		if task.Prompt != "fixture" || task.Invocation != nil {
+			t.Error("desktop projection")
+		}
+		return CompleteRequest{Status: domain.RunnerTaskSuccess}, nil
+	})
+	waitLocal(t, e, true)
+	task := fixtureTask()
+	if _, err := e.Execute(t.Context(), task, nil); err != ErrLocalTask {
+		t.Fatal("background reached desktop")
+	}
+	task.Provider = "codex"
+	task.Prompt, task.Command = "fixture", ""
+	if r, err := e.Execute(t.Context(), task, nil); err != nil || r.Status != "success" {
+		t.Fatal(err)
+	}
+}

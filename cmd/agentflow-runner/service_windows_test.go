@@ -122,7 +122,7 @@ func TestServicePresenceFreshness(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for i, p := range []presence{{pid, start, "fixture", true, time.Now()}, {pid, start + 1, "fixture", true, time.Now()}, {pid, start, "fixture", true, time.Now().Add(-2 * time.Minute)}} {
+	for i, p := range []presence{{PID: pid, Started: start, ID: "fixture", Online: true, At: time.Now()}, {PID: pid, Started: start + 1, ID: "fixture", Online: true, At: time.Now()}, {PID: pid, Started: start, ID: "fixture", Online: true, At: time.Now().Add(-2 * time.Minute)}} {
 		raw, _ := json.Marshal(p)
 		if err := os.WriteFile(path+".presence", raw, 0600); err != nil {
 			t.Fatal(err)
@@ -163,5 +163,44 @@ func TestServiceStopHandlerFailure(t *testing.T) {
 				t.Fatalf("stop returned %d", got)
 			}
 		})
+	}
+}
+
+func TestServiceRoleSeparation(t *testing.T) {
+	exe := `C:\Program Files\runner.exe`
+	worker := mgr.Config{SidType: windows.SERVICE_SID_TYPE_UNRESTRICTED, ServiceType: windows.SERVICE_WIN32_OWN_PROCESS, StartType: mgr.StartAutomatic, ServiceStartName: workerAccount, BinaryPathName: windows.ComposeCommandLine([]string{exe, "service", "worker"})}
+	if workerAccount != `NT AUTHORITY\LocalService` || serviceAccount != `NT SERVICE\AgentFlowRunner` || !workerConfigOK(worker, exe) {
+		t.Fatal("incorrect worker identity")
+	}
+	if _, ok := installedConfig(worker, exe); ok {
+		t.Fatal("worker accepted as controller")
+	}
+	for _, arg := range []string{"-server", "-state", "-token", "-system-operations", "-terminal-only"} {
+		bad := worker
+		bad.BinaryPathName += " " + arg
+		if workerConfigOK(bad, exe) || serviceCommand([]string{"worker", arg}) != badConfig {
+			t.Fatalf("worker accepted %s", arg)
+		}
+	}
+	worker.ServiceStartName = serviceAccount
+	if workerConfigOK(worker, exe) {
+		t.Fatal("controller identity on worker")
+	}
+	args := []string{"-server", "https://example.invalid", "-state", `C:\private\state.json`, "-workspace", `C:\work`}
+	cfg, ok := parseService(args)
+	if !ok || cfg.systemOperations {
+		t.Fatal("system operations must default off")
+	}
+	cfg, ok = parseService(append(args, "-system-operations"))
+	if !ok || !cfg.systemOperations {
+		t.Fatal("explicit option lost")
+	}
+	worker.BinaryPathName = windows.ComposeCommandLine(append([]string{exe}, serviceArgs(cfg)...))
+	if actual, valid := installedConfig(worker, exe); !valid || !actual.systemOperations {
+		t.Fatal("installed option lost")
+	}
+	worker.ServiceStartName = workerAccount
+	if _, valid := installedConfig(worker, exe); valid {
+		t.Fatal("worker account on control")
 	}
 }
