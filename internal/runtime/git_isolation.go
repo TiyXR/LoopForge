@@ -274,6 +274,10 @@ func gitIndexLockPath(ctx context.Context, workspace string) (string, error) {
 // open. The second result is false when the host cannot prove either state;
 // callers must keep the lock in that case.
 func gitIndexLockInUse(ctx context.Context, lockPath string) (inUse, confirmed bool, err error) {
+	if stdruntime.GOOS == "windows" {
+		// An empty lsof result on Windows cannot establish that the lock is stale.
+		return false, false, errors.ErrUnsupported
+	}
 	if stdruntime.GOOS == "linux" {
 		return gitIndexLockInUseProc(lockPath)
 	}
