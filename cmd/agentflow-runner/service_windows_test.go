@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"agentflow/internal/domain"
 	"agentflow/internal/runner"
 
 	"golang.org/x/sys/windows"
@@ -149,7 +150,7 @@ func TestServiceStopHandlerFailure(t *testing.T) {
 			states := make(chan svc.Status, 3)
 			release := make(chan struct{})
 			defer close(release)
-			specific, code := runHandler(requests, states, fmt.Sprintf(`Local\RunnerStopTest-%d`, os.Getpid()), func(ctx context.Context) error {
+			specific, code := runHandlerWithin(requests, states, fmt.Sprintf(`Local\RunnerStopTest-%d`, os.Getpid()), workerStopBudget, func(ctx context.Context) error {
 				<-ctx.Done()
 				if tc.want == stopTimeout {
 					<-release
@@ -352,6 +353,112 @@ func TestServiceStopDuringHeartbeatReport(t *testing.T) {
 			})
 			if len(reported) != 1 || code != tc.want || specific != (tc.want != 0) {
 				t.Fatalf("reports=%d specific=%v code=%d want %d", len(reported), specific, code, tc.want)
+			}
+		})
+	}
+}
+
+func TestServiceExecutionReadiness(t *testing.T) {
+	for _, tc := range []struct {
+		action        string
+		online, ready bool
+		want          int
+	}{
+		{"status", true, false, 0}, {"ready", false, true, offline}, {"ready", true, false, workerUnavailable}, {"ready", true, true, 0},
+	} {
+		if got := readiness(tc.action, presence{Online: tc.online}, tc.ready); got != tc.want {
+			t.Errorf("%+v got %d", tc, got)
+		}
+	}
+	if serviceCommand([]string{"start", "-require-ready"}) != badConfig {
+		t.Fatal("accepted status option on start")
+	}
+}
+
+type stoppingWorker struct {
+	requests chan svc.ChangeRequest
+	mode     string
+	release  chan struct{}
+}
+
+func (w stoppingWorker) Ready() bool { return true }
+func (w stoppingWorker) Execute(ctx context.Context, _ domain.RunnerTask, _ func(domain.RunnerTaskEvent) error) (runner.CompleteRequest, error) {
+	w.requests <- svc.ChangeRequest{Cmd: svc.Stop}
+	<-ctx.Done()
+	switch w.mode {
+	case "confirmed":
+		return runner.CompleteRequest{Status: domain.RunnerTaskCanceled}, nil
+	case "unconfirmed":
+		<-w.release
+	}
+	return runner.CompleteRequest{}, runner.ErrLocalUnknown
+}
+
+func TestServiceStopInFlight(t *testing.T) {
+	for _, mode := range []string{"confirmed", "lost", "unconfirmed"} {
+		t.Run(mode, func(t *testing.T) {
+			if testing.Short() && mode == "unconfirmed" {
+				t.Skip("native 12 second fallback")
+			}
+			w := stoppingWorker{make(chan svc.ChangeRequest, 1), mode, make(chan struct{})}
+			defer close(w.release)
+			completion := make(chan runner.CompleteRequest, 1)
+			disconnected := make(chan bool, 1)
+			task := domain.RunnerTask{ID: "task", Attempt: 1, RunnerID: "win", RunID: "r", NodeID: "n", Provider: "terminal", Command: "fixture", Workspace: "runs/r/workspace",
+				Invocation: &domain.RunnerInvocation{RunID: "r", NodeID: "n", DirectScriptLanguage: "powershell"},
+				Sandbox:    &domain.RunnerSandboxSpec{Profile: domain.SandboxProfile{Driver: domain.SandboxDriverWindowsDirect, ID: "windows-direct-p-win", ProjectID: "p", DirectRunnerID: "win"}}}
+			srv := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/runners/connect":
+					out.WriteHeader(404)
+				case "/runners/tasks/claim":
+					json.NewEncoder(out).Encode(map[string]any{"task": task})
+				case "/runners/tasks/task/complete":
+					var result runner.CompleteRequest
+					if err := json.NewDecoder(r.Body).Decode(&result); err != nil {
+						t.Error(err)
+					}
+					completion <- result
+					fmt.Fprint(out, "{}")
+				case "/runners/disconnect":
+					disconnected <- len(completion) == 1
+					out.WriteHeader(204)
+				default:
+					fmt.Fprint(out, "{}")
+				}
+			}))
+			defer srv.Close()
+			dir := t.TempDir()
+			path := filepath.Join(dir, "state.json")
+			if err := os.WriteFile(path, []byte(fmt.Sprintf(`{"runnerId":"win","sessionToken":"fixture","serverUrl":%q}`, srv.URL)), 0600); err != nil {
+				t.Fatal(err)
+			}
+			states := make(chan svc.Status, 4)
+			done := make(chan struct{})
+			specific, code := runHandler(w.requests, states, fmt.Sprintf(`Local\InFlight-%d`, os.Getpid()), func(ctx context.Context) error {
+				defer close(done)
+				ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+				defer cancel()
+				return runner.RunServicePresence(ctx, runner.Config{ServerURL: srv.URL, StatePath: path, DefaultWorkspaceRoot: filepath.Join(dir, "work"), BackgroundWorker: w}, nil)
+			})
+			if code != 0 || specific || len(completion) != 1 || len(disconnected) != 1 {
+				t.Errorf("at handler return: code=%d completion=%d disconnect=%d", code, len(completion), len(disconnected))
+			}
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("daemon still running")
+			}
+			if len(disconnected) != 1 || !<-disconnected {
+				t.Fatal("disconnect before completion")
+			}
+			result := <-completion
+			if mode == "confirmed" {
+				if result.Status != domain.RunnerTaskCanceled {
+					t.Fatal(result.Status)
+				}
+			} else if result.Status != domain.RunnerTaskFailed || result.ExitCode != nil || result.Outputs == nil || result.Outputs.RecoveryState != domain.RunRecoveryRetryDecision {
+				t.Fatalf("unknown result lost: %+v", result)
 			}
 		})
 	}

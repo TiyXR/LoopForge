@@ -37,6 +37,9 @@ type Daemon struct {
 	conversationToolSeq   atomic.Uint64
 	cfg                   Config
 	client                *Client
+	serviceReport         func(string, bool) error
+	serviceFail           func(error)
+	serviceTasks          sync.WaitGroup
 	executor              *runtime.ExecutorRunner
 
 	mu                   sync.Mutex
@@ -72,6 +75,7 @@ type Daemon struct {
 type Config struct {
 	WindowsService   bool
 	BackgroundWorker BackgroundWorker
+	ServiceChanges   <-chan struct{}
 	Direct           bool
 	TerminalOnly     bool
 	ServerURL        string
@@ -116,6 +120,10 @@ func DefaultStatePath() (string, error) {
 }
 
 func New(cfg Config) (*Daemon, error) {
+	return newDaemon(cfg, false)
+}
+
+func newDaemon(cfg Config, deferBinding bool) (*Daemon, error) {
 	if cfg.WindowsService {
 		cfg.TerminalOnly = true
 		cfg.DisableAutoUpdate = true
@@ -166,7 +174,7 @@ func New(cfg Config) (*Daemon, error) {
 	d := &Daemon{cfg: cfg, client: NewClient(cfg.ServerURL), executor: runtime.NewExecutorRunner(),
 		controls: map[string]chan string{}, pendingControls: map[string]string{}, heartbeatWake: make(chan struct{}, 1),
 		workspaceRoots: roots}
-	if cfg.BootstrapToken == "" {
+	if !deferBinding && cfg.BootstrapToken == "" {
 		state, err := d.loadState()
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return nil, fmt.Errorf("load runner session: %w", err)
@@ -211,6 +219,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 	// Workspace preparation runs on the control connection. Cancel and join it
 	// before closing shared sandboxes, including on an automatic-update exit.
 	stop()
+	d.serviceTasks.Wait()
 	<-controlDone
 	d.maintenance.jobs.Wait()
 	<-heartbeatDone
@@ -407,6 +416,10 @@ func (d *Daemon) runnerID() string {
 
 // reregisterWithLock is the recovery path when the server rejects a session.
 func (d *Daemon) reregister(ctx context.Context) error {
+	if d.serviceFail != nil {
+		d.serviceFail(ErrUnauthorized)
+		return ErrUnauthorized
+	}
 	d.registerMu.Lock()
 	defer d.registerMu.Unlock()
 	d.mu.Lock()
@@ -510,6 +523,7 @@ func (d *Daemon) startHeartbeats(ctx context.Context) <-chan struct{} {
 			case <-ticker.C:
 			case <-retry:
 			case <-d.heartbeatWake:
+			case <-d.cfg.ServiceChanges:
 			}
 			d.heartbeat(ctx)
 		}
@@ -546,6 +560,12 @@ func (d *Daemon) heartbeat(ctx context.Context) {
 	// Confirm a missing field immediately, within the same timeout budget.
 	if err == nil && response.RunLimit == nil && d.runLimit.Load() != nil {
 		response, err = d.client.Heartbeat(hbCtx, req)
+	}
+	if d.serviceReport != nil && ctx.Err() == nil && err != ErrUnauthorized {
+		if reportErr := d.serviceReport(d.runnerID(), err == nil); reportErr != nil {
+			d.serviceFail(reportErr)
+			return
+		}
 	}
 	if err == ErrUnauthorized {
 		if regErr := d.reregister(ctx); regErr != nil {
@@ -619,10 +639,14 @@ func (d *Daemon) claimLoop(ctx context.Context) error {
 		}
 		providers := d.availableProviders()
 		if len(providers) == 0 {
+			delay := 10 * time.Second
+			if d.cfg.WindowsService {
+				delay = 500 * time.Millisecond
+			}
 			select {
 			case <-ctx.Done():
 				return nil
-			case <-time.After(10 * time.Second):
+			case <-time.After(delay):
 			}
 			continue
 		}
@@ -665,7 +689,11 @@ func (d *Daemon) claimLoop(ctx context.Context) error {
 		if !found || task == nil {
 			continue
 		}
-		go d.executeTask(ctx, *task)
+		if d.cfg.WindowsService {
+			d.serviceTasks.Go(func() { d.executeTask(ctx, *task) })
+		} else {
+			go d.executeTask(ctx, *task)
+		}
 	}
 }
 

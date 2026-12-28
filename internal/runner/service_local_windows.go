@@ -130,28 +130,17 @@ func (e *LocalEndpoint) accept(ctx context.Context, c net.Conn, pid uint32, seen
 // Only forward individual execution inputs. Never marshal a claimed task
 // wholesale: it may carry platform, project or login material.
 func localTask(t domain.RunnerTask, desktop bool) (domain.RunnerTask, error) {
-	if t.ID == "" || t.RunID == "" || t.NodeID == "" || t.Attempt <= 0 || t.Action != "" || t.DesiredState != "" || !filepath.IsAbs(t.Workspace) {
-		return domain.RunnerTask{}, ErrLocalTask
-	}
-	out := domain.RunnerTask{ID: t.ID, RunID: t.RunID, NodeID: t.NodeID, Attempt: t.Attempt, Provider: t.Provider, Workspace: t.Workspace, Args: t.Args}
-	if desktop {
-		if t.Command != "" || t.Provider == terminalProviderKind || t.Provider == "" {
+	if !desktop {
+		projected, err := ProjectBackgroundTask(t)
+		if err != nil {
 			return domain.RunnerTask{}, ErrLocalTask
 		}
-		out.Prompt = t.Prompt
-	} else {
-		if t.Provider != terminalProviderKind || t.Command == "" || t.Prompt != "" {
-			return domain.RunnerTask{}, ErrLocalTask
-		}
-		out.Command = t.Command
-		out.RunnerID = t.RunnerID
+		return projected, nil
 	}
-	// The independent transport cannot interpret a frozen isolation profile.
-	// Reject it until the direct-mode validator is integrated.
-	if t.Sandbox != nil {
+	if t.ID == "" || t.RunID == "" || t.NodeID == "" || t.Attempt <= 0 || t.Action != "" || t.DesiredState != "" || !filepath.IsAbs(t.Workspace) || t.Command != "" || t.Provider == terminalProviderKind || t.Provider == "" || t.Sandbox != nil {
 		return domain.RunnerTask{}, ErrLocalTask
 	}
-	return out, nil
+	return domain.RunnerTask{ID: t.ID, RunID: t.RunID, NodeID: t.NodeID, Attempt: t.Attempt, Provider: t.Provider, Workspace: t.Workspace, Args: t.Args, Prompt: t.Prompt}, nil
 }
 
 func (e *LocalEndpoint) Execute(ctx context.Context, task domain.RunnerTask, emit func(domain.RunnerTaskEvent) error) (CompleteRequest, error) {

@@ -9,9 +9,12 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"agentflow/internal/domain"
 )
 
 func serviceFixture(t *testing.T, url string) Config {
@@ -280,6 +283,8 @@ func TestServiceHeartbeatRecovery(t *testing.T) {
 			fmt.Fprint(w, "{}")
 		case "/runners/disconnect":
 			w.WriteHeader(204)
+		case "/runners/connect":
+			w.WriteHeader(404)
 		default:
 			t.Error("unexpected request")
 		}
@@ -300,5 +305,167 @@ func TestServiceHeartbeatRecovery(t *testing.T) {
 	})
 	if err != nil || calls.Load() != 1 || len(reports) != 2 || reports[0] || !reports[1] {
 		t.Fatalf("recovery reports=%v registrations=%d err=%v", reports, calls.Load(), err)
+	}
+}
+
+func TestServiceDaemonWorker(t *testing.T) {
+	systemToolsOnly(t)
+	for _, mode := range []string{"normal", "cancel", "lost", "stop-unconfirmed"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			var calls, binds, claims, starts, disconnects atomic.Int32
+			var capable atomic.Bool
+			finished := make(chan CompleteRequest, 1)
+			task := fixtureTask()
+			task.Workspace = "runs/run/workspace"
+			task.Command = "Write-Output 'worker-ok'"
+			if mode != "normal" {
+				task.Command += "; Start-Sleep -Seconds 30"
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/runners/register":
+					binds.Add(1)
+					fmt.Fprint(w, `{"runnerId":"target","sessionToken":"fixture-session"}`)
+				case "/runners/heartbeat":
+					var req HeartbeatRequest
+					if json.NewDecoder(r.Body).Decode(&req) != nil {
+						t.Error("heartbeat")
+					}
+					for _, rt := range req.Runtimes {
+						if rt.Provider != "terminal" {
+							t.Error("unexpected provider")
+						}
+						for _, cap := range rt.Capabilities {
+							if cap == domain.WindowsDirectCapability {
+								capable.Store(true)
+							}
+						}
+					}
+					fmt.Fprint(w, "{}")
+				case "/runners/connect":
+					w.WriteHeader(404)
+				case runnerTaskClaimPath:
+					var req ClaimRequest
+					if json.NewDecoder(r.Body).Decode(&req) != nil || req.Capacity != 1 {
+						t.Error("claim")
+					}
+					if claims.Load() != 0 {
+						select {
+						case <-r.Context().Done():
+						case <-time.After(time.Second):
+						}
+						w.WriteHeader(204)
+						return
+					}
+					if req.Preflight {
+						fmt.Fprint(w, `{"taskAvailable":true}`)
+						return
+					}
+					claims.Add(1)
+					json.NewEncoder(w).Encode(map[string]any{"task": task})
+				case "/runners/tasks/task/start":
+					starts.Add(1)
+					fmt.Fprint(w, "{}")
+				case "/runners/tasks/task/events", "/runners/tasks/task/lease/renew":
+					fmt.Fprint(w, "{}")
+				case "/runners/tasks/task/control":
+					if mode == "cancel" {
+						fmt.Fprint(w, `{"desiredState":"cancel"}`)
+					} else {
+						fmt.Fprint(w, "{}")
+					}
+				case "/runners/tasks/task/complete":
+					var result CompleteRequest
+					if json.NewDecoder(r.Body).Decode(&result) != nil {
+						t.Error("completion")
+					}
+					finished <- result
+					fmt.Fprint(w, "{}")
+				case "/runners/disconnect":
+					disconnects.Add(1)
+					w.WriteHeader(204)
+				default:
+					t.Errorf("unexpected %s", r.URL.Path)
+					w.WriteHeader(404)
+				}
+			}))
+			defer srv.Close()
+			serviceCtx, stopService := context.WithCancel(ctx)
+			defer stopService()
+			release := make(chan struct{})
+			received := make(chan time.Time, 1)
+			defer close(release)
+			drop := make(chan context.CancelFunc, 1)
+			ep, stop := localFixture(t, false, testPeer, func(ctx context.Context, task domain.RunnerTask, emit func(domain.RunnerTaskEvent) error) (CompleteRequest, error) {
+				calls.Add(1)
+				if mode == "stop-unconfirmed" {
+					stopService()
+					<-ctx.Done()
+					received <- time.Now()
+					// Keep the pipe connected without acknowledging cancellation.
+					<-release
+					return CompleteRequest{}, ErrLocalUnknown
+				}
+				return RunBackgroundScript(ctx, task, func(ev domain.RunnerTaskEvent) error {
+					if mode == "lost" {
+						select {
+						case disconnect := <-drop:
+							disconnect()
+						default:
+						}
+					}
+					return emit(ev)
+				})
+			})
+			drop <- stop
+			waitLocal(t, ep, true)
+			cfg := serviceFixture(t, srv.URL)
+			cfg.DefaultWorkspaceRoot = t.TempDir()
+			cfg.BackgroundWorker = ep
+			cfg.ServiceChanges = ep.Changes()
+			done := make(chan error, 1)
+			go func() { done <- RunServicePresence(serviceCtx, cfg, nil) }()
+			var result CompleteRequest
+			select {
+			case result = <-finished:
+				if mode == "stop-unconfirmed" {
+					select {
+					case at := <-received:
+						if time.Since(at) < 9*time.Second {
+							t.Fatal("premature completion before pipe deadline")
+						}
+					default:
+						t.Fatal("worker never received cancellation")
+					}
+				}
+			case err := <-done:
+				t.Fatalf("daemon stopped early %v", err)
+			case <-ctx.Done():
+				t.Fatal("completion timeout")
+			}
+			cancel()
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			if calls.Load() != 1 || binds.Load() != 1 || claims.Load() != 1 || starts.Load() != 1 || disconnects.Load() != 1 || !capable.Load() {
+				t.Fatalf("worker=%d bind=%d claims=%d starts=%d disconnect=%d capability=%v result=%+v", calls.Load(), binds.Load(), claims.Load(), starts.Load(), disconnects.Load(), capable.Load(), result)
+			}
+			switch mode {
+			case "normal":
+				if result.Status != "success" || result.ExitCode == nil || *result.ExitCode != 0 || !strings.Contains(result.Result, "worker-ok") {
+					t.Fatalf("%+v", result)
+				}
+			case "cancel":
+				if result.Status != "canceled" {
+					t.Fatalf("%+v", result)
+				}
+			case "lost", "stop-unconfirmed":
+				if result.Status != "failed" || result.ExitCode != nil || result.Outputs == nil || result.Outputs.RecoveryState != domain.RunRecoveryRetryDecision {
+					t.Fatalf("%+v", result)
+				}
+			}
+		})
 	}
 }
