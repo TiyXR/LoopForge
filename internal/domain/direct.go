@@ -75,11 +75,17 @@ func (wf WorkflowDefinition) ValidateDirectSelection(p SandboxProfile) error {
 // Offline means the configured desktop is waiting for an interactive session.
 // An absent or disabled provider cannot accept desktop workflows.
 func (r Runner) WindowsDesktopStatus() string {
-	if r.SupportsWindowsDirect() {
-		for _, rt := range r.Runtimes {
-			if rt.Provider == WindowsDesktopProvider && (rt.Status == RuntimeStatusOnline || rt.Status == RuntimeStatusOffline) {
-				return rt.Status
-			}
+	if !r.windowsRunnerOnline() {
+		return RuntimeStatusDisabled
+	}
+	for _, rt := range r.Runtimes {
+		if rt.Provider != WindowsDesktopProvider {
+			continue
+		}
+		// Offline records configuration even during Worker pipe rotation.
+		// Only an online direct terminal can make a desktop claimable.
+		if rt.Status == RuntimeStatusOffline || (rt.Status == RuntimeStatusOnline && r.SupportsWindowsDirect()) {
+			return rt.Status
 		}
 	}
 	return RuntimeStatusDisabled
@@ -93,8 +99,12 @@ func (r Runner) SupportsWindowsSystem() bool {
 	return r.supportsWindowsTerminal(true)
 }
 
+func (r Runner) windowsRunnerOnline() bool {
+	return r.OS == "windows" && r.Status == RunnerStatusOnline && versionAtLeast(r.RunnerVersion, RunnerVersionDockerExit)
+}
+
 func (r Runner) supportsWindowsTerminal(system bool) bool {
-	if r.OS != "windows" || r.Status != RunnerStatusOnline || !versionAtLeast(r.RunnerVersion, RunnerVersionDockerExit) {
+	if !r.windowsRunnerOnline() {
 		return false
 	}
 	for _, rt := range r.Runtimes {

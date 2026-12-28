@@ -59,6 +59,7 @@ type Daemon struct {
 	dockerHelperSyncDone chan struct{} // closed after the initial macOS helper sync
 	cancelClaimLoop      context.CancelFunc
 	heartbeatWake        chan struct{}
+	serviceWaitCancel    context.CancelFunc // protected by mu, preflight only
 	maintenance          runnerMaintenanceState
 	runSandboxMu         sync.Mutex
 	runSandboxes         map[string]*runSandbox
@@ -76,6 +77,7 @@ type Config struct {
 	WindowsService   bool
 	SystemOperations bool
 	BackgroundWorker BackgroundWorker
+	DesktopWorker    BackgroundWorker
 	ServiceChanges   <-chan struct{}
 	Direct           bool
 	TerminalOnly     bool
@@ -464,14 +466,29 @@ func (d *Daemon) currentRuntimes() []domain.RunnerRuntime {
 	if d.cfg.WindowsService && !d.backgroundReady() {
 		return nil
 	}
+	return d.configuredRuntimes()
+}
+
+func (d *Daemon) configuredRuntimes() []domain.RunnerRuntime {
 	d.mu.Lock()
-	defer d.mu.Unlock()
-	return append([]domain.RunnerRuntime(nil), d.runtimes...)
+	runtimes := append([]domain.RunnerRuntime(nil), d.runtimes...)
+	d.mu.Unlock()
+	if d.cfg.WindowsService && d.cfg.DesktopWorker != nil {
+		status := domain.RuntimeStatusOffline
+		if d.cfg.DesktopWorker.Ready() {
+			status = domain.RuntimeStatusOnline
+		}
+		runtimes = append(runtimes, domain.RunnerRuntime{Provider: domain.WindowsDesktopProvider, Status: status})
+	}
+	return runtimes
 }
 
 func (d *Daemon) availableProviders() []string {
 	providers := make([]string, 0)
 	for _, rt := range d.currentRuntimes() {
+		if rt.Provider == domain.WindowsDesktopProvider && (!d.cfg.WindowsService || rt.Status != domain.RuntimeStatusOnline) {
+			continue
+		}
 		if rt.Status != domain.RuntimeStatusDisabled {
 			providers = append(providers, rt.Provider)
 		}
@@ -528,6 +545,15 @@ func (d *Daemon) startHeartbeats(ctx context.Context) <-chan struct{} {
 			case <-retry:
 			case <-d.heartbeatWake:
 			case <-d.cfg.ServiceChanges:
+				d.heartbeat(ctx)
+				// An outstanding terminal-only wait would otherwise miss the
+				// first desktop task. Never interrupt a lease request.
+				d.mu.Lock()
+				if d.serviceWaitCancel != nil {
+					d.serviceWaitCancel()
+				}
+				d.mu.Unlock()
+				continue
 			}
 			d.heartbeat(ctx)
 		}
@@ -547,8 +573,17 @@ func (d *Daemon) heartbeat(ctx context.Context) {
 		Status:                 "idle",
 		RunningTasks:           int(atomic.LoadInt32(&d.running)),
 		Version:                runnerVersion,
-		Runtimes:               d.currentRuntimes(),
 		NativeSandboxAvailable: runtime.NativeSandboxAvailable(domain.SandboxDriverNative),
+	}
+	// Busy occupies the Worker pipe. Between connections a configured
+	// desktop is still waiting, but no provider is eligible for a claim.
+	if d.cfg.WindowsService && req.RunningTasks > 0 && d.cfg.Direct && d.cfg.BackgroundWorker != nil {
+		req.Runtimes = d.configuredRuntimes()
+	} else {
+		req.Runtimes = d.currentRuntimes()
+		if d.cfg.WindowsService && d.cfg.Direct && d.cfg.DesktopWorker != nil && len(req.Runtimes) == 0 {
+			req.Runtimes = []domain.RunnerRuntime{{Provider: domain.WindowsDesktopProvider, Status: domain.RuntimeStatusOffline}}
+		}
 	}
 	if !d.awaitingRunLimit.Load() {
 		concurrency := d.taskConcurrency()
@@ -705,7 +740,27 @@ func (d *Daemon) claimLoop(ctx context.Context) error {
 // personal limit while a poll started with the local fallback is in flight.
 func (d *Daemon) claimTaskUncoordinated(ctx context.Context, providers []string, capacity int) (*domain.RunnerTask, bool, error) {
 	waitCtx, cancel := context.WithTimeout(ctx, d.cfg.LongPollTimeout+15*time.Second)
-	ready, legacyTask, err := d.client.WaitForTask(waitCtx, ClaimRequest{AvailableRuntimes: providers, Capacity: capacity})
+	desktop := d.cfg.WindowsService && d.cfg.DesktopWorker != nil
+	if desktop {
+		d.mu.Lock()
+		d.serviceWaitCancel = cancel
+		d.mu.Unlock()
+		providers = d.availableProviders()
+	}
+	var ready bool
+	var legacyTask *domain.RunnerTask
+	var err error
+	if len(providers) > 0 {
+		ready, legacyTask, err = d.client.WaitForTask(waitCtx, ClaimRequest{AvailableRuntimes: providers, Capacity: capacity})
+	}
+	if desktop {
+		d.mu.Lock()
+		d.serviceWaitCancel = nil
+		d.mu.Unlock()
+		if err != nil && waitCtx.Err() == context.Canceled && ctx.Err() == nil {
+			err = nil
+		}
+	}
 	cancel()
 	if err != nil || !ready {
 		return nil, false, err
@@ -729,6 +784,12 @@ func (d *Daemon) claimTaskUncoordinated(ctx context.Context, providers []string,
 	capacity = d.claimCapacity()
 	if capacity <= 0 {
 		return nil, false, nil
+	}
+	if desktop {
+		providers = d.availableProviders()
+		if len(providers) == 0 {
+			return nil, false, nil
+		}
 	}
 	claimCtx, cancel := context.WithTimeout(ctx, d.cfg.LongPollTimeout+15*time.Second)
 	defer cancel()
