@@ -6,8 +6,25 @@ import (
 	"time"
 
 	"agentflow/internal/desktop"
+	"agentflow/internal/domain"
 	"golang.org/x/sys/windows"
 )
+
+func TestDesktopRechecksBeforeScript(t *testing.T) {
+	const sid = "S-1-5-21-111-222-333-1001"
+	for _, want := range []error{desktop.ErrLocked, desktop.ErrElevated, desktop.ErrSession, desktop.ErrUser, nil} {
+		exec := desktopExecutor(sid, func(target string) (desktop.Session, error) {
+			if target != sid {
+				t.Fatal("wrong desktop target")
+			}
+			return desktop.Session{ID: 1}, want
+		})
+		got, err := exec(t.Context(), domain.RunnerTask{Provider: "terminal"}, nil)
+		if err != want || got.ExitCode != nil || (want == nil && got.Status != domain.RunnerTaskFailed) {
+			t.Fatal(got, err)
+		}
+	}
+}
 
 func TestDesktopEntry(t *testing.T) {
 	const sid = "S-1-5-21-111-222-333-1001"
