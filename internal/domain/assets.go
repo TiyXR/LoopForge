@@ -135,13 +135,14 @@ type DockerfileDefinition struct {
 }
 
 type SandboxProfile struct {
+	DirectRunnerID  string            `json:"directRunnerId,omitempty"`
 	ID              string            `json:"id"`
 	Name            string            `json:"name"`
 	Description     string            `json:"description,omitempty"`
 	Toolchain       string            `json:"toolchain,omitempty"`
 	ProjectID       string            `json:"projectId,omitempty"`
 	Shared          bool              `json:"shared,omitempty"`
-	Driver          string            `json:"driver"` // native, docker (seatbelt / bwrap are resolved native values)
+	Driver          string            `json:"driver"` // native, docker or windows-direct (unisolated)
 	ReadOnlyRootFS  bool              `json:"readOnlyRootFS"`
 	DependencyCache bool              `json:"dependencyCache,omitempty"`
 	Privileged      bool              `json:"privileged,omitempty"`
@@ -210,6 +211,15 @@ func (p SandboxProfile) ValidateResourceLimits() error {
 // ValidateSandboxAssets checks the sandbox driver and the recipe it needs:
 // docker requires a Dockerfile, native carries only environment variables.
 func ValidateSandboxAssets(v SandboxProfile) error {
+	if v.Driver == SandboxDriverWindowsDirect {
+		if err := v.ValidateWindowsDirect(); err != nil {
+			return err
+		}
+		return ValidateEnvironmentVariables(v.Environment)
+	}
+	if v.DirectRunnerID != "" {
+		return fmt.Errorf("directRunnerId requires windows-direct")
+	}
 	switch strings.TrimSpace(v.Driver) {
 	case SandboxDriverDocker, SandboxDriverNative, SandboxDriverSeatbelt, SandboxDriverBwrap:
 	case SandboxDriverLocal:
@@ -254,7 +264,7 @@ func RunnerSandbox(profile SandboxProfile) *RunnerSandboxSpec {
 	return spec
 }
 
-// Sandbox drivers. Profiles store native or docker; native is the OS
+// Sandbox drivers. Isolated profiles store native or docker; native is the OS
 // lightweight process sandbox and resolves on the executing machine to
 // seatbelt (macOS) or bwrap (Linux). seatbelt / bwrap remain valid resolved
 // values (runner task payloads, rows written before the native option).
@@ -283,6 +293,9 @@ func ConversationSandboxDriver(driver string) bool {
 // ValidateFrozenSandbox validates settings carried by a frozen run or task.
 // The removed local driver would run unisolated.
 func ValidateFrozenSandbox(profile SandboxProfile) error {
+	if profile.Driver == SandboxDriverWindowsDirect {
+		return ValidateSandboxAssets(profile)
+	}
 	if strings.TrimSpace(profile.Driver) == SandboxDriverLocal {
 		return fmt.Errorf("沙箱 %s 使用已移除的 local 类型，请改用 native 沙箱后重新发起", profile.ID)
 	}

@@ -125,6 +125,9 @@ func (d *Daemon) readRunnerWorkspace(ctx context.Context, request domain.RunnerW
 	}
 	ctx = d.withDockerRunnerHelperWait(ctx)
 	ctx = gitwork.WithSSHKnownHosts(ctx, request.GitSSHKnownHosts)
+	if d.cfg.TerminalOnly && (request.Operation == domain.RunnerWorkspaceOperationConversationCLI || request.Operation == domain.RunnerWorkspaceOperationLoginModels) {
+		return domain.RunnerWorkspaceResponse{Status: http.StatusForbidden, Error: "terminal-only mode disables AI operations"}
+	}
 	if request.Operation == domain.RunnerWorkspaceOperationConversationCLI {
 		return d.conversationProcess(ctx, request)
 	}
