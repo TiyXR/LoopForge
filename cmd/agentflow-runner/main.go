@@ -41,7 +41,11 @@ func main() {
 	autoUpdate := flag.Bool("auto-update", true, "check for platform updates before claiming queued work")
 	labels := flag.String("labels", "", "comma-separated runner labels")
 	reuseSandbox := flag.Bool("reuse-run-sandbox", true, "run all nodes of a run in one sandbox per definition instead of one per task")
+	mode := registerModeFlags(flag.CommandLine)
 	flag.Parse()
+	if flag.NArg() != 0 {
+		log.Fatal("unexpected positional arguments; use named runner flags")
+	}
 	loadDotEnv()
 
 	workspaceRoot := strings.TrimSpace(os.Getenv("AGENTFLOW_RUNNER_WORKSPACE"))
@@ -64,6 +68,9 @@ func main() {
 	cfg.MaxConcurrency = concurrencyFromEnv(cfg.MaxConcurrency)
 	cfg.Labels = parseLabels(*labels)
 
+	if err := mode.apply(&cfg); err != nil {
+		log.Fatal(err)
+	}
 	daemon, err := runner.New(cfg)
 	if err != nil {
 		log.Fatal(err)
