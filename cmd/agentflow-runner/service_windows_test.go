@@ -46,7 +46,7 @@ func TestServiceStopResult(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := &stopFixture{st: svc.Status{State: svc.Running}, result: svc.Status{State: svc.Stopped, Win32ExitCode: tc.win, ServiceSpecificExitCode: tc.code}}
-			if got := waitService(s, "stop", runner.Config{}, 2*time.Second); got != tc.want {
+			if got := waitService(s, "stop", serviceConfig{}, 2*time.Second); got != tc.want {
 				t.Fatalf("stop returned %d, want %d", got, tc.want)
 			}
 		})
@@ -54,7 +54,7 @@ func TestServiceStopResult(t *testing.T) {
 }
 
 func TestServiceConfigRoundTrip(t *testing.T) {
-	args := []string{"-server", "https://example.invalid/", "-state", `C:\Test 目录\state.json`, "-workspace", `D:\work space\`}
+	args := []string{"-server", "https://example.invalid/", "-state", `C:\Test 目录\state.json`, "-workspace", `D:\work space\`, "-desktop-user-sid", "S-1-5-21-1-2-3-1001"}
 	cfg, ok := parseService(args)
 	if !ok || !cfg.DisableAutoUpdate || cfg.BootstrapToken != "" {
 		t.Fatal("config")
@@ -62,7 +62,7 @@ func TestServiceConfigRoundTrip(t *testing.T) {
 	exe := `C:\Test Dir\runner.exe`
 	c := mgr.Config{SidType: windows.SERVICE_SID_TYPE_UNRESTRICTED, ServiceType: windows.SERVICE_WIN32_OWN_PROCESS, StartType: mgr.StartAutomatic, ServiceStartName: serviceAccount, BinaryPathName: windows.ComposeCommandLine(append([]string{exe}, serviceArgs(cfg)...))}
 	got, ok := installedConfig(c, exe)
-	if !ok || got.StatePath != cfg.StatePath || got.DefaultWorkspaceRoot != cfg.DefaultWorkspaceRoot {
+	if !ok || got.StatePath != cfg.StatePath || got.DefaultWorkspaceRoot != cfg.DefaultWorkspaceRoot || got.desktopSID != cfg.desktopSID {
 		t.Fatal("invalid round trip")
 	}
 	c.ServiceStartName = "LocalSystem"
@@ -162,7 +162,7 @@ func TestServiceStopHandlerFailure(t *testing.T) {
 				t.Fatalf("handler specific=%v code=%d", specific, code)
 			}
 			s := &stopFixture{st: svc.Status{State: svc.Stopped, Win32ExitCode: uint32(windows.ERROR_SERVICE_SPECIFIC_ERROR), ServiceSpecificExitCode: code}}
-			if got := waitService(s, "stop", runner.Config{}, time.Second); got != tc.want {
+			if got := waitService(s, "stop", serviceConfig{}, time.Second); got != tc.want {
 				t.Fatalf("stop returned %d", got)
 			}
 		})

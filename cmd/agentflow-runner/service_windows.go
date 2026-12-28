@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"agentflow/internal/desktop"
 	"agentflow/internal/runner"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
@@ -36,12 +37,21 @@ const (
 
 type serviceConfig struct {
 	runner.Config
+	desktopSID string
 }
 
 func parseService(args []string) (serviceConfig, bool) {
 	var cfg serviceConfig
 	fs := flag.NewFlagSet("service", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
+	fs.Func(desktop.UserSIDFlag, "designated interactive user SID", func(value string) error {
+		sid, err := windows.StringToSid(value)
+		if err != nil || !sid.IsValid() || sid.String() != value || cfg.desktopSID != "" {
+			return desktop.ErrUser
+		}
+		cfg.desktopSID = value
+		return nil
+	})
 	fs.StringVar(&cfg.ServerURL, "server", "", "site root")
 	fs.StringVar(&cfg.StatePath, "state", "", "machine state.json")
 	fs.StringVar(&cfg.DefaultWorkspaceRoot, "workspace", "", "workspace")
@@ -67,6 +77,9 @@ func serviceArgs(c serviceConfig) []string {
 	if c.SystemOperations {
 		args = append(args, "-system-operations")
 	}
+	if c.desktopSID != "" {
+		args = append(args, "-"+desktop.UserSIDFlag, c.desktopSID)
+	}
 	return args
 }
 
@@ -82,7 +95,8 @@ func installedConfig(c mgr.Config, exe string) (serviceConfig, bool) {
 func serviceCLI(args []string) int {
 	code := serviceCommand(args)
 	if code != 0 {
-		fmt.Fprintln(os.Stderr, "service:", map[int]string{badConfig: "invalid configuration or unsupported option", scmFailure: "SCM or service storage failure", needsBinding: "binding required", offline: "heartbeat not confirmed", unknownBinding: "registration uncertain; check platform", stopTimeout: "stop unconfirmed", workerUnavailable: "worker not ready"}[code])
+		fmt.Fprintln(os.Stderr, "service:", map[int]string{badConfig: "invalid configuration or unsupported option", scmFailure: "SCM or service storage failure", needsBinding: "binding required", offline: "heartbeat not confirmed", unknownBinding: "registration uncertain; check platform", stopTimeout: "stop unconfirmed", workerUnavailable: "worker not ready",
+			desktopWaiting: "waiting for desktop", desktopConflict: "ambiguous desktop session", desktopUnconfirmed: "desktop not confirmed", desktopDenied: "desktop access denied"}[code])
 	}
 	return code
 }
@@ -189,6 +203,9 @@ func serviceCommand(args []string) int {
 				}
 			}
 		}
+		if result == 0 && installed.desktopSID != "" {
+			return desktopResult(desktop.StopCurrent(context.Background(), installed.desktopSID))
+		}
 		return result
 	}
 	if result != 0 {
@@ -209,6 +226,13 @@ func serviceCommand(args []string) int {
 				return scmFailure
 			}
 		}
+		if cfg.desktopSID != "" {
+			code := desktopResult(desktop.Install(context.Background(), cfg.desktopSID))
+			if code == desktopUnconfirmed {
+				return scmFailure
+			}
+			return code
+		}
 		return 0
 	}
 	if action == "start" {
@@ -217,12 +241,15 @@ func serviceCommand(args []string) int {
 				return code
 			}
 		}
+		if installed.desktopSID != "" {
+			return waitService(entries[0].handle, "activate", installed, timeout)
+		}
 		return 0
 	}
 	if requireReady {
 		action = "ready"
 	}
-	return waitService(entries[0].handle, action, installed.Config, timeout, entries[1].handle)
+	return waitService(entries[0].handle, action, installed, timeout, entries[1].handle)
 }
 
 func changeService(s *mgr.Service, action string, timeout time.Duration) int {
@@ -240,7 +267,7 @@ func changeService(s *mgr.Service, action string, timeout time.Duration) int {
 			return scmFailure
 		}
 	}
-	return waitService(s, action, runner.Config{}, timeout)
+	return waitService(s, action, serviceConfig{}, timeout)
 }
 
 type serviceControl interface {
@@ -248,7 +275,7 @@ type serviceControl interface {
 	Control(svc.Cmd) (svc.Status, error)
 }
 
-func waitService(s serviceControl, action string, installed runner.Config, timeout time.Duration, workers ...serviceControl) int {
+func waitService(s serviceControl, action string, installed serviceConfig, timeout time.Duration, workers ...serviceControl) int {
 	deadline := time.Now().Add(timeout)
 	sentStop := false
 	for {
@@ -283,9 +310,22 @@ func waitService(s serviceControl, action string, installed runner.Config, timeo
 					return 0
 				}
 				p := readPresence(installed.StatePath, st.ProcessId)
+				if action == "activate" {
+					if p.DesktopConfigured && (p.DesktopSession != 0 || p.DesktopCode != 0) {
+						ctx, cancel := context.WithDeadline(context.Background(), deadline)
+						defer cancel()
+						return activateDesktop(ctx, installed.desktopSID, p.desktopPresence, desktop.StartCurrent)
+					}
+					if time.Now().After(deadline) {
+						return desktopUnconfirmed
+					}
+					time.Sleep(200 * time.Millisecond)
+					continue
+				}
+				p.DesktopConfigured = installed.desktopSID != ""
 				running, connected, ready := workerStatus(p, workers)
 				code := readiness(action, p, ready)
-				if code == 0 || time.Now().After(deadline) {
+				if code == 0 || (code >= desktopWaiting && code != desktopUnconfirmed) || time.Now().After(deadline) {
 					printStatus("running", p, running, connected, ready)
 					return code
 				}
@@ -329,6 +369,14 @@ func readiness(action string, p presence, ready bool) int {
 	if action == "ready" && !ready {
 		return workerUnavailable
 	}
+	if action == "ready" && p.DesktopConfigured {
+		if p.DesktopCode != 0 {
+			return p.DesktopCode
+		}
+		if !p.DesktopReady || !p.DesktopConnected || p.DesktopSession == 0 {
+			return desktopUnconfirmed
+		}
+	}
 	return 0
 }
 
@@ -336,12 +384,15 @@ func printStatus(state string, p presence, workerRunning, connected, ready bool)
 	_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
 		"scm": state, "runnerId": p.ID, "online": p.Online,
 		"workerRunning": workerRunning, "workerConnected": connected,
-		"workerReady": ready, "desktopReady": false,
+		"workerReady": ready, "desktopReady": p.DesktopReady,
+		"desktopConfigured": p.DesktopConfigured, "desktopConnected": p.DesktopConnected, "desktopAdapterReady": p.DesktopAdapterReady,
+		"desktopSession": p.DesktopSession, "desktopCode": p.DesktopCode,
 		"systemOperationsConfigured": p.SystemOperations, "executionEnabled": p.Online && ready,
 	})
 }
 
 type presence struct {
+	desktopPresence
 	PID              uint32
 	Started          int64
 	ID               string
@@ -368,21 +419,25 @@ func processStart(pid uint32) (int64, error) {
 func readPresence(path string, pid uint32) presence {
 	var p presence
 	raw, err := os.ReadFile(path + ".presence")
-	if err != nil || json.Unmarshal(raw, &p) != nil || p.PID != pid || p.ID == "" {
+	if err != nil || json.Unmarshal(raw, &p) != nil || p.PID != pid || (p.ID == "" && !p.DesktopConfigured) {
 		return presence{}
 	}
 	started, err := processStart(pid)
 	if err != nil || started != p.Started {
 		return presence{}
 	}
-	if age := time.Since(p.At); age < 0 || age > 60*time.Second {
+	if age := time.Since(p.At); p.ID == "" || age < 0 || age > 60*time.Second {
 		p.Online = false
 		p.WorkerConnected, p.WorkerReady = false, false
+		p.DesktopReady = false
+		if p.ID != "" {
+			p.DesktopConnected, p.DesktopAdapterReady = false, false
+		}
 	}
 	return p
 }
 
-func serve(ctx context.Context, cfg serviceConfig) error {
+func serve(ctx context.Context, cfg serviceConfig, events <-chan uint32) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	// Keep the pipe open for the active attempt's cancellation and final
@@ -402,9 +457,19 @@ func serve(ctx context.Context, cfg serviceConfig) error {
 	cfg.BackgroundWorker = worker
 	changes := make(chan struct{}, 1)
 	cfg.ServiceChanges = changes
+	signals := presenceSignals{wake: changes}
+	if cfg.desktopSID != "" {
+		p.DesktopConfigured = true
+		host := newDesktopHost(pipeCtx, cfg.desktopSID)
+		updates := make(chan desktopPresence)
+		signals.desktop = updates
+		done := make(chan struct{})
+		go func() { defer close(done); observeDesktop(pipeCtx, host, events, updates) }()
+		defer func() { stopPipe(); <-done }()
+	}
 	return publishPresence(ctx, cfg.StatePath, p, worker, func(ctx context.Context, report func(string, bool) error) error {
 		return runner.RunServicePresence(ctx, cfg.Config, report)
-	}, changes)
+	}, signals)
 }
 
 type workerSnapshot interface {
@@ -413,7 +478,11 @@ type workerSnapshot interface {
 }
 
 // One writer handles both sources. Pipe changes must never renew a heartbeat.
-func publishPresence(parent context.Context, path string, p presence, worker workerSnapshot, run func(context.Context, func(string, bool) error) error, notify ...chan<- struct{}) error {
+func publishPresence(parent context.Context, path string, p presence, worker workerSnapshot, run func(context.Context, func(string, bool) error) error, sources ...presenceSignals) error {
+	var signals presenceSignals
+	if len(sources) > 0 {
+		signals = sources[0]
+	}
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	type beat struct {
@@ -441,12 +510,16 @@ func publishPresence(parent context.Context, path string, p presence, worker wor
 			return err
 		case b := <-beats:
 			p.ID, p.Online, p.At = b.id, b.online, b.at
+		case sample := <-signals.desktop:
+			p.desktopPresence = sample
+			select {
+			case signals.wake <- struct{}{}:
+			default:
+			}
 		case <-worker.Changes():
-			if len(notify) > 0 {
-				select {
-				case notify[0] <- struct{}{}:
-				default:
-				}
+			select {
+			case signals.wake <- struct{}{}:
+			default:
 			}
 			if p.At.IsZero() {
 				continue
@@ -475,7 +548,11 @@ func (h *serviceHandler) Execute(_ []string, requests <-chan svc.ChangeRequest, 
 	if h.worker {
 		return runHandlerWithin(requests, changes, `Global\`+workerName, workerStopBudget, func(ctx context.Context) error { return runner.RunWorkerClient(ctx, runner.RunBackgroundScript) })
 	}
-	return runHandler(requests, changes, `Global\`+serviceName, func(ctx context.Context) error { return serve(ctx, h.cfg) })
+	var events chan uint32
+	if h.cfg.desktopSID != "" {
+		events = make(chan uint32, 1)
+	}
+	return runHandlerWithin(requests, changes, `Global\`+serviceName, controllerStopBudget, func(ctx context.Context) error { return serve(ctx, h.cfg, events) }, events)
 }
 
 // Bound the whole controller drain, including the dispatch fallback (12s),
@@ -488,7 +565,7 @@ func runHandler(requests <-chan svc.ChangeRequest, changes chan<- svc.Status, na
 	return runHandlerWithin(requests, changes, name, controllerStopBudget, run)
 }
 
-func runHandlerWithin(requests <-chan svc.ChangeRequest, changes chan<- svc.Status, name string, budget time.Duration, run func(context.Context) error) (bool, uint32) {
+func runHandlerWithin(requests <-chan svc.ChangeRequest, changes chan<- svc.Status, name string, budget time.Duration, run func(context.Context) error, sessions ...chan<- uint32) (bool, uint32) {
 	changes <- svc.Status{State: svc.StartPending, WaitHint: 5000}
 	handle, err := windows.CreateMutex(nil, false, windows.StringToUTF16Ptr(name))
 	if handle != 0 {
@@ -502,6 +579,11 @@ func runHandlerWithin(requests <-chan svc.ChangeRequest, changes chan<- svc.Stat
 	done := make(chan error, 1)
 	go func() { done <- run(ctx) }()
 	status := svc.Status{State: svc.Running, Accepts: svc.AcceptStop | svc.AcceptShutdown}
+	var events chan<- uint32
+	if len(sessions) > 0 && sessions[0] != nil {
+		events = sessions[0]
+		status.Accepts |= svc.AcceptSessionChange
+	}
 	changes <- status
 	var timeout <-chan time.Time
 	for {
@@ -512,6 +594,13 @@ func runHandlerWithin(requests <-chan svc.ChangeRequest, changes chan<- svc.Stat
 				req.Cmd = svc.Stop
 			}
 			switch req.Cmd {
+			case svc.SessionChange:
+				if status.State == svc.Running {
+					select {
+					case events <- req.EventType:
+					default:
+					}
+				}
 			case svc.Interrogate:
 				changes <- status
 			case svc.Stop, svc.Shutdown:
