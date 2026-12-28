@@ -101,6 +101,21 @@ func serviceCLI(args []string) int {
 	return code
 }
 
+func parseServiceWait(action string, args []string) (timeout time.Duration, requireReady, ok bool) {
+	timeout = 30 * time.Second
+	if action == "stop" {
+		timeout = controllerStopBudget + 5*time.Second
+	}
+	fs := flag.NewFlagSet(action, flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	fs.DurationVar(&timeout, "timeout", timeout, "wait for confirmation")
+	if action == "status" {
+		fs.BoolVar(&requireReady, "require-ready", false, "wait for execution readiness")
+	}
+	ok = fs.Parse(args) == nil && fs.NArg() == 0 && timeout > 0
+	return
+}
+
 func serviceCommand(args []string) int {
 	if len(args) == 0 {
 		return badConfig
@@ -109,10 +124,7 @@ func serviceCommand(args []string) int {
 	var requireReady bool
 	var cfg serviceConfig
 	var ok bool
-	timeout := 30 * time.Second
-	if action == "stop" {
-		timeout = controllerStopBudget + 5*time.Second
-	}
+	var timeout time.Duration
 	switch action {
 	case "worker":
 		if len(args) != 1 {
@@ -134,13 +146,8 @@ func serviceCommand(args []string) int {
 			return 0
 		}
 	case "start", "stop", "status":
-		fs := flag.NewFlagSet(action, flag.ContinueOnError)
-		fs.SetOutput(io.Discard)
-		fs.DurationVar(&timeout, "timeout", timeout, "wait for confirmation")
-		if action == "status" {
-			fs.BoolVar(&requireReady, "require-ready", false, "wait for execution readiness")
-		}
-		if fs.Parse(args[1:]) != nil || fs.NArg() != 0 || timeout <= 0 {
+		timeout, requireReady, ok = parseServiceWait(action, args[1:])
+		if !ok {
 			return badConfig
 		}
 	default:
@@ -368,7 +375,7 @@ func readiness(action string, p presence, ready bool) int {
 		if p.DesktopCode != 0 {
 			return p.DesktopCode
 		}
-		if !p.DesktopReady || !p.DesktopConnected || p.DesktopSession == 0 {
+		if !p.desktopReady(ready) {
 			return desktopUnconfirmed
 		}
 	}
@@ -379,7 +386,7 @@ func printStatus(state string, p presence, workerRunning, connected, ready bool)
 	_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
 		"scm": state, "runnerId": p.ID, "online": p.Online,
 		"workerRunning": workerRunning, "workerConnected": connected,
-		"workerReady": ready, "desktopReady": p.DesktopReady,
+		"workerReady": ready, "desktopReady": p.desktopReady(ready),
 		"desktopConfigured": p.DesktopConfigured, "desktopConnected": p.DesktopConnected, "desktopAdapterReady": p.DesktopAdapterReady,
 		"desktopSession": p.DesktopSession, "desktopCode": p.DesktopCode,
 		"systemOperationsConfigured": p.SystemOperations, "executionEnabled": p.Online && ready,
@@ -424,7 +431,6 @@ func readPresence(path string, pid uint32) presence {
 	if age := time.Since(p.At); p.ID == "" || age < 0 || age > 60*time.Second {
 		p.Online = false
 		p.WorkerConnected, p.WorkerReady = false, false
-		p.DesktopReady = false
 		if p.ID != "" {
 			p.DesktopConnected, p.DesktopAdapterReady = false, false
 		}
@@ -449,22 +455,31 @@ func serve(ctx context.Context, cfg serviceConfig, events <-chan uint32) error {
 		return err
 	}
 	p := presence{PID: pid, Started: started, SystemOperations: cfg.SystemOperations}
-	cfg.BackgroundWorker = worker
-	changes := make(chan struct{}, 1)
-	cfg.ServiceChanges = changes
-	signals := presenceSignals{wake: changes}
+	var updates chan desktopPresence
 	if cfg.desktopSID != "" {
-		p.DesktopConfigured = true
 		host := newDesktopHost(pipeCtx, cfg.desktopSID)
-		updates := make(chan desktopPresence)
-		signals.desktop = updates
+		cfg.DesktopWorker = host
+		updates = make(chan desktopPresence)
 		done := make(chan struct{})
 		go func() { defer close(done); observeDesktop(pipeCtx, host, events, updates) }()
 		defer func() { stopPipe(); <-done }()
 	}
+	return runServiceDaemon(ctx, cfg.Config, p, worker, updates)
+}
+
+type serviceWorker interface {
+	runner.BackgroundWorker
+	workerSnapshot
+}
+
+func runServiceDaemon(ctx context.Context, cfg runner.Config, p presence, worker serviceWorker, updates <-chan desktopPresence) error {
+	p.DesktopConfigured = cfg.DesktopWorker != nil
+	cfg.BackgroundWorker = worker
+	changes := make(chan struct{}, 1)
+	cfg.ServiceChanges = changes
 	return publishPresence(ctx, cfg.StatePath, p, worker, func(ctx context.Context, report func(string, bool) error) error {
-		return runner.RunServicePresence(ctx, cfg.Config, report)
-	}, signals)
+		return runner.RunServicePresence(ctx, cfg, report)
+	}, presenceSignals{wake: changes, desktop: updates})
 }
 
 type workerSnapshot interface {
@@ -472,7 +487,8 @@ type workerSnapshot interface {
 	Snapshot() (uint32, int64, bool)
 }
 
-// One writer handles both sources. Pipe changes must never renew a heartbeat.
+// One writer samples both endpoints. A pending wake covers all changes up
+// to the daemon's next snapshot. Pipe changes never renew a heartbeat.
 func publishPresence(parent context.Context, path string, p presence, worker workerSnapshot, run func(context.Context, func(string, bool) error) error, sources ...presenceSignals) error {
 	var signals presenceSignals
 	if len(sources) > 0 {
@@ -486,6 +502,12 @@ func publishPresence(parent context.Context, path string, p presence, worker wor
 		at     time.Time
 	}
 	beats := make(chan beat)
+	wake := func() {
+		select {
+		case signals.wake <- struct{}{}:
+		default:
+		}
+	}
 	done := make(chan error, 1)
 	go func() {
 		done <- run(ctx, func(id string, online bool) error {
@@ -507,15 +529,9 @@ func publishPresence(parent context.Context, path string, p presence, worker wor
 			p.ID, p.Online, p.At = b.id, b.online, b.at
 		case sample := <-signals.desktop:
 			p.desktopPresence = sample
-			select {
-			case signals.wake <- struct{}{}:
-			default:
-			}
+			wake()
 		case <-worker.Changes():
-			select {
-			case signals.wake <- struct{}{}:
-			default:
-			}
+			wake()
 			if p.At.IsZero() {
 				continue
 			}

@@ -5,12 +5,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"agentflow/internal/desktop"
+	"agentflow/internal/domain"
 	"agentflow/internal/runner"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
@@ -52,7 +56,13 @@ func TestServiceDesktopInstallOrder(t *testing.T) {
 
 func TestServiceDesktopConfig(t *testing.T) {
 	const sid = "S-1-5-21-1-2-3-1001"
-	args := []string{"-server", "https://example.invalid", "-state", `C:\Control dir\state.json`, "-workspace", `C:\work`, "-desktop-user-sid", sid}
+	args := []string{"-server", "https://example.invalid", "-state", `C:\Control dir\state.json`, "-workspace", `C:\work`, "-auto-update=false", "-desktop-user-sid", sid}
+	if _, ready, ok := parseServiceWait("start", nil); !ok || ready {
+		t.Fatal("installer start")
+	}
+	if timeout, ready, ok := parseServiceWait("status", []string{"-timeout", "90s", "-require-ready"}); !ok || !ready || timeout != 90*time.Second {
+		t.Fatal("installer readiness")
+	}
 	c, ok := parseService(args)
 	if !ok || c.desktopSID != sid {
 		t.Fatal("user SID lost")
@@ -111,8 +121,8 @@ func TestServiceDesktopActivation(t *testing.T) {
 		t.Fatal("activation failed")
 	}
 	p.DesktopConnected, p.DesktopAdapterReady = true, true
-	if activateDesktop(t.Context(), "fixture", p.desktopPresence, start) != 0 || calls != 1 || readiness("ready", p, true) != 11 {
-		t.Fatal("duplicate start or premature readiness")
+	if activateDesktop(t.Context(), "fixture", p.desktopPresence, start) != 0 || calls != 1 || readiness("ready", p, true) != 0 {
+		t.Fatal("duplicate start or missing readiness")
 	}
 	p.DesktopConnected = false
 	p.DesktopSession = 8
@@ -152,9 +162,14 @@ func TestServiceDesktopWait(t *testing.T) {
 		check("ready", code)
 	}
 	p.DesktopCode, p.DesktopSession = 0, 7
-	p.DesktopConnected, p.DesktopAdapterReady = true, true
+	p.DesktopConnected = true
 	check("status", 0)
 	check("ready", 11)
+	p.DesktopAdapterReady = true
+	check("ready", 0)
+	p.WorkerReady = false
+	check("ready", 8)
+	p.WorkerReady = true
 	p.At = time.Now().Add(-2 * time.Minute)
 	check("ready", offline)
 	p.At = time.Now()
@@ -230,7 +245,7 @@ func TestServiceDesktopHostEvents(t *testing.T) {
 		for {
 			select {
 			case p := <-updates:
-				if p.DesktopReady || p.DesktopConnected {
+				if p.DesktopAdapterReady || p.DesktopConnected {
 					t.Fatal("false ready")
 				}
 				if p.DesktopSession == id && p.DesktopCode == want {
@@ -261,6 +276,156 @@ func TestServiceDesktopHostEvents(t *testing.T) {
 		}
 	case <-time.After(4 * time.Second):
 		t.Fatal("stop timeout")
+	}
+}
+
+type serviceTestEndpoint struct {
+	ready   atomic.Bool
+	changes chan struct{}
+}
+
+func (*serviceTestEndpoint) Execute(context.Context, domain.RunnerTask, func(domain.RunnerTaskEvent) error) (runner.CompleteRequest, error) {
+	return runner.CompleteRequest{}, runner.ErrLocalUnavailable
+}
+
+func (e *serviceTestEndpoint) Ready() bool              { return e.ready.Load() }
+func (e *serviceTestEndpoint) Changes() <-chan struct{} { return e.changes }
+func (e *serviceTestEndpoint) Snapshot() (uint32, int64, bool) {
+	if !e.Ready() {
+		return 0, 0, false
+	}
+	return uint32(os.Getpid()), time.Now().UnixNano(), true
+}
+
+func TestServiceDesktopDaemonChanges(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	type capabilities struct{ background, desktop bool }
+	beats := make(chan capabilities, 16)
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/runners/connect":
+			w.WriteHeader(404)
+			return
+		case "/runners/heartbeat":
+			var req runner.HeartbeatRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Error(err)
+				return
+			}
+			var caps capabilities
+			for _, rt := range req.Runtimes {
+				if rt.Status == domain.RuntimeStatusOnline {
+					switch rt.Provider {
+					case "terminal":
+						caps.background = true
+					case domain.WindowsDesktopProvider:
+						caps.desktop = true
+					}
+				}
+			}
+			select {
+			case beats <- caps:
+			case <-ctx.Done():
+				return
+			}
+			if caps.desktop {
+				select {
+				case <-release:
+				case <-ctx.Done():
+					return
+				}
+			}
+		}
+		fmt.Fprint(w, "{}")
+	}))
+	defer server.Close()
+	defer cancel()
+	path := filepath.Join(t.TempDir(), "state.json")
+	if err := os.WriteFile(path, []byte(fmt.Sprintf(`{"runnerId":"win","sessionToken":"fixture","serverUrl":%q}`, server.URL)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	pid := uint32(os.Getpid())
+	started, err := processStart(pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker := &serviceTestEndpoint{changes: make(chan struct{}, 1)}
+	worker.ready.Store(true)
+	host := new(serviceTestEndpoint)
+	updates := make(chan desktopPresence)
+	cfg := runner.Config{ServerURL: server.URL, StatePath: path, DesktopWorker: host, HeartbeatInterval: time.Hour}
+	done := make(chan error, 1)
+	go func() {
+		done <- runServiceDaemon(ctx, cfg, presence{PID: pid, Started: started}, worker, updates)
+	}()
+	expect := func(want capabilities) {
+		t.Helper()
+		for {
+			select {
+			case got := <-beats:
+				if got == want {
+					return
+				}
+			case err := <-done:
+				t.Fatalf("early exit: %v", err)
+			case <-ctx.Done():
+				t.Fatalf("missed capability change %+v", want)
+			}
+		}
+	}
+	change := func(ready bool) {
+		t.Helper()
+		host.ready.Store(ready)
+		sample := desktopPresence{DesktopConfigured: true, DesktopCode: desktopWaiting}
+		if ready {
+			sample = desktopPresence{DesktopConfigured: true, DesktopSession: 7, DesktopConnected: true, DesktopAdapterReady: true}
+		}
+		select {
+		case updates <- sample:
+		case <-ctx.Done():
+			t.Fatal("blocked update")
+		}
+	}
+	change(false)
+	expect(capabilities{true, false})
+	change(true)
+	expect(capabilities{true, true})
+	// Both sources change while the online heartbeat is in flight.
+	worker.ready.Store(false)
+	worker.changes <- struct{}{}
+	change(false)
+	close(release)
+	expect(capabilities{})
+	worker.ready.Store(true)
+	select {
+	case worker.changes <- struct{}{}:
+	case <-ctx.Done():
+		t.Fatal("worker update stalled")
+	}
+	expect(capabilities{true, false})
+	change(true)
+	expect(capabilities{true, true})
+	s := &stopFixture{st: svc.Status{State: svc.Running, ProcessId: pid}}
+	for {
+		p := readPresence(path, pid)
+		_, _, ready := workerStatus(p, []serviceControl{s})
+		if readiness("ready", p, ready) == 0 {
+			break
+		}
+		if ctx.Err() != nil {
+			t.Fatal("missing desktop readiness")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("daemon did not stop")
 	}
 }
 
