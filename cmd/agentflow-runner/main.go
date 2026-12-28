@@ -21,6 +21,9 @@ import (
 // HTTPS only, and executes Agent CLI tasks on that machine. Agent CLI
 // credentials stay on this machine.
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "service" {
+		os.Exit(serviceCLI(os.Args[2:]))
+	}
 	if runtime.RunMCPCallCLI(os.Args[1:]) {
 		return
 	}
