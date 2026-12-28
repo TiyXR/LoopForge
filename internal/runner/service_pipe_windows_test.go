@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"image/png"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -164,23 +167,89 @@ func TestServicePipeDesktop(t *testing.T) {
 	if desktopPeer(0)(pid) || desktopPeer(session+1)(pid) || session != 0 && !desktopPeer(session)(pid) {
 		t.Fatal("wrong desktop session")
 	}
-	e, _ := localFixture(t, true, testPeer, func(ctx context.Context, task domain.RunnerTask, emit func(domain.RunnerTaskEvent) error) (CompleteRequest, error) {
-		if task.Prompt != "fixture" || task.Invocation != nil {
-			t.Error("desktop projection")
+	if session == 0 || windows.GetCurrentProcessToken().IsElevated() {
+		t.Skip("requires non-elevated Windows desktop")
+	}
+	systemToolsOnly(t)
+	var calls atomic.Int32
+	e, stop := localFixture(t, true, desktopPeer(session), func(ctx context.Context, task domain.RunnerTask, emit func(domain.RunnerTaskEvent) error) (CompleteRequest, error) {
+		calls.Add(1)
+		if task.Provider != "windows-desktop" || task.Invocation == nil || task.Invocation.CodexAPIKey != "" || len(task.Invocation.OutputFiles) != 0 {
+			t.Error("invalid desktop projection")
 		}
-		return CompleteRequest{Status: domain.RunnerTaskSuccess}, nil
+		return RunDesktopTask(ctx, task, emit)
 	})
 	waitLocal(t, e, true)
-	task := fixtureTask()
-	if _, err := e.Execute(t.Context(), task, nil); err != ErrLocalTask {
-		t.Fatal("background reached desktop")
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	legacy := fixtureTask()
+	legacy.Provider, legacy.Sandbox, legacy.Prompt, legacy.Command = "codex", nil, "fixture", ""
+	system := fixtureTask()
+	system.Provider, system.Action = "windows-desktop", "windows_system_script"
+	for _, bad := range []domain.RunnerTask{fixtureTask(), legacy, system} {
+		if _, err := e.Execute(ctx, bad, nil); err != ErrLocalTask || !e.Ready() {
+			t.Fatal("unexpected desktop route", err)
+		}
 	}
-	task.Provider = "codex"
-	task.Sandbox = nil
-	task.Prompt, task.Command = "fixture", ""
-	if r, err := e.Execute(t.Context(), task, nil); err != nil || r.Status != "success" {
+	task := desktopScriptFixture(t)
+	marker := fmt.Sprintf("pipe-%d", time.Now().UnixNano())
+	task.Command, task.Args = desktopWindowScript, []string{marker, fmt.Sprint(session)}
+	task.Invocation.CodexAPIKey = "omit"
+	var output strings.Builder
+	r, err := e.Execute(ctx, task, func(ev domain.RunnerTaskEvent) error {
+		output.WriteString(ev.Data)
+		return nil
+	})
+	if err != nil || r.Status != domain.RunnerTaskSuccess || r.ExitCode == nil || *r.ExitCode != 0 || !strings.Contains(output.String(), marker) || !strings.Contains(r.Result, marker) {
+		t.Fatal("desktop window", r, err)
+	}
+	f, err := os.Open(filepath.Join(task.Workspace, "window.png"))
+	if err != nil {
 		t.Fatal(err)
 	}
+	defer f.Close()
+	img, err := png.Decode(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if img.Bounds().Dx() != 96 || img.Bounds().Dy() != 48 {
+		t.Fatal(img.Bounds())
+	}
+	for x, want := range map[int][3]uint32{24: {12, 73, 141}, 72: {246, 164, 38}} {
+		red, green, blue, _ := img.At(x, 24).RGBA()
+		if [3]uint32{red >> 8, green >> 8, blue >> 8} != want {
+			t.Fatal("unexpected window pixels", x)
+		}
+	}
+	waitLocal(t, e, true)
+	active, cancelScript := context.WithCancel(ctx)
+	defer cancelScript()
+	task.ID, task.Command = "desktop-cancel", "Write-Output 'script-started'; Start-Sleep -Seconds 40"
+	task.Args = nil
+	started := make(chan struct{}, 1)
+	canceled, err := e.Execute(active, task, func(ev domain.RunnerTaskEvent) error {
+		if strings.Contains(ev.Data, "script-started") {
+			started <- struct{}{}
+			cancelScript()
+		}
+		return nil
+	})
+	if err != nil || len(started) != 1 || canceled.Status != domain.RunnerTaskCanceled || canceled.ExitCode != nil {
+		t.Fatal("desktop cancellation", canceled, err)
+	}
+	waitLocal(t, e, true)
+	stop()
+	for e.Connected() {
+		select {
+		case <-e.Changes():
+		case <-ctx.Done():
+			t.Fatal("desktop remained connected")
+		}
+	}
+	if calls.Load() != 2 || e.Ready() {
+		t.Fatal("desktop replayed or still ready")
+	}
+	t.Logf("%s client=96x48 both colors matched, second script canceled, disconnected", strings.TrimSpace(r.Result))
 }
 
 func TestServicePipeBlockedEmitter(t *testing.T) {

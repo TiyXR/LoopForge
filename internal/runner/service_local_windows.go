@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
-	"path/filepath"
 	"sync"
 	"time"
 
@@ -137,10 +136,11 @@ func localTask(t domain.RunnerTask, desktop bool) (domain.RunnerTask, error) {
 		}
 		return projected, nil
 	}
-	if t.ID == "" || t.RunID == "" || t.NodeID == "" || t.Attempt <= 0 || t.Action != "" || t.DesiredState != "" || !filepath.IsAbs(t.Workspace) || t.Command != "" || t.Provider == terminalProviderKind || t.Provider == "" || t.Sandbox != nil {
+	projected, err := ProjectDesktopTask(t)
+	if err != nil {
 		return domain.RunnerTask{}, ErrLocalTask
 	}
-	return domain.RunnerTask{ID: t.ID, RunID: t.RunID, NodeID: t.NodeID, Attempt: t.Attempt, Provider: t.Provider, Workspace: t.Workspace, Args: t.Args, Prompt: t.Prompt}, nil
+	return projected, nil
 }
 
 func (e *LocalEndpoint) Execute(ctx context.Context, task domain.RunnerTask, emit func(domain.RunnerTaskEvent) error) (CompleteRequest, error) {
