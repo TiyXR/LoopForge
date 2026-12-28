@@ -310,7 +310,7 @@ func TestServiceHeartbeatRecovery(t *testing.T) {
 
 func TestServiceDaemonWorker(t *testing.T) {
 	systemToolsOnly(t)
-	for _, mode := range []string{"normal", "cancel", "lost"} {
+	for _, mode := range []string{"normal", "cancel", "lost", "stop-unconfirmed"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 			defer cancel()
@@ -392,9 +392,22 @@ func TestServiceDaemonWorker(t *testing.T) {
 				}
 			}))
 			defer srv.Close()
+			serviceCtx, stopService := context.WithCancel(ctx)
+			defer stopService()
+			release := make(chan struct{})
+			received := make(chan time.Time, 1)
+			defer close(release)
 			drop := make(chan context.CancelFunc, 1)
 			ep, stop := localFixture(t, false, testPeer, func(ctx context.Context, task domain.RunnerTask, emit func(domain.RunnerTaskEvent) error) (CompleteRequest, error) {
 				calls.Add(1)
+				if mode == "stop-unconfirmed" {
+					stopService()
+					<-ctx.Done()
+					received <- time.Now()
+					// Keep the pipe connected without acknowledging cancellation.
+					<-release
+					return CompleteRequest{}, ErrLocalUnknown
+				}
 				return RunBackgroundScript(ctx, task, func(ev domain.RunnerTaskEvent) error {
 					if mode == "lost" {
 						select {
@@ -413,10 +426,20 @@ func TestServiceDaemonWorker(t *testing.T) {
 			cfg.BackgroundWorker = ep
 			cfg.ServiceChanges = ep.Changes()
 			done := make(chan error, 1)
-			go func() { done <- RunServicePresence(ctx, cfg, nil) }()
+			go func() { done <- RunServicePresence(serviceCtx, cfg, nil) }()
 			var result CompleteRequest
 			select {
 			case result = <-finished:
+				if mode == "stop-unconfirmed" {
+					select {
+					case at := <-received:
+						if time.Since(at) < 9*time.Second {
+							t.Fatal("premature completion before pipe deadline")
+						}
+					default:
+						t.Fatal("worker never received cancellation")
+					}
+				}
 			case err := <-done:
 				t.Fatalf("daemon stopped early %v", err)
 			case <-ctx.Done():
@@ -438,7 +461,7 @@ func TestServiceDaemonWorker(t *testing.T) {
 				if result.Status != "canceled" {
 					t.Fatalf("%+v", result)
 				}
-			case "lost":
+			case "lost", "stop-unconfirmed":
 				if result.Status != "failed" || result.ExitCode != nil || result.Outputs == nil || result.Outputs.RecoveryState != domain.RunRecoveryRetryDecision {
 					t.Fatalf("%+v", result)
 				}

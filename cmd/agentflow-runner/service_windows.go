@@ -97,6 +97,9 @@ func serviceCommand(args []string) int {
 	var cfg serviceConfig
 	var ok bool
 	timeout := 30 * time.Second
+	if action == "stop" {
+		timeout = controllerStopBudget + 5*time.Second
+	}
 	switch action {
 	case "worker":
 		if len(args) != 1 {
@@ -471,12 +474,22 @@ type serviceHandler struct {
 
 func (h *serviceHandler) Execute(_ []string, requests <-chan svc.ChangeRequest, changes chan<- svc.Status) (bool, uint32) {
 	if h.worker {
-		return runHandler(requests, changes, `Global\`+workerName, func(ctx context.Context) error { return runner.RunWorkerClient(ctx, runner.RunBackgroundScript) })
+		return runHandlerWithin(requests, changes, `Global\`+workerName, workerStopBudget, func(ctx context.Context) error { return runner.RunWorkerClient(ctx, runner.RunBackgroundScript) })
 	}
 	return runHandler(requests, changes, `Global\`+serviceName, func(ctx context.Context) error { return serve(ctx, h.cfg) })
 }
 
+// Bound the whole controller drain, including the dispatch fallback (12s),
+// completion and fallback report (30s + 10s), sandbox close (30s) and
+// disconnect (5s). Only the controller owns these platform operations.
+const controllerStopBudget = 90 * time.Second
+const workerStopBudget = 10 * time.Second
+
 func runHandler(requests <-chan svc.ChangeRequest, changes chan<- svc.Status, name string, run func(context.Context) error) (bool, uint32) {
+	return runHandlerWithin(requests, changes, name, controllerStopBudget, run)
+}
+
+func runHandlerWithin(requests <-chan svc.ChangeRequest, changes chan<- svc.Status, name string, budget time.Duration, run func(context.Context) error) (bool, uint32) {
 	changes <- svc.Status{State: svc.StartPending, WaitHint: 5000}
 	handle, err := windows.CreateMutex(nil, false, windows.StringToUTF16Ptr(name))
 	if handle != 0 {
@@ -504,10 +517,10 @@ func runHandler(requests <-chan svc.ChangeRequest, changes chan<- svc.Status, na
 				changes <- status
 			case svc.Stop, svc.Shutdown:
 				if status.State != svc.StopPending {
-					status = svc.Status{State: svc.StopPending, WaitHint: 12000}
+					status = svc.Status{State: svc.StopPending, WaitHint: uint32((budget + 2*time.Second).Milliseconds())}
 					changes <- status
 					cancel()
-					timeout = time.After(10 * time.Second)
+					timeout = time.After(budget)
 				}
 			}
 		case <-timeout:
