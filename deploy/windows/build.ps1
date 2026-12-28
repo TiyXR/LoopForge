@@ -59,5 +59,5 @@ foreach ($file in $files) {
 [ordered]@{
     version=$Version; revision=$Revision; inputs=$files; compiler='NSIS 3.13'
     name=$package.Name; bytes=$package.Length; sha256=(Get-FileHash -LiteralPath $output).Hash
-    installable=$false; blocker='local-site-provisioning'
+    installable=$true; installationVerified=$false
 } | ConvertTo-Json -Depth 4

@@ -2,10 +2,7 @@
 $ErrorActionPreference = 'Stop'
 try {
     . "$PSScriptRoot\install.ps1"
-    foreach ($stage in 'contract','elevation') {
-        $rc = Invoke-LocalSetupStep $stage $null $null
-        if ($rc -ne 0) { exit $rc }
-    }
+    if (!(Test-RunnerElevation)) { exit 15 }
     $server = Read-Host 'Site HTTPS root'
     $name = Read-Host 'Local desktop user name'
     if ([string]::IsNullOrWhiteSpace($name) -or [Management.Automation.WildcardPattern]::ContainsWildcardCharacters($name)) { exit 2 }

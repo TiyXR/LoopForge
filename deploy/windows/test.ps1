@@ -36,12 +36,10 @@ foreach ($name in 'agentflowrunner','AgentFlowRunnerWorker') {
     Assert-Case ((Test-RunnerConflicts $paths @($name) @()) -eq 2) "conflict $name"
 }
 Assert-Case ((Test-RunnerConflicts $paths @() @('AgentFlowRunnerDesktop')) -eq 2) 'desktop conflict'
-$blocked = Invoke-RunnerSetup @settings
-Assert-Case ($blocked.stage -eq 'contract' -and $blocked.code -eq 13 -and !$blocked.completed) 'local contract closed before inventory'
 foreach ($badSid in 'S-1-5-18','S-1-5-19','S-1-5-32-544','user','S-1-5-21-1-2-3-4 -system-operations') {
     $invalid = $settings.Clone()
     $invalid.DesktopUserSid = $badSid
-    Assert-Case ((Invoke-RunnerSetup @invalid).code -eq 2) 'reject unsuitable SID'
+    Assert-Case ((Invoke-RunnerSetup @invalid -Step { throw 'unexpected' }).code -eq 2) 'reject unsuitable SID'
 }
 $native = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
 foreach ($exitCode in 0,2,5,9,11,12,23) {
@@ -127,7 +125,7 @@ Assert-Case ($failed.stage -eq 'start' -and $failed.code -eq 14) 'missing execut
     Assert-Case ((Get-RunnerBindingStatus $folder) -eq 6) 'registration outcome unknown'
 }
 
-$order = 'contract','elevation','inventory','protectedFiles','install','permissions','binding','start','status'
+$order = 'elevation','inventory','owner','protectedFiles','install','permissions','binding','start','status'
 foreach ($enabled in $false,$true) {
     $seen = @{}
     $result = Invoke-RunnerSetup @settings -SystemOperations:$enabled -Step {
