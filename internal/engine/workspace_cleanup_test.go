@@ -3,6 +3,10 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -45,6 +49,129 @@ func TestSucceededRunnerWorkspaceQueuesImmediateDurableCleanup(t *testing.T) {
 	task, ok := store.RunnerTask("rt-cleanup-" + run.ID)
 	if !ok || task.Action != domain.RunnerTaskActionCleanupRun || task.RunnerID != runner.ID {
 		t.Fatalf("durable runner cleanup was not queued: %+v", task)
+	}
+}
+
+func TestCancelledWindowsDirectWorkspaceWaitsForCheckpointBeforeCleanup(t *testing.T) {
+	t.Parallel()
+	e, store := newRecoveryEngine(t)
+	now := time.Now().UTC()
+	runner := domain.Runner{ID: "win", OS: "windows", Status: domain.RunnerStatusOnline}
+	if err := store.PutRunner(runner); err != nil {
+		t.Fatal(err)
+	}
+	profile := domain.SandboxProfile{
+		ID: "windows-direct-project-win", ProjectID: "project",
+		Driver: domain.SandboxDriverWindowsDirect, DirectRunnerID: runner.ID,
+	}
+	workflow := domain.WorkflowDefinition{
+		ID: "script", ProjectID: profile.ProjectID, DirectRunnerID: runner.ID,
+		SandboxProfileID: profile.ID, SandboxSnapshot: &domain.RunnerSandboxSpec{Profile: profile},
+		Nodes: []domain.WorkflowNode{{
+			ID: "step", Type: "script", Script: "echo fixture", ScriptLanguage: "powershell",
+			WindowsExecution: domain.WindowsExecutionBackground,
+		}},
+	}
+	run := domain.Run{
+		ID: "run-cancelled-direct", WorkflowID: workflow.ID, WorkflowSnapshot: workflow,
+		Status: "cancelled", AdmissionState: "held", CreatedAt: now, UpdatedAt: now,
+		ExecutionContext: domain.TelemetryContext{
+			ProjectID: profile.ProjectID, ExecutionMode: domain.ExecutionModeRunner,
+			ExecutionRunnerID: runner.ID, WorkflowRunnerPinned: true,
+			RunnerWorkspaceLayout: domain.RunnerWorkspaceLayoutShared,
+		},
+		Nodes: map[string]*domain.NodeRun{"step": {NodeID: "step", Status: "cancelled"}},
+	}
+	if err := store.PutRun(run); err != nil {
+		t.Fatal(err)
+	}
+	script := domain.RunnerTask{
+		ID: "rt-cancelled-direct-step", RunID: run.ID, RunnerID: runner.ID, NodeID: "step",
+		Provider: "terminal", Status: domain.RunnerTaskCanceled, Attempt: 1, MaxAttempts: 1,
+	}
+	if err := store.PutRunnerTask(script); err != nil {
+		t.Fatal(err)
+	}
+	workspace := t.TempDir()
+	const fixture = "files left by the cancelled script"
+	if err := os.WriteFile(filepath.Join(workspace, "marker.txt"), []byte(fixture), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var transfer runtime.CheckpointTransfers
+	t.Cleanup(transfer.Close)
+	denyCheckpoint := true
+	var requests, notifications []string
+	e.WorkspaceCheckpointTransport = func(ctx context.Context, target domain.Run, request domain.RunnerWorkspaceRequest) (domain.RunnerWorkspaceResponse, error) {
+		if target.ID != run.ID || e.defaultExecutionRunner(target) != runner.ID ||
+			request.RunID != run.ID || request.WorkspaceLayout != domain.RunnerWorkspaceLayoutShared {
+			t.Fatalf("checkpoint lost the frozen run or Runner binding: %+v", request)
+		}
+		requests = append(requests, request.Operation)
+		if denyCheckpoint {
+			return domain.RunnerWorkspaceResponse{
+				Status: http.StatusForbidden, Error: "workspace operations unavailable on the Windows controller",
+			}, nil
+		}
+		return transfer.Handle(ctx, workspace, request), nil
+	}
+	e.SetRunnerDispatchNotify(func(provider string) {
+		notifications = append(notifications, provider)
+		meta, ok := store.WorkspaceCheckpoint(run.ID)
+		if !ok || meta.SavedAt == nil || meta.ArchiveID == "" || meta.Error != "" {
+			t.Error("cleanup was dispatched before a complete checkpoint was saved")
+		}
+	})
+
+	e.reconcileTerminalWorkspaceCleanup()
+	e.reconcileTerminalWorkspaceCleanup()
+	settled, err := store.RunWithNodes(run.ID)
+	if err != nil || settled.ID != run.ID || settled.Status != "cancelled" ||
+		!settled.WorkspaceCleanedAt.IsZero() || settled.AdmissionState != "held" {
+		t.Fatalf("forbidden checkpoint changed the cancelled run: status=%s admission=%s cleaned=%v err=%v",
+			settled.Status, settled.AdmissionState, settled.WorkspaceCleanedAt, err)
+	}
+	failed, exists := store.WorkspaceCheckpoint(run.ID)
+	if !exists || failed.Error == "" || failed.SavedAt != nil || failed.SaveRetryAt == nil || !failed.SaveRetryAt.After(now) {
+		t.Fatalf("forbidden checkpoint was not recorded for retry: %+v", failed)
+	}
+	if tasks := store.RunnerTasks(); len(tasks) != 1 || tasks[0].ID != script.ID || tasks[0].Status != script.Status || tasks[0].Attempt != 1 {
+		t.Fatalf("expected only the original cancelled script task, got %+v", tasks)
+	}
+	if !slices.Equal(requests, []string{domain.RunnerWorkspaceOperationCheckpointExport}) || len(notifications) != 0 {
+		t.Fatalf("checkpoint denial duplicated a request or dispatched a task: requests=%v notifications=%v", requests, notifications)
+	}
+
+	denyCheckpoint = false
+	e.cleanupWorkspace(settled, failed.SaveRetryAt.Add(time.Second))
+	e.reconcileTerminalWorkspaceCleanup()
+	cleanupID := "rt-cleanup-" + run.ID
+	cleanup, exists := store.RunnerTask(cleanupID)
+	if !exists || cleanup.Action != domain.RunnerTaskActionCleanupRun || cleanup.RunID != run.ID ||
+		cleanup.RunnerID != runner.ID || cleanup.Status != domain.RunnerTaskQueued ||
+		cleanup.Workspace != "runs/"+run.ID || cleanup.Sandbox == nil || cleanup.Sandbox.Profile.ID != profile.ID {
+		t.Fatalf("missing cleanup for the original Runner workspace: %+v", cleanup)
+	}
+	if tasks := store.RunnerTasks(); len(tasks) != 2 || !slices.Equal(notifications, []string{"terminal"}) {
+		t.Fatalf("cleanup was not queued and notified exactly once: task count=%d notifications=%v", len(tasks), notifications)
+	}
+	wantRequests := []string{
+		domain.RunnerWorkspaceOperationCheckpointExport, domain.RunnerWorkspaceOperationCheckpointExport,
+		domain.RunnerWorkspaceOperationCheckpointRead, domain.RunnerWorkspaceOperationCheckpointClose,
+	}
+	if !slices.Equal(requests, wantRequests) {
+		t.Fatalf("checkpoint transfer was incomplete or repeated: got %v, want %v", requests, wantRequests)
+	}
+	archive, err := store.WorkspaceCheckpointArchive(run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restored := t.TempDir()
+	if err := runtime.RestoreWorkspaceCheckpoint(restored, archive); err != nil {
+		t.Fatal(err)
+	}
+	content, err := os.ReadFile(filepath.Join(restored, "marker.txt"))
+	if err != nil || string(content) != fixture {
+		t.Fatalf("saved checkpoint did not restore the fixture: %q, %v", content, err)
 	}
 }
 
