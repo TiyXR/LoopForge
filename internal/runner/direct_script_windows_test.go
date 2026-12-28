@@ -120,6 +120,10 @@ func TestWindowsDirectScript(t *testing.T) {
 // Exercise the durable HTTP cancellation fallback without a control socket.
 // Process handles are acquired while both processes are alive, before cancel.
 func TestWindowsDirectReconnectCancel(t *testing.T) {
+	t.Run("foreground", func(t *testing.T) { testDirectCancellation(t, false) })
+	t.Run("worker", func(t *testing.T) { testDirectCancellation(t, true) })
+}
+func testDirectCancellation(t *testing.T, service bool) {
 	systemToolsOnly(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
 	defer cancel()
@@ -202,6 +206,16 @@ func TestWindowsDirectReconnectCancel(t *testing.T) {
 	defer srv.Close()
 	d := &Daemon{cfg: Config{Direct: true, TerminalOnly: true, DefaultWorkspaceRoot: filepath.Join(t.TempDir(), "现场 测试")}, state: daemonState{RunnerID: "win"}, client: NewClient(srv.URL), controls: map[string]chan string{}, pendingControls: map[string]string{}}
 	defer d.closeAllRunSandboxes(t.Context())
+	if service {
+		worker := &testBackgroundWorker{ready: true}
+		d.cfg.WindowsService = true
+		d.cfg.BackgroundWorker = worker
+		defer func() {
+			if worker.calls.Load() != 1 {
+				t.Errorf("worker calls=%d", worker.calls.Load())
+			}
+		}()
+	}
 	d.cfg.DisableAutoUpdate = true
 	d.awaitingRunLimit.Store(true)
 	d.refreshRuntimes(ctx)

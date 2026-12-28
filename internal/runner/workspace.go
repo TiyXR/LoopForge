@@ -115,6 +115,9 @@ func (d *Daemon) handleRunnerWorkspaceBrowser(ctx context.Context, request domai
 }
 
 func (d *Daemon) readRunnerWorkspace(ctx context.Context, request domain.RunnerWorkspaceRequest) domain.RunnerWorkspaceResponse {
+	if d.cfg.WindowsService {
+		return domain.RunnerWorkspaceResponse{Status: http.StatusForbidden, Error: "workspace operations unavailable on the Windows controller"}
+	}
 	d.updateMu.RLock()
 	defer d.updateMu.RUnlock()
 	if d.updateReady.Load() {
