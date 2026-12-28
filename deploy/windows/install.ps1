@@ -22,8 +22,9 @@ function Invoke-RunnerSetup {
         10='Desktop session conflict'
         11='Desktop launch or pipe readiness unconfirmed'
         12='Desktop permission denied'
-        13='Runner lacks desktop installation or required readiness support'
+        13='Local site handoff for Control\bind.once is unavailable'
         14='Step failed or outcome unknown. Inspect before retrying'
+        15='Setup requires an elevated administrator token'
         0='Runner and desktop ready'
     }
     $completed = @()
@@ -52,6 +53,7 @@ function Invoke-RunnerSetup {
         Runner=Join-Path $bin 'agentflow-runner.exe'
         Control=Join-Path $data 'Control'
         Work=Join-Path $data 'Work'
+        Runs=Join-Path $data 'Work\runs'
     }
     $install = @('service','install','-server',$uri.GetLeftPart([UriPartial]::Authority),
         '-state',(Join-Path $layout.Control 'state.json'),'-workspace',$layout.Work,'-auto-update=false')
@@ -63,13 +65,13 @@ function Invoke-RunnerSetup {
         status=@('service','status','-timeout','90s','-require-ready')
     }
     # Only an explicit integer zero advances. Never retry a partial registration.
-    foreach ($stage in 'contract','inventory','protectedFiles','install','permissions','binding','start','status') {
+    foreach ($stage in 'contract','elevation','inventory','protectedFiles','install','permissions','binding','start','status') {
         try {
             $rc = & $Step $stage $layout $commands[$stage]
         } catch { return New-SetupResult 14 }
         if ($rc -isnot [int]) { return New-SetupResult 14 }
         if ($rc -ne 0) {
-            if ($stage -ne 'status' -and $rc -in 8,9,10,11) { return New-SetupResult 14 }
+            if ($stage -ne 'status' -and $rc -in 8,9) { return New-SetupResult 14 }
             if (!$messages.ContainsKey($rc)) { return New-SetupResult 14 }
             return New-SetupResult $rc
         }
@@ -119,18 +121,58 @@ function New-RunnerRoot($Path) {
     $null = New-Item -Path $Path -ItemType Directory -ErrorAction Stop
 }
 
-function Grant-RunnerAccess($Path, $Sid, $Rights) {
+function Invoke-RunnerAcl {
     $tool = Join-Path ([Environment]::SystemDirectory) 'icacls.exe'
-    & $tool $Path /grant:r ("*" + $Sid.Value + ':(OI)(CI)' + $Rights) | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw 'Access grant failed' }
-    & $tool $Path /verify /T | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw 'ACL verification failed' }
+    & $tool @args | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Directory permissions failed' }
+}
+
+function Grant-RunnerAccess($Layout, $ControlSid, $WorkerSid) {
+    # These are fresh, protected directories. Use service SIDs, never LocalService.
+    $actors = $ControlSid,$WorkerSid,$Layout.DesktopUserSid
+    foreach ($sid in $actors) {
+        $prefix = '*' + $sid.Value + ':'
+        Invoke-RunnerAcl (Split-Path $Layout.Bin) /grant:r ($prefix + '(X)')
+        Invoke-RunnerAcl $Layout.Bin /grant:r ($prefix + '(OI)(CI)RX')
+        Invoke-RunnerAcl (Split-Path $Layout.Data) /grant:r ($prefix + '(X)')
+        Invoke-RunnerAcl $Layout.Data /grant:r ($prefix + '(X)')
+        Invoke-RunnerAcl $Layout.Work /grant:r ($prefix + 'RX')
+        # Each executor creates runs\<id>\workspace. Modify descendants only.
+        Invoke-RunnerAcl $Layout.Runs /grant:r ($prefix + '(RD,AD,REA,X,RA,RC,S)')
+        Invoke-RunnerAcl $Layout.Runs /grant ($prefix + '(OI)(CI)(IO)M')
+    }
+    Invoke-RunnerAcl $Layout.Control /grant:r ('*' + $ControlSid.Value + ':(OI)(CI)M')
+    Invoke-RunnerAcl $Layout.Bin /verify /T
+    Invoke-RunnerAcl $Layout.Data /verify /T
+}
+
+function Test-RunnerElevation {
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    try {
+        $principal = [Security.Principal.WindowsPrincipal]::new($identity)
+        return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    } finally { $identity.Dispose() }
+}
+
+# A fresh installation has no saved session. Never consume or replace registration data.
+function Get-RunnerBindingStatus($Control) {
+    if (Test-Path -LiteralPath (Join-Path $Control 'bind.pending') -ErrorAction Stop) { return 6 }
+    if (Test-Path -LiteralPath (Join-Path $Control 'state.json') -ErrorAction Stop) { return 2 }
+    $once = Join-Path $Control 'bind.once'
+    if (!(Test-Path -LiteralPath $once -PathType Leaf -ErrorAction Stop)) { return 4 }
+    $item = Get-Item -LiteralPath $once -Force -ErrorAction Stop
+    if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.Length -eq 0) { return 2 }
+    return 0
 }
 
 function Invoke-LocalSetupStep($Stage, $Layout, $Arguments) {
     switch ($Stage) {
-        # Remove only after the bundled Runner implements both frozen switches.
+        # Local site provisioning must be available before any machine changes.
         'contract' { return 13 }
+        'elevation' {
+            if (!(Test-RunnerElevation)) { return 15 }
+            return 0
+        }
         'inventory' {
             $services = (Get-Service -ErrorAction Stop).Name
             $tasks = (Get-ScheduledTask -TaskPath '\' -ErrorAction Stop).TaskName
@@ -143,6 +185,7 @@ function Invoke-LocalSetupStep($Stage, $Layout, $Arguments) {
             New-RunnerRoot $Layout.Bin
             New-RunnerRoot $Layout.Data
             $null = New-Item -Path $Layout.Control,$Layout.Work -ItemType Directory -ErrorAction Stop
+            $null = New-Item -Path $Layout.Runs -ItemType Directory -ErrorAction Stop
             foreach ($name in 'agentflow-runner.exe','agentflow-gate-mcp.exe','LICENSE',
                 'service_go_winio_LICENSE.txt','x-sys-LICENSE.txt','NSIS-LICENSE.txt') {
                 [IO.File]::Copy((Join-Path $PSScriptRoot $name),(Join-Path $Layout.Bin $name),$false)
@@ -152,11 +195,7 @@ function Invoke-LocalSetupStep($Stage, $Layout, $Arguments) {
         'permissions' {
             $control = [Security.Principal.NTAccount]::new('NT SERVICE\AgentFlowRunner').Translate([Security.Principal.SecurityIdentifier])
             $worker = [Security.Principal.NTAccount]::new('NT SERVICE\AgentFlowRunnerWorker').Translate([Security.Principal.SecurityIdentifier])
-            foreach ($sid in $control,$worker,$Layout.DesktopUserSid) {
-                Grant-RunnerAccess $Layout.Bin $sid RX
-            }
-            Grant-RunnerAccess $Layout.Control $control M
-            Grant-RunnerAccess $Layout.Work $worker M
+            Grant-RunnerAccess $Layout $control $worker
             return 0
         }
         'binding' {
@@ -165,11 +204,8 @@ function Invoke-LocalSetupStep($Stage, $Layout, $Arguments) {
             Write-Host "Waiting up to 90 seconds for site provisioning at $once"
             $timer = [Diagnostics.Stopwatch]::StartNew()
             while ($timer.Elapsed.TotalSeconds -lt 90) {
-                if (Test-Path -LiteralPath $once -PathType Leaf) {
-                    $item = Get-Item -LiteralPath $once -Force
-                    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { return 4 }
-                    if ($item.Length -gt 0) { return 0 }
-                }
+                $status = Get-RunnerBindingStatus $Layout.Control
+                if ($status -ne 4) { return $status }
                 Start-Sleep -Milliseconds 500
             }
             return 4

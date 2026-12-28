@@ -59,7 +59,75 @@ $failed = Invoke-RunnerSetup @settings -Step {
 Assert-Case ($failed.stage -eq 'start' -and $failed.code -eq 14) 'missing executable does not pass'
 
 
-$order = 'contract','inventory','protectedFiles','install','permissions','binding','start','status'
+# Intercept only the native calls. Exercise the real preflight and ACL arguments.
+& {
+    function Test-RunnerElevation { return $elevated }
+    foreach ($elevated in $false,$true) {
+        $result = Invoke-RunnerSetup @settings -Step {
+            param($name)
+            if ($name -eq 'elevation') { return Invoke-LocalSetupStep $name $null $null }
+            if ($name -eq 'inventory') { return 2 }
+            0
+        }
+        if ($elevated) {
+            Assert-Case ($result.stage -eq 'inventory' -and $result.code -eq 2) 'admin reaches inventory'
+        } else {
+            Assert-Case ($result.stage -eq 'elevation' -and $result.code -eq 15) 'non-admin stops before inventory'
+        }
+    }
+    $grants = [Collections.Generic.List[string]]::new()
+    function Invoke-RunnerAcl { $grants.Add($args -join '|') }
+    $control = [Security.Principal.SecurityIdentifier]::new('S-1-5-80-1-2-3-4-5')
+    $worker = [Security.Principal.SecurityIdentifier]::new('S-1-5-80-6-7-8-9-10')
+    $result = Invoke-RunnerSetup @settings -Step {
+        param($name,$layout)
+        if ($name -eq 'permissions') { Grant-RunnerAccess $layout $control $worker }
+        if ($name -eq 'binding') { return 4 }
+        0
+    }
+    Assert-Case ($result.code -eq 4 -and $result.stage -eq 'binding') 'missing binding prevents start'
+    $data = 'C:\Shared Data\TiyLoop\Runner'
+    $bin = 'C:\Program Files\TiyLoop\Runner'
+    foreach ($id in $control.Value,$worker.Value,$settings.DesktopUserSid) {
+        $prefix = '*' + $id + ':'
+        Assert-Case ($grants.Contains("$bin|/grant:r|$($prefix)(OI)(CI)RX") -and
+            $grants.Contains("$data\Work|/grant:r|$($prefix)RX") -and
+            $grants.Contains("$data\Work\runs|/grant:r|$($prefix)(RD,AD,REA,X,RA,RC,S)") -and
+            $grants.Contains("$data\Work\runs|/grant|$($prefix)(OI)(CI)(IO)M")) "scoped workspace $id"
+    }
+    $controlAccess = @($grants | Where-Object { $_.StartsWith("$data\Control|") })
+    Assert-Case ($controlAccess.Count -eq 1 -and $controlAccess[0] -eq
+        "$data\Control|/grant:r|*$($control.Value):(OI)(CI)M") 'controller only for private state'
+    Assert-Case ($grants.Count -eq 24 -and $grants.Contains("$bin|/verify|/T") -and
+        $grants.Contains("$data|/verify|/T")) 'only specified rights and verification'
+}
+
+& {
+    function Test-Path($LiteralPath,$PathType,$ErrorAction) {
+        return (Split-Path $LiteralPath -Leaf) -in $files
+    }
+    function Get-Item($LiteralPath,[switch]$Force,$ErrorAction) {
+        [pscustomobject]@{ Length=$length; Attributes=$attributes }
+    }
+    $folder = 'C:\Synthetic\Control'
+    $files = @()
+    Assert-Case ((Get-RunnerBindingStatus $folder) -eq 4) 'no site handoff'
+    $files = @('bind.once')
+    $length = 0
+    $attributes = [IO.FileAttributes]::Normal
+    Assert-Case ((Get-RunnerBindingStatus $folder) -eq 2) 'empty handoff'
+    $length = 1
+    $attributes = [IO.FileAttributes]::ReparsePoint
+    Assert-Case ((Get-RunnerBindingStatus $folder) -eq 2) 'refuse redirected handoff'
+    $attributes = [IO.FileAttributes]::Normal
+    Assert-Case ((Get-RunnerBindingStatus $folder) -eq 0) 'complete handoff metadata'
+    $files += 'state.json'
+    Assert-Case ((Get-RunnerBindingStatus $folder) -eq 2) 'pre-existing state prevents fresh binding'
+    $files += 'bind.pending'
+    Assert-Case ((Get-RunnerBindingStatus $folder) -eq 6) 'registration outcome unknown'
+}
+
+$order = 'contract','elevation','inventory','protectedFiles','install','permissions','binding','start','status'
 foreach ($enabled in $false,$true) {
     $seen = @{}
     $result = Invoke-RunnerSetup @settings -SystemOperations:$enabled -Step {
@@ -87,6 +155,10 @@ foreach ($failure in $order) {
     Assert-Case ($result.code -eq 14 -and $result.stage -eq $failure -and
         $calls.Count -eq [array]::IndexOf($order,$failure)+1) "stop at $failure"
 }
+foreach ($code in 10,11,12) {
+    $result = Invoke-RunnerSetup @settings -Step { param($name) if ($name -eq 'start') { return $code }; 0 }
+    Assert-Case ($result.stage -eq 'start' -and $result.code -eq $code) "start activation error $code"
+}
 foreach ($code in 2,3,4,5,6,7,8,9,10,11,12,99,$null) {
     $result = Invoke-RunnerSetup @settings -Step { param($name) if ($name -eq 'status') { return $code }; 0 }
     $expected = if ($code -in 2..12) { $code } else { 14 }
@@ -112,6 +184,8 @@ foreach ($version in '1.2.3','0.1.0.65536','0.01.0.0') {
 }
 Assert-Rejected @{Revision=('0'*40)} 'Source revision mismatch'
 $fixture = (New-Item -ItemType Directory -Path "$OutputDirectory\missing pair").FullName
+('0'*40) | Set-Content -LiteralPath "$fixture\manifest.txt" -Encoding ascii
+Assert-Rejected @{Payload=$fixture; Revision=('0'*40)} 'Setup revision mismatch'
 $Revision | Set-Content -LiteralPath "$fixture\manifest.txt" -Encoding ascii
 Assert-Rejected @{Payload=$fixture} 'agentflow-runner.exe'
 $fake = "$fixture\agentflow-runner.exe"
