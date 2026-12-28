@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	pathpkg "path"
 	"path/filepath"
+	goruntime "runtime"
 	"slices"
 	"strings"
 	"syscall"
@@ -506,8 +507,35 @@ func RestoreWorkspaceCheckpointFrom(root string, source io.Reader) error {
 	if err != nil {
 		return err
 	}
-	defer base.Close()
-	directories, err := unpackWorkspaceCheckpoint(base, source)
+	var directories []checkpointDirectory
+	var stageInfo fs.FileInfo
+	applied := 0
+	defer func() {
+		cleanupRoot := base
+		if base == nil {
+			if applied == 0 {
+				return
+			}
+			// Reopen only the original staging directory for mode rollback.
+			reopened, err := os.OpenRoot(stage)
+			if err != nil {
+				return
+			}
+			defer reopened.Close()
+			info, err := reopened.Stat(".")
+			if err != nil || !os.SameFile(stageInfo, info) {
+				return
+			}
+			cleanupRoot = reopened
+		} else {
+			defer base.Close()
+		}
+		// If publishing fails, make the private staging tree removable again.
+		for _, directory := range slices.Backward(directories[:applied]) {
+			_ = cleanupRoot.Chmod(directory.path, 0700)
+		}
+	}()
+	directories, err = unpackWorkspaceCheckpoint(base, source)
 	if err != nil {
 		return err
 	}
@@ -515,18 +543,25 @@ func RestoreWorkspaceCheckpointFrom(root string, source io.Reader) error {
 	slices.SortFunc(directories, func(a, b checkpointDirectory) int {
 		return strings.Compare(b.path, a.path)
 	})
-	applied := 0
-	defer func() {
-		// If publishing fails, make the private staging tree removable again.
-		for _, directory := range slices.Backward(directories[:applied]) {
-			_ = base.Chmod(directory.path, 0700)
-		}
-	}()
 	for _, directory := range directories {
 		if err := base.Chmod(directory.path, directory.mode); err != nil {
 			return err
 		}
 		applied++
+	}
+	if goruntime.GOOS == "windows" {
+		if applied != 0 {
+			stageInfo, err = base.Stat(".")
+			if err != nil {
+				return err
+			}
+		}
+		// OpenRoot pins the staging directory against rename on Windows.
+		err = base.Close()
+		base = nil
+		if err != nil {
+			return err
+		}
 	}
 	if err := replaceRestoredWorkspace(stage, root); err != nil {
 		return err
