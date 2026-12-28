@@ -99,7 +99,7 @@ func TestDesktopHostPipeHandover(t *testing.T) {
 	host.listen = func(context.Context, string, uint32) (*runner.LocalEndpoint, error) {
 		attempts++
 		if attempts == 1 {
-			return nil, windows.ERROR_ACCESS_DENIED
+			return nil, desktop.NewFailure("pipe_listen", windows.ERROR_ACCESS_DENIED)
 		}
 		return new(runner.LocalEndpoint), nil
 	}

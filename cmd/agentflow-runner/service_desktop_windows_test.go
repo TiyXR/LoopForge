@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -265,7 +267,7 @@ func TestServiceDesktopHostEvents(t *testing.T) {
 	if next().State != svc.Running {
 		t.Fatal("SCM blocked during selection")
 	}
-	transition := func(event, id uint32, err error, want int) {
+	transition := func(event, id uint32, err error, want int) desktopPresence {
 		t.Helper()
 		if event != 0 {
 			requests <- svc.ChangeRequest{Cmd: svc.SessionChange, EventType: event}
@@ -279,7 +281,7 @@ func TestServiceDesktopHostEvents(t *testing.T) {
 					t.Fatal("false ready")
 				}
 				if p.DesktopSession == id && p.DesktopCode == want {
-					return
+					return p
 				}
 			case <-deadline:
 				t.Fatalf("missing event %d", event)
@@ -287,7 +289,25 @@ func TestServiceDesktopHostEvents(t *testing.T) {
 		}
 	}
 	transition(0, 0, desktop.ErrWaiting, 9)
-	transition(windows.WTS_SESSION_LOGON, 7, nil, 0)
+	for _, tc := range []struct {
+		stage string
+		err   windows.Errno
+		code  int
+	}{
+		{"session_enumerate", windows.ERROR_ACCESS_DENIED, 12},
+		{"session_query_5", windows.ERROR_CTX_WINSTATION_ACCESS_DENIED, 11},
+		{"session_owner_lookup", windows.ERROR_NONE_MAPPED, 11},
+	} {
+		err := desktop.NewFailure(tc.stage, fmt.Errorf("private fixture: %w", tc.err))
+		p := transition(windows.WTS_SESSION_LOGON, 0, err, tc.code)
+		if p.DesktopStage != tc.stage || p.DesktopWin32 != uint32(tc.err) {
+			t.Fatalf("wrong selection diagnostic %+v", p)
+		}
+		t.Logf("selection: %s Win32=%d exit=%d", p.DesktopStage, p.DesktopWin32, p.DesktopCode)
+	}
+	if p := transition(windows.WTS_SESSION_LOGON, 7, nil, 0); p.DesktopStage != "" || p.DesktopWin32 != 0 {
+		t.Fatalf("stale diagnostic %+v", p)
+	}
 	first := <-listening
 	transition(windows.WTS_SESSION_LOCK, 0, desktop.ErrLocked, 9)
 	if first.Err() == nil {
@@ -473,6 +493,53 @@ func TestServiceDesktopDaemonChanges(t *testing.T) {
 	}
 }
 
+func TestServiceDesktopListenerDiagnostic(t *testing.T) {
+	for _, err := range []*desktop.Failure{
+		{Stage: "target_lookup", Win32: 5},
+		desktop.NewFailure("pipe_listen", &os.PathError{Op: "open", Path: "private fixture", Err: windows.ERROR_PIPE_BUSY}),
+	} {
+		ctx, cancel := context.WithCancel(t.Context())
+		host := newDesktopHost(ctx, "private fixture")
+		host.selectSession = func(string) (desktop.Session, error) { return desktop.Session{ID: 7}, nil }
+		host.listen = func(context.Context, string, uint32) (*runner.LocalEndpoint, error) { return nil, err }
+		updates := make(chan desktopPresence, 1)
+		go observeDesktop(ctx, host, nil, updates)
+		var sample desktopPresence
+		select {
+		case sample = <-updates:
+			cancel()
+		case <-time.After(2 * time.Second):
+			cancel()
+			t.Fatal("missing listener diagnostic")
+		}
+		p := presence{Online: true, WorkerReady: true, desktopPresence: sample}
+		if readiness("ready", p, true) != 11 || p.DesktopSession != 0 || p.DesktopConnected {
+			t.Fatalf("unexpected readiness %+v", p)
+		}
+		r, w, e := os.Pipe()
+		if e != nil {
+			t.Fatal(e)
+		}
+		old := os.Stdout
+		os.Stdout = w
+		printStatus("running", p, true, true, true)
+		os.Stdout = old
+		w.Close()
+		raw, e := io.ReadAll(r)
+		r.Close()
+		var status struct {
+			DesktopStage string
+			DesktopWin32 uint32
+			DesktopCode  int
+		}
+		if e != nil || json.Unmarshal(raw, &status) != nil || bytes.Contains(raw, []byte("private fixture")) ||
+			status.DesktopStage != err.Stage || status.DesktopWin32 != err.Win32 || status.DesktopCode != 11 {
+			t.Fatalf("wrong listener status for %s", err.Stage)
+		}
+		t.Logf("listener: %s Win32=%d exit=%d", status.DesktopStage, status.DesktopWin32, status.DesktopCode)
+	}
+}
+
 func TestServiceDesktopStatusPublication(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -486,7 +553,7 @@ func TestServiceDesktopStatusPublication(t *testing.T) {
 	worker := sampledWorker{make(chan struct{}, 1), make(chan uint32, 3)}
 	worker.samples <- pid
 	worker.samples <- pid
-	updates <- desktopPresence{DesktopConfigured: true, DesktopSession: 7}
+	updates <- desktopPresence{DesktopConfigured: true, DesktopCode: 11, DesktopStage: "session_query_5", DesktopWin32: 7045}
 	done := make(chan error, 1)
 	go func() {
 		done <- publishPresence(ctx, path, presence{PID: pid, Started: started}, worker, func(ctx context.Context, report func(string, bool) error) error {
@@ -498,9 +565,15 @@ func TestServiceDesktopStatusPublication(t *testing.T) {
 		}, presenceSignals{desktop: updates})
 	}()
 	deadline := time.Now().Add(2 * time.Second)
+	recovering := false
 	for {
 		p := readPresence(path, pid)
-		if p.Online && p.WorkerReady && p.DesktopSession == 7 && readiness("ready", p, true) == 11 {
+		if !recovering && p.Online && p.WorkerReady && p.DesktopStage == "session_query_5" && p.DesktopWin32 == 7045 && readiness("ready", p, true) == 11 {
+			recovering = true
+			worker.samples <- pid
+			updates <- desktopPresence{DesktopConfigured: true, DesktopSession: 7}
+		}
+		if recovering && p.Online && p.WorkerReady && p.DesktopSession == 7 && p.DesktopStage == "" && p.DesktopWin32 == 0 && readiness("ready", p, true) == 11 {
 			break
 		}
 		if time.Now().After(deadline) {
