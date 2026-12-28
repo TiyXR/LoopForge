@@ -22,7 +22,9 @@ import (
 
 const (
 	serviceName    = "AgentFlowRunner"
-	serviceAccount = `NT AUTHORITY\LocalService`
+	serviceAccount = `NT SERVICE\AgentFlowRunner`
+	workerName     = "AgentFlowRunnerWorker"
+	workerAccount  = `NT AUTHORITY\LocalService`
 	badConfig      = 2
 	scmFailure     = 3
 	needsBinding   = 4
@@ -31,38 +33,48 @@ const (
 	stopTimeout    = 7
 )
 
-func parseService(args []string) (runner.Config, bool) {
-	var cfg runner.Config
+type serviceConfig struct {
+	runner.Config
+	systemOperations bool
+}
+
+func parseService(args []string) (serviceConfig, bool) {
+	var cfg serviceConfig
 	fs := flag.NewFlagSet("service", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	fs.StringVar(&cfg.ServerURL, "server", "", "site root")
 	fs.StringVar(&cfg.StatePath, "state", "", "machine state.json")
 	fs.StringVar(&cfg.DefaultWorkspaceRoot, "workspace", "", "workspace")
+	fs.BoolVar(&cfg.systemOperations, "system-operations", false, "allow explicitly selected system operations")
 	update := fs.Bool("auto-update", false, "unsupported by service")
 	if fs.Parse(args) != nil || fs.NArg() != 0 || *update {
-		return runner.Config{}, false
+		return serviceConfig{}, false
 	}
 	u, err := url.Parse(cfg.ServerURL)
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
-		return runner.Config{}, false
+		return serviceConfig{}, false
 	}
 	if !filepath.IsAbs(cfg.StatePath) || filepath.Base(cfg.StatePath) != "state.json" || !filepath.IsAbs(cfg.DefaultWorkspaceRoot) {
-		return runner.Config{}, false
+		return serviceConfig{}, false
 	}
 	cfg.ServerURL = "https://" + u.Host
 	cfg.DisableAutoUpdate = true
 	return cfg, true
 }
 
-func serviceArgs(c runner.Config) []string {
-	return []string{"service", "run", "-server", c.ServerURL, "-state", c.StatePath, "-workspace", c.DefaultWorkspaceRoot, "-auto-update=false"}
+func serviceArgs(c serviceConfig) []string {
+	args := []string{"service", "run", "-server", c.ServerURL, "-state", c.StatePath, "-workspace", c.DefaultWorkspaceRoot, "-auto-update=false"}
+	if c.systemOperations {
+		args = append(args, "-system-operations")
+	}
+	return args
 }
 
-func installedConfig(c mgr.Config, exe string) (runner.Config, bool) {
+func installedConfig(c mgr.Config, exe string) (serviceConfig, bool) {
 	args, err := windows.DecomposeCommandLine(c.BinaryPathName)
 	if err != nil || len(args) < 3 || !strings.EqualFold(args[0], exe) || !slices.Equal(args[1:3], []string{"service", "run"}) ||
 		!strings.EqualFold(c.ServiceStartName, serviceAccount) || c.SidType != windows.SERVICE_SID_TYPE_UNRESTRICTED || c.StartType != mgr.StartAutomatic || c.ServiceType != windows.SERVICE_WIN32_OWN_PROCESS {
-		return runner.Config{}, false
+		return serviceConfig{}, false
 	}
 	return parseService(args[3:])
 }
@@ -80,10 +92,18 @@ func serviceCommand(args []string) int {
 		return badConfig
 	}
 	action := args[0]
-	var cfg runner.Config
+	var cfg serviceConfig
 	var ok bool
 	timeout := 30 * time.Second
 	switch action {
+	case "worker":
+		if len(args) != 1 {
+			return badConfig
+		}
+		if svc.Run(workerName, &serviceHandler{worker: true}) != nil {
+			return scmFailure
+		}
+		return 0
 	case "run", "install":
 		cfg, ok = parseService(args[1:])
 		if !ok {
@@ -114,28 +134,88 @@ func serviceCommand(args []string) int {
 		return scmFailure
 	}
 	defer m.Disconnect()
-	s, err := m.OpenService(serviceName)
-	if action == "install" && errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
-		s, err = m.CreateService(serviceName, exe, mgr.Config{SidType: windows.SERVICE_SID_TYPE_UNRESTRICTED, StartType: mgr.StartAutomatic, ServiceStartName: serviceAccount}, serviceArgs(cfg)...)
+	// Check both installed entries before creating either. An incomplete
+	// installation may be retried without overwriting an unrelated service.
+	var installed serviceConfig
+	entries := []struct {
+		name, account string
+		args          []string
+		matches       func(mgr.Config) bool
+		handle        *mgr.Service
+	}{
+		{serviceName, serviceAccount, serviceArgs(cfg), func(info mgr.Config) bool {
+			var valid bool
+			installed, valid = installedConfig(info, exe)
+			return valid && (action != "install" || slices.Equal(serviceArgs(cfg), serviceArgs(installed)))
+		}, nil},
+		{workerName, workerAccount, []string{"service", "worker"}, func(info mgr.Config) bool { return workerConfigOK(info, exe) }, nil},
 	}
-	if err != nil {
-		return scmFailure
+	result := 0
+	for i := range entries {
+		entry := &entries[i]
+		h, openErr := m.OpenService(entry.name)
+		if errors.Is(openErr, windows.ERROR_SERVICE_DOES_NOT_EXIST) && (action == "install" || action == "stop") {
+			continue
+		}
+		if openErr != nil {
+			result = scmFailure
+			continue
+		}
+		defer h.Close()
+		info, queryErr := h.Config()
+		if queryErr != nil {
+			result = scmFailure
+			continue
+		}
+		if !entry.matches(info) {
+			result = badConfig
+			continue
+		}
+		entry.handle = h
 	}
-	defer s.Close()
-	info, err := s.Config()
-	if err != nil {
-		return scmFailure
+	if action == "stop" {
+		// Always try both valid entries even when one is missing or failed.
+		for _, entry := range entries {
+			if entry.handle != nil {
+				if code := changeService(entry.handle, action, timeout); code != 0 && result == 0 {
+					result = code
+				}
+			}
+		}
+		return result
 	}
-	installed, valid := installedConfig(info, exe)
-	if !valid {
-		return badConfig
+	if result != 0 {
+		return result
 	}
 	if action == "install" {
-		if !slices.Equal(serviceArgs(cfg), serviceArgs(installed)) {
-			return badConfig
+		for _, entry := range entries {
+			if entry.handle != nil {
+				continue
+			}
+			h, createErr := m.CreateService(entry.name, exe, mgr.Config{SidType: windows.SERVICE_SID_TYPE_UNRESTRICTED, StartType: mgr.StartAutomatic, ServiceStartName: entry.account}, entry.args...)
+			if createErr != nil {
+				return scmFailure
+			}
+			defer h.Close()
+			info, queryErr := h.Config()
+			if queryErr != nil || !entry.matches(info) {
+				return scmFailure
+			}
 		}
 		return 0
 	}
+	if action == "start" {
+		for _, entry := range entries {
+			if code := changeService(entry.handle, action, timeout); code != 0 {
+				return code
+			}
+		}
+		return 0
+	}
+	return waitService(entries[0].handle, action, installed.Config, timeout, entries[1].handle)
+}
+
+func changeService(s *mgr.Service, action string, timeout time.Duration) int {
 	st, err := s.Query()
 	if err != nil {
 		return scmFailure
@@ -150,7 +230,7 @@ func serviceCommand(args []string) int {
 			return scmFailure
 		}
 	}
-	return waitService(s, action, installed, timeout)
+	return waitService(s, action, runner.Config{}, timeout)
 }
 
 type serviceControl interface {
@@ -158,7 +238,7 @@ type serviceControl interface {
 	Control(svc.Cmd) (svc.Status, error)
 }
 
-func waitService(s serviceControl, action string, installed runner.Config, timeout time.Duration) int {
+func waitService(s serviceControl, action string, installed runner.Config, timeout time.Duration, workers ...serviceControl) int {
 	deadline := time.Now().Add(timeout)
 	sentStop := false
 	for {
@@ -168,7 +248,7 @@ func waitService(s serviceControl, action string, installed runner.Config, timeo
 		}
 		if st.State == svc.Stopped {
 			if action == "status" {
-				printStatus("stopped", presence{})
+				printStatus("stopped", presence{}, workers)
 			}
 			code := int(st.ServiceSpecificExitCode)
 			if st.Win32ExitCode == uint32(windows.ERROR_SERVICE_SPECIFIC_ERROR) && code >= badConfig && code <= stopTimeout {
@@ -192,7 +272,7 @@ func waitService(s serviceControl, action string, installed runner.Config, timeo
 					return 0
 				}
 				if p := readPresence(installed.StatePath, st.ProcessId); p.Online {
-					printStatus("running", p)
+					printStatus("running", p, workers)
 					return 0
 				}
 			}
@@ -203,7 +283,7 @@ func waitService(s serviceControl, action string, installed runner.Config, timeo
 			}
 			if action == "status" && st.State == svc.Running {
 				p := readPresence(installed.StatePath, st.ProcessId)
-				printStatus("running", p)
+				printStatus("running", p, workers)
 				if p.Online {
 					return 0
 				}
@@ -216,16 +296,45 @@ func waitService(s serviceControl, action string, installed runner.Config, timeo
 }
 
 // A successful SCM start says nothing about the platform connection.
-func printStatus(state string, p presence) {
-	_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"scm": state, "runnerId": p.ID, "online": p.Online, "executionEnabled": false})
+func workerStatus(p presence, workers []serviceControl) (bool, bool, bool) {
+	if len(workers) == 0 {
+		return false, false, false
+	}
+	st, err := workers[0].Query()
+	if err != nil || st.State != svc.Running {
+		return false, false, false
+	}
+	if !p.WorkerConnected || st.ProcessId == 0 || st.ProcessId != p.WorkerPID {
+		return true, false, false
+	}
+	// A process created after pipe verification cannot own the sampled link,
+	// even when Windows has already recycled the PID.
+	started, err := processStart(st.ProcessId)
+	connected := err == nil && started <= p.WorkerSeen
+	return true, connected, connected && p.WorkerReady
+}
+
+func printStatus(state string, p presence, workers []serviceControl) {
+	workerRunning, connected, ready := workerStatus(p, workers)
+	_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
+		"scm": state, "runnerId": p.ID, "online": p.Online,
+		"workerRunning": workerRunning, "workerConnected": connected,
+		"workerReady": ready, "desktopReady": false,
+		"systemOperationsConfigured": p.SystemOperations, "executionEnabled": false,
+	})
 }
 
 type presence struct {
-	PID     uint32
-	Started int64
-	ID      string
-	Online  bool
-	At      time.Time
+	PID              uint32
+	Started          int64
+	ID               string
+	Online           bool
+	At               time.Time
+	WorkerConnected  bool
+	WorkerPID        uint32
+	WorkerSeen       int64
+	WorkerReady      bool
+	SystemOperations bool
 }
 
 func processStart(pid uint32) (int64, error) {
@@ -251,30 +360,91 @@ func readPresence(path string, pid uint32) presence {
 	}
 	if age := time.Since(p.At); age < 0 || age > 60*time.Second {
 		p.Online = false
+		p.WorkerConnected, p.WorkerReady = false, false
 	}
 	return p
 }
 
-func serve(ctx context.Context, cfg runner.Config) error {
+func serve(ctx context.Context, cfg serviceConfig) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	worker, err := runner.ListenWorker(ctx)
+	if err != nil {
+		return err
+	}
 	pid := uint32(os.Getpid())
 	started, err := processStart(pid)
 	if err != nil {
 		return err
 	}
-	return runner.RunServicePresence(ctx, cfg, func(id string, online bool) error {
-		raw, err := json.Marshal(presence{pid, started, id, online, time.Now()})
-		if err != nil {
-			return err
-		}
-		return os.WriteFile(cfg.StatePath+".presence", raw, 0600)
+	p := presence{PID: pid, Started: started, SystemOperations: cfg.systemOperations}
+	return publishPresence(ctx, cfg.StatePath, p, worker, func(ctx context.Context, report func(string, bool) error) error {
+		return runner.RunServicePresence(ctx, cfg.Config, report)
 	})
 }
 
+type workerSnapshot interface {
+	Changes() <-chan struct{}
+	Snapshot() (uint32, int64, bool)
+}
+
+// One writer handles both sources. Pipe changes must never renew a heartbeat.
+func publishPresence(parent context.Context, path string, p presence, worker workerSnapshot, run func(context.Context, func(string, bool) error) error) error {
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+	type beat struct {
+		id     string
+		online bool
+		at     time.Time
+	}
+	beats := make(chan beat)
+	done := make(chan error, 1)
+	go func() {
+		done <- run(ctx, func(id string, online bool) error {
+			select {
+			case beats <- beat{id, online, time.Now()}:
+				return nil
+			case <-ctx.Done():
+				// Shutdown discards an undelivered sample. Only the writer
+				// below can report a storage failure.
+				return nil
+			}
+		})
+	}()
+	for {
+		select {
+		case err := <-done:
+			return err
+		case b := <-beats:
+			p.ID, p.Online, p.At = b.id, b.online, b.at
+		case <-worker.Changes():
+			if p.At.IsZero() {
+				continue
+			}
+		}
+		p.WorkerPID, p.WorkerSeen, p.WorkerReady = worker.Snapshot()
+		p.WorkerConnected = p.WorkerPID != 0
+		raw, err := json.Marshal(p)
+		if err == nil {
+			err = os.WriteFile(path+".presence", raw, 0600)
+		}
+		if err != nil {
+			cancel()
+			<-done
+			return runner.ErrServiceStorage
+		}
+	}
+}
+
 type serviceHandler struct {
-	cfg runner.Config
+	cfg    serviceConfig
+	worker bool
 }
 
 func (h *serviceHandler) Execute(_ []string, requests <-chan svc.ChangeRequest, changes chan<- svc.Status) (bool, uint32) {
+	if h.worker {
+		return runHandler(requests, changes, `Global\`+workerName, func(ctx context.Context) error { return runner.RunWorkerClient(ctx, nil) })
+	}
 	return runHandler(requests, changes, `Global\`+serviceName, func(ctx context.Context) error { return serve(ctx, h.cfg) })
 }
 
@@ -327,4 +497,10 @@ func runHandler(requests <-chan svc.ChangeRequest, changes chan<- svc.Status, na
 			}
 		}
 	}
+}
+
+func workerConfigOK(c mgr.Config, exe string) bool {
+	args, err := windows.DecomposeCommandLine(c.BinaryPathName)
+	return err == nil && len(args) == 3 && strings.EqualFold(args[0], exe) && slices.Equal(args[1:], []string{"service", "worker"}) &&
+		strings.EqualFold(c.ServiceStartName, workerAccount) && c.SidType == windows.SERVICE_SID_TYPE_UNRESTRICTED && c.StartType == mgr.StartAutomatic && c.ServiceType == windows.SERVICE_WIN32_OWN_PROCESS
 }

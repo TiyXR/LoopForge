@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -122,7 +124,7 @@ func TestServicePresenceFreshness(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for i, p := range []presence{{pid, start, "fixture", true, time.Now()}, {pid, start + 1, "fixture", true, time.Now()}, {pid, start, "fixture", true, time.Now().Add(-2 * time.Minute)}} {
+	for i, p := range []presence{{PID: pid, Started: start, ID: "fixture", Online: true, At: time.Now()}, {PID: pid, Started: start + 1, ID: "fixture", Online: true, At: time.Now()}, {PID: pid, Started: start, ID: "fixture", Online: true, At: time.Now().Add(-2 * time.Minute)}} {
 		raw, _ := json.Marshal(p)
 		if err := os.WriteFile(path+".presence", raw, 0600); err != nil {
 			t.Fatal(err)
@@ -161,6 +163,195 @@ func TestServiceStopHandlerFailure(t *testing.T) {
 			s := &stopFixture{st: svc.Status{State: svc.Stopped, Win32ExitCode: uint32(windows.ERROR_SERVICE_SPECIFIC_ERROR), ServiceSpecificExitCode: code}}
 			if got := waitService(s, "stop", runner.Config{}, time.Second); got != tc.want {
 				t.Fatalf("stop returned %d", got)
+			}
+		})
+	}
+}
+
+func TestServiceRoleSeparation(t *testing.T) {
+	exe := `C:\Program Files\runner.exe`
+	worker := mgr.Config{SidType: windows.SERVICE_SID_TYPE_UNRESTRICTED, ServiceType: windows.SERVICE_WIN32_OWN_PROCESS, StartType: mgr.StartAutomatic, ServiceStartName: workerAccount, BinaryPathName: windows.ComposeCommandLine([]string{exe, "service", "worker"})}
+	if workerAccount != `NT AUTHORITY\LocalService` || serviceAccount != `NT SERVICE\AgentFlowRunner` || !workerConfigOK(worker, exe) {
+		t.Fatal("incorrect worker identity")
+	}
+	if _, ok := installedConfig(worker, exe); ok {
+		t.Fatal("worker accepted as controller")
+	}
+	for _, arg := range []string{"-server", "-state", "-token", "-system-operations", "-terminal-only"} {
+		bad := worker
+		bad.BinaryPathName += " " + arg
+		if workerConfigOK(bad, exe) || serviceCommand([]string{"worker", arg}) != badConfig {
+			t.Fatalf("worker accepted %s", arg)
+		}
+	}
+	worker.ServiceStartName = serviceAccount
+	if workerConfigOK(worker, exe) {
+		t.Fatal("controller identity on worker")
+	}
+	args := []string{"-server", "https://example.invalid", "-state", `C:\private\state.json`, "-workspace", `C:\work`}
+	cfg, ok := parseService(args)
+	if !ok || cfg.systemOperations {
+		t.Fatal("system operations must default off")
+	}
+	cfg, ok = parseService(append(args, "-system-operations"))
+	if !ok || !cfg.systemOperations {
+		t.Fatal("explicit option lost")
+	}
+	worker.BinaryPathName = windows.ComposeCommandLine(append([]string{exe}, serviceArgs(cfg)...))
+	if actual, valid := installedConfig(worker, exe); !valid || !actual.systemOperations {
+		t.Fatal("installed option lost")
+	}
+	worker.ServiceStartName = workerAccount
+	if _, valid := installedConfig(worker, exe); valid {
+		t.Fatal("worker account on control")
+	}
+}
+
+func TestServiceWorkerInstance(t *testing.T) {
+	pid := uint32(os.Getpid())
+	started, err := processStart(pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := svc.Status{State: svc.Running, ProcessId: pid}
+	for _, pair := range []struct {
+		name string
+		peer uint32
+		seen int64
+		want bool
+	}{
+		{"current", pid, started + 100, true}, {"restarted", pid + 1, started + 100, false}, {"reusedPID", pid, started - 100, false},
+	} {
+		var p presence
+		if err := json.Unmarshal([]byte(fmt.Sprintf(`{"WorkerConnected":true,"WorkerReady":true,"WorkerPID":%d,"WorkerSeen":%d}`, pair.peer, pair.seen)), &p); err != nil {
+			t.Fatal(err)
+		}
+		_, connected, ready := workerStatus(p, []serviceControl{&stopFixture{st: st}})
+		if connected != pair.want || ready != pair.want {
+			t.Errorf("%s connected=%t ready=%t want %t", pair.name, connected, ready, pair.want)
+		}
+	}
+}
+
+type sampledWorker struct {
+	changes chan struct{}
+	samples chan uint32
+}
+
+func (w sampledWorker) Changes() <-chan struct{} { return w.changes }
+func (w sampledWorker) Snapshot() (uint32, int64, bool) {
+	pid := <-w.samples
+	return pid, time.Now().UnixNano(), pid != 0
+}
+
+func TestServicePipePresenceTransitions(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	path := filepath.Join(t.TempDir(), "state.json")
+	pid := uint32(os.Getpid())
+	started, err := processStart(pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := sampledWorker{make(chan struct{}, 1), make(chan uint32, 4)}
+	w.samples <- pid
+	done := make(chan error, 1)
+	go func() {
+		done <- publishPresence(ctx, path, presence{PID: pid, Started: started}, w, func(ctx context.Context, report func(string, bool) error) error {
+			if err := report("sample", true); err != nil {
+				return err
+			}
+			<-ctx.Done()
+			return nil
+		})
+	}()
+	var beat time.Time
+	for i, peer := range []uint32{pid, 0, pid} {
+		if i != 0 {
+			w.samples <- peer
+			w.changes <- struct{}{}
+		}
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			p := readPresence(path, pid)
+			if p.Online && p.ID == "sample" && p.WorkerPID == peer && p.WorkerConnected == (peer != 0) && p.WorkerReady == (peer != 0) {
+				if i == 0 {
+					beat = p.At
+				} else if !beat.Equal(p.At) {
+					t.Fatal("worker event refreshed heartbeat")
+				}
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("transition %d not published", i)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+type gatedWorker struct{ resume chan struct{} }
+
+func (w gatedWorker) Changes() <-chan struct{}        { <-w.resume; return nil }
+func (w gatedWorker) Snapshot() (uint32, int64, bool) { return 0, 0, false }
+
+func TestServiceStopDuringHeartbeatReport(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want uint32
+	}{{"stopBeforeDelivery", 0}, {"writeFailure", scmFailure}} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/runners/heartbeat":
+					fmt.Fprint(w, "{}")
+				case "/runners/disconnect":
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					t.Error("unexpected request")
+					w.WriteHeader(400)
+				}
+			}))
+			defer server.Close()
+			path := filepath.Join(t.TempDir(), "state.json")
+			if err := os.WriteFile(path, []byte(fmt.Sprintf(`{"runnerId":"fixture","sessionToken":"fixture-session","serverUrl":%q}`, server.URL)), 0600); err != nil {
+				t.Fatal(err)
+			}
+			worker := gatedWorker{make(chan struct{})}
+			if tc.want == scmFailure {
+				if err := os.Mkdir(path+".presence", 0700); err != nil {
+					t.Fatal(err)
+				}
+				close(worker.resume)
+			}
+			requests := make(chan svc.ChangeRequest, 1)
+			states := make(chan svc.Status, 4)
+			reported := make(chan struct{}, 1)
+			specific, code := runHandler(requests, states, fmt.Sprintf(`Local\ReportStopTest-%d`, os.Getpid()), func(ctx context.Context) error {
+				return publishPresence(ctx, path, presence{}, worker, func(ctx context.Context, report func(string, bool) error) error {
+					if tc.want == 0 {
+						defer close(worker.resume)
+					}
+					return runner.RunServicePresence(ctx, runner.Config{ServerURL: server.URL, StatePath: path}, func(id string, online bool) error {
+						if !online || id != "fixture" {
+							t.Error("missing successful heartbeat")
+						}
+						reported <- struct{}{}
+						if tc.want == 0 {
+							// Hold the writer outside select until Stop cancels this report.
+							requests <- svc.ChangeRequest{Cmd: svc.Stop}
+							<-ctx.Done()
+						}
+						return report(id, online)
+					})
+				})
+			})
+			if len(reported) != 1 || code != tc.want || specific != (tc.want != 0) {
+				t.Fatalf("reports=%d specific=%v code=%d want %d", len(reported), specific, code, tc.want)
 			}
 		})
 	}

@@ -1,0 +1,153 @@
+package runner
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"strings"
+	"time"
+
+	"github.com/Microsoft/go-winio"
+	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/svc"
+	"golang.org/x/sys/windows/svc/mgr"
+)
+
+const (
+	controlService = "AgentFlowRunner"
+	workerService  = "AgentFlowRunnerWorker"
+	workerPipe     = `\\.\pipe\AgentFlowRunner.Worker`
+	desktopPipe    = `\\.\pipe\AgentFlowRunner.Desktop`
+	// FILE_GENERIC_READ | FILE_WRITE_DATA. Generic write also grants
+	// FILE_CREATE_PIPE_INSTANCE and is intentionally excluded.
+	pipeAccess = 0x12008b
+)
+
+type peerCheck func(uint32) bool
+
+// Use query-only handles. mgr.Connect and OpenService request all access.
+func servicePeer(name, account string) peerCheck {
+	return func(pid uint32) bool {
+		m, err := windows.OpenSCManager(nil, nil, windows.SC_MANAGER_CONNECT)
+		if err != nil {
+			return false
+		}
+		defer windows.CloseServiceHandle(m)
+		h, err := windows.OpenService(m, windows.StringToUTF16Ptr(name), windows.SERVICE_QUERY_STATUS|windows.SERVICE_QUERY_CONFIG)
+		if err != nil {
+			return false
+		}
+		s := mgr.Service{Name: name, Handle: h}
+		defer s.Close()
+		cfg, err := s.Config()
+		if err != nil || !strings.EqualFold(cfg.ServiceStartName, account) || cfg.ServiceType != windows.SERVICE_WIN32_OWN_PROCESS || cfg.SidType != windows.SERVICE_SID_TYPE_UNRESTRICTED {
+			return false
+		}
+		st, err := s.Query()
+		return err == nil && st.State == svc.Running && st.ProcessId == pid
+	}
+}
+
+func checkPipePeer(c net.Conn, client bool, check peerCheck) bool {
+	f, ok := c.(interface{ Fd() uintptr })
+	if !ok {
+		return false
+	}
+	query := windows.GetNamedPipeServerProcessId
+	if client {
+		query = windows.GetNamedPipeClientProcessId
+	}
+	var pid uint32
+	return query(windows.Handle(f.Fd()), &pid) == nil && pid != 0 && check(pid)
+}
+
+func ListenWorker(ctx context.Context) (*LocalEndpoint, error) {
+	sid, _, _, err := windows.LookupSID("", `NT SERVICE\`+workerService)
+	if err != nil {
+		return nil, err
+	}
+	return listenLocal(ctx, workerPipe, sid, servicePeer(workerService, `NT AUTHORITY\LocalService`), false)
+}
+
+func ListenDesktop(ctx context.Context, userSID string, sessionID uint32) (*LocalEndpoint, error) {
+	sid, err := windows.StringToSid(userSID)
+	if err != nil || sessionID == 0 {
+		return nil, errors.New("invalid desktop target")
+	}
+	_, _, kind, err := sid.LookupAccount("")
+	if err != nil || kind != windows.SidTypeUser {
+		return nil, errors.New("desktop target must be a user")
+	}
+	return listenLocal(ctx, desktopPipe, sid, desktopPeer(sessionID), true)
+}
+
+func desktopPeer(sessionID uint32) peerCheck {
+	return func(pid uint32) bool {
+		var id uint32
+		return sessionID != 0 && windows.ProcessIdToSessionId(pid, &id) == nil && id == sessionID
+	}
+}
+
+func listenLocal(ctx context.Context, path string, peer *windows.SID, check peerCheck, desktop bool) (*LocalEndpoint, error) {
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		return nil, err
+	}
+	// go-winio also sets FILE_PIPE_REJECT_REMOTE_CLIENTS.
+	acl := fmt.Sprintf("D:P(A;;GA;;;%s)(A;;0x%x;;;%s)", user.User.Sid.String(), pipeAccess, peer.String())
+	l, err := winio.ListenPipe(path, &winio.PipeConfig{SecurityDescriptor: acl})
+	if err != nil {
+		return nil, err
+	}
+	e := &LocalEndpoint{desktop: desktop, changes: make(chan struct{}, 1)}
+	go func() {
+		defer l.Close()
+		stop := context.AfterFunc(ctx, func() { l.Close() })
+		defer stop()
+		for ctx.Err() == nil {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			seen := time.Now().UnixNano()
+			var peer uint32
+			if checkPipePeer(c, true, func(pid uint32) bool { peer = pid; return check(pid) }) {
+				e.accept(ctx, c, peer, seen)
+			}
+			c.Close()
+		}
+	}()
+	return e, nil
+}
+
+func RunDesktopClient(ctx context.Context, execute LocalExecute) error {
+	return runLocalClient(ctx, desktopPipe, servicePeer(controlService, `NT SERVICE\`+controlService), true, execute)
+}
+
+func RunWorkerClient(ctx context.Context, execute LocalExecute) error {
+	return runLocalClient(ctx, workerPipe, servicePeer(controlService, `NT SERVICE\`+controlService), false, execute)
+}
+
+func runLocalClient(ctx context.Context, path string, check peerCheck, desktop bool, execute LocalExecute) error {
+	delay := 100 * time.Millisecond
+	for ctx.Err() == nil {
+		dial, cancel := context.WithTimeout(ctx, 3*time.Second)
+		c, err := winio.DialPipeAccess(dial, path, pipeAccess)
+		cancel()
+		if err == nil {
+			if checkPipePeer(c, false, check) {
+				serveLocal(ctx, c, desktop, execute)
+				delay = 100 * time.Millisecond
+			}
+			c.Close()
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(delay):
+			delay = min(3*time.Second, 2*delay)
+		}
+	}
+	return nil
+}
