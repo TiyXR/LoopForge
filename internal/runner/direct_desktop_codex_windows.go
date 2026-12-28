@@ -6,22 +6,23 @@ import (
 	"fmt"
 	"strings"
 
+	"agentflow/internal/desktop"
 	"agentflow/internal/domain"
 	"agentflow/internal/runtime"
 )
 
-// NewDesktopExecutor runs in the scheduled user's process. Development is
-// explicit machine configuration, never inferred from the requested provider.
-func NewDesktopExecutor(checkSession func() error, development bool, codexReady func() bool) LocalExecute {
+// NewDesktopExecutor runs in the scheduled user's process. The configured
+// absolute path selects development mode; never use a binary from the claim.
+func NewDesktopExecutor(checkSession func() error, codexExe string, codexReady func() bool) LocalExecute {
 	return desktopExecutor{
-		checkSession: checkSession, development: development, codexReady: codexReady,
+		checkSession: checkSession, codexExe: codexExe, codexReady: codexReady,
 		checkout: checkoutInvocationRepositories, login: runtime.PrepareRunnerSandboxLogin,
 	}.execute
 }
 
 type desktopExecutor struct {
 	checkSession func() error
-	development  bool
+	codexExe     string
 	codexReady   func() bool
 	checkout     func(context.Context, string, *domain.RunnerInvocation, ...bool) error
 	login        func(runtime.Sandbox, string, string, string) (map[string]string, func() error, error)
@@ -40,13 +41,14 @@ func (d desktopExecutor) execute(ctx context.Context, task domain.RunnerTask, em
 	if ctx.Err() != nil {
 		return CompleteRequest{Status: domain.RunnerTaskCanceled}, nil
 	}
-	if !d.development || d.codexReady == nil || !d.codexReady() {
+	if !desktop.ValidCodexExe(d.codexExe) || d.codexReady == nil || !d.codexReady() {
 		return backgroundFailure("desktop Codex unavailable"), nil
 	}
 	t, err := ProjectDesktopCodexTask(task)
 	if err != nil {
 		return backgroundFailure(err.Error()), nil
 	}
+	t.Invocation.Executor.Binary = d.codexExe
 	return d.runCodex(ctx, t, emit)
 }
 
@@ -113,7 +115,6 @@ func (d desktopExecutor) runCodex(ctx context.Context, t domain.RunnerTask, emit
 		return backgroundFailure("desktop Codex unavailable"), nil
 	}
 	cmd := prepared.Command
-	cmd.Argv = resolveCommandPath(cmd.Argv)
 	gitEnv, closeGit, err := runtime.RunGitEnvironment(ctx, sb, workspace, invocationGitCredentials(inv))
 	if err != nil {
 		return fail("prepare Git environment", err), nil

@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -21,23 +22,24 @@ import (
 )
 
 func TestDesktopCodexAdmission(t *testing.T) {
+	const configured = `C:\fixture\codex.exe`
 	sessionErr := errors.New("session unavailable")
 	task := codexFixture()
 	task.Workspace = filepath.Join(t.TempDir(), "runs", task.RunID, "workspace")
 	ready := func() bool { t.Fatal("unexpected tool probe"); return false }
 	check := func() error { return nil }
-	if _, err := NewDesktopExecutor(func() error { return sessionErr }, true, ready)(t.Context(), task, nil); !errors.Is(err, sessionErr) {
+	if _, err := NewDesktopExecutor(func() error { return sessionErr }, configured, ready)(t.Context(), task, nil); !errors.Is(err, sessionErr) {
 		t.Fatal(err)
 	}
 	for _, run := range []LocalExecute{
-		NewDesktopExecutor(check, false, ready), NewDesktopExecutor(check, true, nil), NewDesktopExecutor(check, true, func() bool { return false }),
+		NewDesktopExecutor(check, "", ready), NewDesktopExecutor(check, "codex.exe", ready), NewDesktopExecutor(check, configured, nil), NewDesktopExecutor(check, configured, func() bool { return false }),
 	} {
 		if r, err := run(t.Context(), task, nil); err != nil || r.Status != domain.RunnerTaskFailed {
 			t.Fatal(r, err)
 		}
 	}
 	task.Invocation.Repository.CloneURL = "file:///unsupported"
-	if r, err := NewDesktopExecutor(check, true, func() bool { return true })(t.Context(), task, nil); err != nil || r.Status != domain.RunnerTaskFailed {
+	if r, err := NewDesktopExecutor(check, configured, func() bool { return true })(t.Context(), task, nil); err != nil || r.Status != domain.RunnerTaskFailed {
 		t.Fatal(r, err)
 	}
 	if _, err := os.Stat(task.Workspace); !os.IsNotExist(err) {
@@ -45,7 +47,7 @@ func TestDesktopCodexAdmission(t *testing.T) {
 	}
 	script := desktopScriptFixture(t)
 	script.Invocation.DirectScriptLanguage = "cmd"
-	if r, err := NewDesktopExecutor(check, true, ready)(t.Context(), script, nil); err != nil || r.ExitCode == nil || *r.ExitCode != 23 {
+	if r, err := NewDesktopExecutor(check, configured, ready)(t.Context(), script, nil); err != nil || r.ExitCode == nil || *r.ExitCode != 23 {
 		t.Fatal(r, err)
 	}
 }
@@ -57,6 +59,15 @@ func TestDesktopCodexChild(t *testing.T) {
 	mode := os.Getenv("T05_SYNTHETIC_CHILD")
 	if mode == "" {
 		return
+	}
+	exe, err := os.Executable()
+	if err != nil || !strings.EqualFold(os.Args[0], exe) || len(os.Args) < 8 || !slices.Equal(os.Args[3:8], []string{"exec", "--json", "--sandbox", "workspace-write", "--skip-git-repo-check"}) {
+		os.Exit(24)
+	}
+	model := slices.Index(os.Args, "--model")
+	effort := slices.Index(os.Args, `model_reasoning_effort="medium"`)
+	if model < 0 || model+1 >= len(os.Args) || os.Args[model+1] != "gpt-6.2-sol" || effort < 1 || os.Args[effort-1] != "-c" {
+		os.Exit(25)
 	}
 	if err := os.WriteFile("child.started", []byte(mode), 0600); err != nil {
 		os.Exit(16)
@@ -115,9 +126,10 @@ func TestDesktopCodexLocalExecution(t *testing.T) {
 			task := codexFixture()
 			task.Workspace = filepath.Join(t.TempDir(), "runs", task.RunID, "workspace")
 			inv := task.Invocation
-			inv.Executor.Binary = exe
+			inv.Executor.Binary = "never-run-from-claim.exe"
+			inv.Executor.Model, inv.Executor.Effort = "gpt-6.2-sol", "medium"
 			inv.Executor.Protocol = "jsonl"
-			inv.Executor.Args = []string{"-test.run=^TestDesktopCodexChild$", "--"}
+			inv.Executor.Args = []string{"-test.run=^TestDesktopCodexChild$", "--", "exec", "--json", "--sandbox", "workspace-write", "--skip-git-repo-check"}
 			// First dispatch: no previous outputs, recovery enabled for run scope.
 			inv.GateResultPath = desktopGate
 			inv.OutputFiles = []string{"check.txt", desktopGate}
@@ -130,7 +142,7 @@ func TestDesktopCodexLocalExecution(t *testing.T) {
 			var checked, logged bool
 			var cleanups int
 			d := desktopExecutor{
-				development: true,
+				codexExe: exe,
 				checkSession: func() error {
 					if logged && mode == "lateSession" {
 						return failure
@@ -186,6 +198,9 @@ func TestDesktopCodexLocalExecution(t *testing.T) {
 			})
 			if !checked || logged != (mode != "checkout" && mode != "withdraw") || cleanups > 1 || (cleanups == 1) != (logged && mode != "login") {
 				t.Fatalf("lifecycle %v %v %v: %+v", checked, logged, cleanups, r)
+			}
+			if wire.Invocation.Executor.Binary != "never-run-from-claim.exe" {
+				t.Fatal("mutated claim binary")
 			}
 			if !wire.Invocation.RecoverOutputs || len(wire.Invocation.FreshOutputFiles) != 0 {
 				t.Fatal("changed wire defaults")

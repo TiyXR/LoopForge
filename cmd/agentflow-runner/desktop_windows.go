@@ -4,40 +4,98 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 
 	"agentflow/internal/desktop"
-	"agentflow/internal/domain"
 	"agentflow/internal/runner"
+	"agentflow/internal/runtime"
 )
 
 // desktopCLI is the scheduled task entry, independent of the platform daemon.
 func desktopCLI(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
-	return runDesktop(ctx, args, desktop.CheckCurrent, func(ctx context.Context) error {
-		return runner.RunDesktopClient(ctx, desktopExecutor(args[1], desktop.CheckCurrent))
+	return runDesktop(ctx, args, desktop.CheckCurrent, desktopClient{
+		graphics:    runner.RunDesktopClient,
+		development: runner.RunDesktopClientWithCodex,
+		probe:       desktopCodexAvailable,
 	})
 }
 
-// A client may reconnect within one process. Recheck immediately before
-// starting the script as well as when subscribing to session changes.
-func desktopExecutor(sid string, check func(string) (desktop.Session, error)) runner.LocalExecute {
-	return func(ctx context.Context, task domain.RunnerTask, emit func(domain.RunnerTaskEvent) error) (runner.CompleteRequest, error) {
-		if _, err := check(sid); err != nil {
-			return runner.CompleteRequest{}, err
-		}
-		return runner.RunDesktopTask(ctx, task, emit)
-	}
+type desktopClient struct {
+	graphics    func(context.Context, runner.LocalExecute) error
+	development func(context.Context, runner.LocalExecute, func() bool, <-chan struct{}) error
+	probe       func(context.Context, string) bool
 }
 
-func runDesktop(ctx context.Context, args []string, check func(string) (desktop.Session, error), connect func(context.Context) error) int {
-	if len(args) != 2 || args[0] != "-"+desktop.UserSIDFlag || !strings.HasPrefix(args[1], "S-1-") {
-		fmt.Fprintln(os.Stderr, "usage: desktop -desktop-user-sid <SID>")
+func desktopCodexAvailable(ctx context.Context, binary string) bool {
+	// Only the installed pair and the user's Git are needed alongside Codex.
+	self, err := os.Executable()
+	if err != nil {
+		return false
+	}
+	for _, tool := range []string{binary, "git.exe", filepath.Join(filepath.Dir(self), "agentflow-gate-mcp.exe")} {
+		if _, err := exec.LookPath(tool); err != nil {
+			return false
+		}
+	}
+	models, err := runtime.DiscoverRunnerLoginModels(ctx, "codex", binary)
+	return err == nil && len(models) > 0
+}
+
+func (c desktopClient) run(ctx context.Context, check func() error, binary string) error {
+	if binary == "" {
+		return c.graphics(ctx, runner.NewDesktopExecutor(check, "", nil))
+	}
+	// One query per verified session. Reconnects and task checks only sample
+	// its result. Keep graphics available while discovery runs or if it fails.
+	ctx, cancel := context.WithCancel(ctx)
+	checkSession := func() error {
+		err := check()
+		if err != nil {
+			cancel()
+		}
+		return err
+	}
+	var available atomic.Bool
+	ready := func() bool { return ctx.Err() == nil && available.Load() }
+	changes := make(chan struct{}, 1)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if ctx.Err() != nil || checkSession() != nil {
+			return
+		}
+		ok := c.probe(ctx, binary)
+		if ctx.Err() == nil && checkSession() == nil {
+			available.Store(ok)
+			changes <- struct{}{}
+		}
+	}()
+	err := c.development(ctx, runner.NewDesktopExecutor(checkSession, binary, ready), ready, changes)
+	cancel()
+	<-done
+	return err
+}
+
+func runDesktop(ctx context.Context, args []string, check func(string) (desktop.Session, error), client desktopClient) int {
+	if (len(args) != 2 && len(args) != 4) || args[0] != "-"+desktop.UserSIDFlag || !strings.HasPrefix(args[1], "S-1-") ||
+		len(args) == 4 && (args[2] != "-"+desktop.CodexExeFlag || !desktop.ValidCodexExe(args[3])) {
+		fmt.Fprintln(os.Stderr, "usage: desktop -desktop-user-sid <SID> [-desktop-codex-exe <absolute path>]")
 		return 2
 	}
-	err := desktop.WithSession(ctx, func() (desktop.Session, error) { return check(args[1]) }, connect)
+	var binary string
+	if len(args) == 4 {
+		binary = args[3]
+	}
+	current := func() (desktop.Session, error) { return check(args[1]) }
+	err := desktop.WithSession(ctx, current, func(ctx context.Context) error {
+		return client.run(ctx, func() error { _, err := current(); return err }, binary)
+	})
 	if desktop.IsWaiting(err) {
 		fmt.Fprintln(os.Stderr, "waiting for desktop:", err)
 		return 3
