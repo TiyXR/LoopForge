@@ -34,13 +34,17 @@ func ProjectBackgroundTask(t domain.RunnerTask) (domain.RunnerTask, error) {
 	return projectServiceScript(t, "")
 }
 
+func validServiceWorkspace(t domain.RunnerTask) bool {
+	return filepath.IsAbs(t.Workspace) && filepath.Clean(t.Workspace) == t.Workspace && filepath.Base(t.Workspace) == "workspace" &&
+		filepath.Base(filepath.Dir(t.Workspace)) == t.RunID && filepath.Base(filepath.Dir(filepath.Dir(t.Workspace))) == "runs"
+}
+
 func projectServiceScript(t domain.RunnerTask, action string) (domain.RunnerTask, error) {
 	inv := t.Invocation
 	if goruntime.GOOS != "windows" || t.ID == "" || t.Attempt < 1 || !validWorkspaceOwner(t.RunID) || t.NodeID == "" ||
 		t.Action != action || t.DesiredState != "" || t.Provider != terminalProviderKind || strings.TrimSpace(t.Command) == "" || t.Prompt != "" ||
 		t.Sandbox == nil || t.Sandbox.Dockerfile != nil || inv == nil || inv.RunID != t.RunID || inv.NodeID != t.NodeID ||
-		!filepath.IsAbs(t.Workspace) || filepath.Clean(t.Workspace) != t.Workspace || filepath.Base(t.Workspace) != "workspace" ||
-		filepath.Base(filepath.Dir(t.Workspace)) != t.RunID || filepath.Base(filepath.Dir(filepath.Dir(t.Workspace))) != "runs" {
+		!validServiceWorkspace(t) {
 		return domain.RunnerTask{}, errors.New("invalid background script or workspace")
 	}
 	if r := t.Sandbox.Requirements; r != nil && (r.PrivateHome || r.BunFS || r.RunnerLoginRelay || len(r.CLIStates) > 0) {
@@ -143,9 +147,10 @@ func (d *Daemon) dispatchBackground(ctx context.Context, t domain.RunnerTask) Co
 		return backgroundFailure("invalid Windows service task")
 	}
 	system := t.Action == domain.RunnerTaskActionWindowsSystemScript
-	desktop := t.Provider == domain.WindowsDesktopProvider
+	codex := t.Provider == "codex"
+	desktop := t.Provider == domain.WindowsDesktopProvider || codex
 	if desktop {
-		if !d.cfg.WindowsService || d.cfg.DesktopWorker == nil || !d.cfg.DesktopWorker.Ready() || t.Action != "" ||
+		if !d.cfg.WindowsService || d.cfg.DesktopWorker == nil || !d.cfg.DesktopWorker.Ready() || (codex && !d.desktopCodexReady()) || t.Action != "" ||
 			t.LeaseOwner != d.runnerID() || t.Attempt != 1 || t.MaxAttempts != 1 || d.validateDirectWorkspace(t) != nil {
 			return backgroundFailure("Windows desktop unavailable or binding mismatch")
 		}
@@ -176,7 +181,9 @@ func (d *Daemon) dispatchBackground(ctx context.Context, t domain.RunnerTask) Co
 	}
 	var input domain.RunnerTask
 	var baseline runtime.ArtifactOutputBaseline
-	if desktop {
+	if codex {
+		input, err = ProjectDesktopCodexTask(t)
+	} else if desktop {
 		input, err = ProjectDesktopTask(t)
 		if err == nil {
 			baseline, err = desktopOutputBaseline(t)
@@ -217,7 +224,7 @@ func (d *Daemon) dispatchBackground(ctx context.Context, t domain.RunnerTask) Co
 	go func() {
 		execute := d.cfg.BackgroundWorker.Execute
 		if desktop {
-			if !d.cfg.DesktopWorker.Ready() {
+			if !d.cfg.DesktopWorker.Ready() || (codex && !d.desktopCodexReady()) {
 				done <- backgroundFailure("Windows desktop no longer ready")
 				return
 			}
@@ -238,7 +245,15 @@ func (d *Daemon) dispatchBackground(ctx context.Context, t domain.RunnerTask) Co
 			events.add(ev.Type, ev.Data)
 			return nil
 		})
-		if err != nil || !validBackgroundResult(result) {
+		if err != nil {
+			result = unknown()
+		} else if codex {
+			if !validDesktopCodexResult(input.Invocation, result) {
+				result = unknown()
+			} else if result.Outputs != nil && work.Err() == nil {
+				d.uploadTaskOutputs(work, input, result.Outputs)
+			}
+		} else if !validBackgroundResult(result) {
 			result = unknown()
 		} else if desktop && result.Status == domain.RunnerTaskSuccess && len(baseline) > 0 && work.Err() == nil {
 			// Keep cancellation polling active through the native transfer.

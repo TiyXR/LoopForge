@@ -1,0 +1,198 @@
+package runner
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"agentflow/internal/domain"
+)
+
+type testCodexHost struct {
+	*testBackgroundWorker
+	enabled atomic.Bool
+}
+
+func (h *testCodexHost) CodexReady() bool { return h.enabled.Load() }
+
+func codexFixture() domain.RunnerTask {
+	v := fixtureTask()
+	v.Provider, v.Command, v.Prompt, v.LeaseOwner, v.MaxAttempts = "codex", "", "示例", v.RunnerID, 1
+	v.Invocation = &domain.RunnerInvocation{RunID: v.RunID, NodeID: v.NodeID, InvocationID: "once", CredentialSource: domain.RuntimeAuthLocal,
+		Executor: domain.ExecutorDefinition{Kind: "codex", Model: "fixture"}, Agent: domain.AgentDefinition{ID: "agent"},
+		Repository:    &domain.RunnerRepository{CloneURL: "https://example.invalid/sample.git", WorkBranch: "sample"},
+		GitHTTPUserID: 7, ReportOutputs: true, ArtifactTransfer: true, GateResultPath: "gate.json", OutputFiles: []string{"gate.json"}}
+	return v
+}
+
+func TestDesktopCodexDispatch(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	task := codexFixture()
+	task.Workspace = "runs/run/workspace"
+	bg := &testBackgroundWorker{ready: true, execute: func(context.Context, domain.RunnerTask, func(domain.RunnerTaskEvent) error) (CompleteRequest, error) {
+		return CompleteRequest{}, errors.New("unexpected fallback")
+	}}
+	h := &testCodexHost{testBackgroundWorker: &testBackgroundWorker{ready: true}}
+	var withdraw atomic.Bool
+	var starts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/start") {
+			starts.Add(1)
+			if withdraw.Load() {
+				h.enabled.Store(false)
+			}
+		}
+		w.Write([]byte("{}"))
+	}))
+	defer srv.Close()
+	d := &Daemon{cfg: Config{WindowsService: true, Direct: true, TerminalOnly: true, DefaultWorkspaceRoot: t.TempDir(), BackgroundWorker: bg}, state: daemonState{RunnerID: "target"}, client: NewClient(srv.URL), controls: map[string]chan string{}, pendingControls: map[string]string{}, runtimes: []domain.RunnerRuntime{{Provider: "terminal", Status: "online"}}}
+	code := 0
+	h.execute = func(_ context.Context, v domain.RunnerTask, _ func(domain.RunnerTaskEvent) error) (CompleteRequest, error) {
+		if v.Invocation.GitHTTPUserID != 0 || v.Prompt != task.Prompt || v.Invocation.Executor.Model != "fixture" {
+			t.Error("projection")
+		}
+		return CompleteRequest{Status: domain.RunnerTaskSuccess, ExitCode: &code, Outputs: &domain.RunnerTaskOutputs{Files: map[string]string{"gate.json": "{}"}}}, nil
+	}
+	for _, state := range []struct {
+		worker       BackgroundWorker
+		ready, codex bool
+	}{
+		{nil, false, false}, {h.testBackgroundWorker, true, false}, {h, true, false}, {h, false, true},
+	} {
+		d.cfg.DesktopWorker = state.worker
+		h.ready = state.ready
+		h.enabled.Store(state.codex)
+		if slices.Contains(d.availableProviders(), "codex") || !slices.Contains(d.availableProviders(), "terminal") || d.dispatchBackground(t.Context(), task).Status != domain.RunnerTaskFailed || starts.Load() != 0 {
+			t.Fatal("unavailable host accepted task")
+		}
+	}
+	h.ready = true
+	h.enabled.Store(true)
+	rt := d.currentRuntimes()
+	if !slices.ContainsFunc(rt, func(r domain.RunnerRuntime) bool {
+		return r.Provider == "codex" && r.AuthMode == domain.RuntimeAuthLocal && r.Status == domain.RuntimeStatusOnline && slices.Contains(r.Capabilities, "non_interactive")
+	}) {
+		t.Fatal("local runtime")
+	}
+	if !slices.Contains(d.availableProviders(), "codex") {
+		t.Error("ready host did not advertise codex")
+	}
+	got := d.dispatchBackground(t.Context(), task)
+	if got.Status != domain.RunnerTaskSuccess || got.Outputs == nil || got.Outputs.Files["gate.json"] != "{}" || h.calls.Load() != 1 {
+		t.Fatalf("missing desktop result %+v", got)
+	}
+	withdraw.Store(true)
+	if d.dispatchBackground(t.Context(), task).Status != domain.RunnerTaskFailed || h.calls.Load() != 1 || starts.Load() != 2 {
+		t.Fatal("withdrawn during start")
+	}
+	withdraw.Store(false)
+	h.enabled.Store(true)
+	h.execute = func(context.Context, domain.RunnerTask, func(domain.RunnerTaskEvent) error) (CompleteRequest, error) {
+		return CompleteRequest{}, errors.New("lost")
+	}
+	if got = d.dispatchBackground(t.Context(), task); got.Outputs == nil || got.Outputs.RecoveryState != domain.RunRecoveryRetryDecision || h.calls.Load() != 2 {
+		t.Fatal("unknown result")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	h.execute = func(work context.Context, _ domain.RunnerTask, _ func(domain.RunnerTaskEvent) error) (CompleteRequest, error) {
+		cancel()
+		<-work.Done()
+		return CompleteRequest{Status: domain.RunnerTaskCanceled}, nil
+	}
+	if d.dispatchBackground(ctx, task).Status != domain.RunnerTaskCanceled || h.calls.Load() != 3 || bg.calls.Load() != 0 {
+		t.Fatal("cancel or fallback")
+	}
+}
+
+func TestDesktopCodexProjection(t *testing.T) {
+	v := codexFixture()
+	v.Invocation.RepositoryPreparationFallback = true
+	v.Invocation.AgentCLIAPIKey = "omit"
+	v.Invocation.GitUserEmail = "fixture@example.invalid"
+	v.Invocation.Agent.Prompt = "role"
+	v.Invocation.Agent.Rules = []string{"rule"}
+	v.Invocation.Executor.Args = []string{"fixture"}
+	wire, err := ProjectDesktopCodexTask(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, err := ProjectDesktopCodexTask(wire)
+	i := wire.Invocation
+	if err != nil || !reflect.DeepEqual(wire, again) || i.GitHTTPUserID != 0 || i.AgentCLIAPIKey != "" || i.RepositoryPreparationFallback || !i.DisableBrowser ||
+		i.GitUserEmail != v.Invocation.GitUserEmail || i.Agent.Prompt != "role" || !slices.Equal(i.Agent.Rules, v.Invocation.Agent.Rules) || !reflect.DeepEqual(i.Executor, v.Invocation.Executor) || i.Repositories[0].WorkBranch != "sample" {
+		t.Fatal("unexpected desktop projection", err)
+	}
+	for name, change := range map[string]func(*domain.RunnerTask){
+		"personal": func(v *domain.RunnerTask) { v.Invocation.CredentialSource = domain.RuntimeAuthPersonal },
+		"key":      func(v *domain.RunnerTask) { v.Invocation.CodexAPIKey = "fixture" },
+		"token":    func(v *domain.RunnerTask) { v.Invocation.Repository.GitToken = "fixture" },
+		"remote": func(v *domain.RunnerTask) {
+			v.Invocation.Repository.CloneURL = "https://user@example.invalid/sample.git"
+		},
+		"multiple": func(v *domain.RunnerTask) {
+			v.Invocation.Repositories = []domain.RunnerRepository{*v.Invocation.Repository, *v.Invocation.Repository}
+		},
+		"action":   func(v *domain.RunnerTask) { v.Action = domain.RunnerTaskActionWindowsSystemScript },
+		"command":  func(v *domain.RunnerTask) { v.Command = "fixture" },
+		"runner":   func(v *domain.RunnerTask) { v.RunnerID = "other" },
+		"retry":    func(v *domain.RunnerTask) { v.Attempt = 2 },
+		"provider": func(v *domain.RunnerTask) { v.Provider = domain.WindowsDesktopProvider },
+		"executor": func(v *domain.RunnerTask) { v.Invocation.Executor.Kind = "terminal" },
+		"mcp":      func(v *domain.RunnerTask) { v.Invocation.Agent.PlatformMCP = true },
+		"gate":     func(v *domain.RunnerTask) { v.Invocation.GateResultPath = "other" },
+		"path":     func(v *domain.RunnerTask) { v.Invocation.OutputFiles = append(v.Invocation.OutputFiles, "../other") },
+	} {
+		bad := codexFixture()
+		change(&bad)
+		if _, err := ProjectDesktopCodexTask(bad); err == nil {
+			t.Error("accepted", name)
+		}
+	}
+	code := 0
+	for _, out := range []*domain.RunnerTaskOutputs{nil, {Files: map[string]string{"other": "raw"}}, {FileBlobs: map[string]domain.ArtifactBlob{"gate.json": {}}}, {FreshOutputFiles: []string{"other"}}} {
+		if validDesktopCodexResult(i, CompleteRequest{Status: domain.RunnerTaskSuccess, ExitCode: &code, Outputs: out}) {
+			t.Error("accepted invalid result")
+		}
+	}
+}
+
+func TestDesktopCodexPreflight(t *testing.T) {
+	h := &testCodexHost{testBackgroundWorker: &testBackgroundWorker{ready: true}}
+	h.enabled.Store(true)
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req ClaimRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+		}
+		if requests.Add(1) == 1 {
+			if !req.Preflight || !slices.Contains(req.AvailableRuntimes, "codex") {
+				t.Error("preflight")
+			}
+			h.enabled.Store(false)
+			w.Write([]byte(`{"taskAvailable":true}`))
+			return
+		}
+		if !req.NoWait || slices.Contains(req.AvailableRuntimes, "codex") || !slices.Contains(req.AvailableRuntimes, "terminal") || req.Capacity != 1 {
+			t.Error("stale claim")
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+	d := &Daemon{cfg: Config{WindowsService: true, Direct: true, DesktopWorker: h, BackgroundWorker: &testBackgroundWorker{ready: true}, DisableAutoUpdate: true}, client: NewClient(srv.URL), runtimes: []domain.RunnerRuntime{{Provider: "terminal", Status: "online"}}}
+	if _, found, err := d.claimTaskUncoordinated(t.Context(), nil, d.claimCapacity()); err != nil || found || requests.Load() != 2 {
+		t.Fatal("claim", err)
+	}
+	d.running = 1
+	if d.claimCapacity() != 0 {
+		t.Fatal("busy")
+	}
+}
