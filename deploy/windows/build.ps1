@@ -36,8 +36,18 @@ function Get-PayloadRecord([string]$Name) {
     try {
         if ($reader.ReadUInt16() -ne 0x5a4d) { throw "Missing DOS header in $Name" }
         $reader.BaseStream.Position = 60
-        $reader.BaseStream.Position = $reader.ReadUInt32()
+        $pe = $reader.ReadUInt32()
+        $reader.BaseStream.Position = $pe
         if ($reader.ReadUInt32() -ne 0x4550 -or $reader.ReadUInt16() -ne 0x8664) { throw "Expected AMD64 PE in $Name" }
+        # Task Scheduler starts this image directly in the user's session.
+        # Only the packaged Runner needs IMAGE_SUBSYSTEM_WINDOWS_GUI.
+        if ($Name -eq 'agentflow-runner.exe') {
+            $optionalHeader = $pe + 24
+            $reader.BaseStream.Position = $optionalHeader
+            if ($reader.ReadUInt16() -ne 0x20B) { throw "Expected PE32+ in $Name" }
+            $reader.BaseStream.Position = $optionalHeader + 68
+            if ($reader.ReadUInt16() -ne 2) { throw 'Build the packaged Runner with go build -ldflags=-H=windowsgui' }
+        }
     } finally { $reader.Dispose() }
     [ordered]@{ name=$Name; bytes=$file.Length; sha256=$hash }
 }

@@ -5,10 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"os"
-	"os/exec"
-	"path/filepath"
 	"runtime"
-	"syscall"
 	"testing"
 	"time"
 	"unsafe"
@@ -124,8 +121,10 @@ if ($task.Starts -ne 1 -or $task.Stops -ne 1) { exit 44 }
 	if changed != "" {
 		script += `$argsDesktop = $env:CHANGED_TASK_ARGS` + startTask
 	}
-	cmd := exec.CommandContext(ctx, filepath.Join(system, "WindowsPowerShell", "v1.0", "powershell.exe"), "-NoProfile", "-NonInteractive", "-Command", script)
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	cmd := schedulerCommand(ctx, system, script)
+	if cmd.SysProcAttr == nil || cmd.SysProcAttr.CreationFlags != windows.CREATE_NO_WINDOW {
+		t.Fatal("scheduler command must start without a console")
+	}
 	cmd.Env = append(taskEnvironment(`C:\Synthetic & test\runner.exe`, fakeSID, codexExe, 17),
 		"EXPECTED_TASK_ARGS="+expected, "CHANGED_TASK_ARGS=desktop -desktop-user-sid "+fakeSID+" -desktop-codex-exe "+changed)
 	if out, err := cmd.CombinedOutput(); err != nil {

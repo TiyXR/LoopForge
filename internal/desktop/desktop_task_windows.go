@@ -87,6 +87,13 @@ func taskEnvironment(exe, sid, codexExe string, id uint32) []string {
 		"AF_DESKTOP_ARGS="+args, "AF_DESKTOP_SESSION="+strconv.FormatUint(uint64(id), 10))
 }
 
+func schedulerCommand(ctx context.Context, system, script string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, filepath.Join(system, "WindowsPowerShell", "v1.0", "powershell.exe"), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script)
+	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NO_WINDOW}
+	cmd.Dir = system
+	return cmd
+}
+
 func schedule(ctx context.Context, sid, codexExe string, id uint32, action string) error {
 	exe, err := os.Executable()
 	if err != nil {
@@ -98,10 +105,7 @@ func schedule(ctx context.Context, sid, codexExe string, id uint32, action strin
 	}
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	script := connectScheduler + action
-	cmd := exec.CommandContext(ctx, filepath.Join(system, "WindowsPowerShell", "v1.0", "powershell.exe"), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script)
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	cmd.Dir = system
+	cmd := schedulerCommand(ctx, system, connectScheduler+action)
 	cmd.Env = taskEnvironment(exe, sid, codexExe, id)
 	err = cmd.Run()
 	if ctx.Err() != nil {
