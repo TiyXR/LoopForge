@@ -502,3 +502,56 @@ func TestWindowsDesktopQueue(t *testing.T) {
 		t.Fatal("waited for unsupported desktop")
 	}
 }
+
+func TestWindowsDesktopCompletionWithoutFiles(t *testing.T) {
+	s := newTestRunner(t)
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := domain.Runner{ID: "win", Name: "win", OS: "windows", Status: domain.RunnerStatusOnline, RunnerVersion: domain.RunnerVersionDockerExit, Runtimes: []domain.RunnerRuntime{
+		{Provider: "terminal", Status: "online", Capabilities: []string{domain.WindowsDirectCapability}},
+		{Provider: domain.WindowsDesktopProvider, Status: "online"},
+	}}
+	must(s.PutRunner(r))
+	zero, nonzero := 0, 23
+	for _, tc := range []struct {
+		id            string
+		start, cancel bool
+		code          *int
+		final         string
+	}{
+		{"before-start", false, false, &zero, domain.RunnerTaskFailed},
+		{"after-cancel", true, true, &zero, domain.RunnerTaskCanceled},
+		{"nonzero", true, false, &nonzero, domain.RunnerTaskFailed},
+		{"no-exit", true, false, nil, domain.RunnerTaskFailed},
+		{"success", true, false, &zero, domain.RunnerTaskSuccess},
+	} {
+		must(s.PutRunnerTask(domain.RunnerTask{ID: tc.id, RunnerID: r.ID, Provider: domain.WindowsDesktopProvider}))
+		task, ok, err := s.ClaimRunnerTask(r.ID, []string{domain.WindowsDesktopProvider}, time.Now(), time.Minute)
+		must(err)
+		if !ok || task.ID != tc.id {
+			t.Fatal(tc.id)
+		}
+		if tc.start {
+			must(s.StartRunnerTask(tc.id, r.ID, time.Now()))
+		}
+		if tc.cancel {
+			must(s.CancelRunnerTask(tc.id, time.Now()))
+		}
+		err = s.CompleteRunnerTask(tc.id, r.ID, domain.RunnerTaskSuccess, tc.code, "", "", nil, nil, time.Now())
+		if tc.final != domain.RunnerTaskSuccess {
+			if err != ErrDesktopOutput {
+				t.Errorf("%s: unexpected success receipt result %v", tc.id, err)
+				continue
+			}
+			err = s.CompleteRunnerTask(tc.id, r.ID, tc.final, nil, "", "", nil, nil, time.Now())
+		}
+		must(err)
+		if v, _ := s.RunnerTask(tc.id); v.Status != tc.final {
+			t.Errorf("%s: stored %s", tc.id, v.Status)
+		}
+	}
+}

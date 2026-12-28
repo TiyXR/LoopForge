@@ -815,6 +815,9 @@ func (r *RunnersRepo) CompleteRunnerTask(id, runnerID, status string, exitCode *
 		}
 		task := runnerTaskFromRow(row)
 		if task.Provider == domain.WindowsDesktopProvider {
+			if status == domain.RunnerTaskSuccess && (task.Status != domain.RunnerTaskRunning || task.StartedAt == nil || task.DesiredState != "" || exitCode == nil || *exitCode != 0) {
+				return ErrDesktopOutput
+			}
 			if len(artifacts) != 0 {
 				return ErrDesktopOutput
 			}
@@ -823,7 +826,7 @@ func (r *RunnersRepo) CompleteRunnerTask(id, runnerID, status string, exitCode *
 					return ErrDesktopOutput
 				}
 				for rel := range outputs.FileBlobs {
-					if status != domain.RunnerTaskSuccess || exitCode == nil || *exitCode != 0 || task.StartedAt == nil || task.DesiredState != "" || task.Invocation == nil ||
+					if status != domain.RunnerTaskSuccess || task.Invocation == nil ||
 						!slices.Contains(task.Invocation.OutputFiles, rel) || !slices.Contains(outputs.FreshOutputFiles, rel) {
 						return ErrDesktopOutput
 					}
