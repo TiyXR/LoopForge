@@ -16,6 +16,40 @@ import (
 	"golang.org/x/sys/windows/svc"
 )
 
+func TestServiceDesktopInstallOrder(t *testing.T) {
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	valid := user.User.Sid.String()
+	var creates, registrations int
+	create := func() int {
+		creates++
+		return 0
+	}
+	register := func(_ context.Context, sid string) error {
+		registrations++
+		if sid != valid || creates != 1 {
+			return desktop.ErrUser
+		}
+		return nil
+	}
+	for _, sid := range []string{"S-1-5-18", "S-1-5-19", "S-1-5-20", "S-1-5-32-545"} {
+		if code := installServices(sid, create, register); code != badConfig || creates != 0 || registrations != 0 {
+			t.Errorf("%s code=%d SCM writes=%d registrations=%d", sid, code, creates, registrations)
+		}
+	}
+	if code := installServices(valid, create, register); code != 0 || creates != 1 || registrations != 1 {
+		t.Fatalf("corrected installation code=%d writes=%d registrations=%d", code, creates, registrations)
+	}
+	if code := installServices("", create, register); code != 0 || creates != 2 || registrations != 1 {
+		t.Fatal("background-only install")
+	}
+	if code := installServices(valid, func() int { return scmFailure }, register); code != scmFailure || registrations != 1 {
+		t.Fatal("scheduled after service creation failure")
+	}
+}
+
 func TestServiceDesktopConfig(t *testing.T) {
 	const sid = "S-1-5-21-1-2-3-1001"
 	args := []string{"-server", "https://example.invalid", "-state", `C:\Control dir\state.json`, "-workspace", `C:\work`, "-desktop-user-sid", sid}

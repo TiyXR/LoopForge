@@ -212,28 +212,23 @@ func serviceCommand(args []string) int {
 		return result
 	}
 	if action == "install" {
-		for _, entry := range entries {
-			if entry.handle != nil {
-				continue
+		return installServices(cfg.desktopSID, func() int {
+			for _, entry := range entries {
+				if entry.handle != nil {
+					continue
+				}
+				h, createErr := m.CreateService(entry.name, exe, mgr.Config{SidType: windows.SERVICE_SID_TYPE_UNRESTRICTED, StartType: mgr.StartAutomatic, ServiceStartName: entry.account}, entry.args...)
+				if createErr != nil {
+					return scmFailure
+				}
+				defer h.Close()
+				info, queryErr := h.Config()
+				if queryErr != nil || !entry.matches(info) {
+					return scmFailure
+				}
 			}
-			h, createErr := m.CreateService(entry.name, exe, mgr.Config{SidType: windows.SERVICE_SID_TYPE_UNRESTRICTED, StartType: mgr.StartAutomatic, ServiceStartName: entry.account}, entry.args...)
-			if createErr != nil {
-				return scmFailure
-			}
-			defer h.Close()
-			info, queryErr := h.Config()
-			if queryErr != nil || !entry.matches(info) {
-				return scmFailure
-			}
-		}
-		if cfg.desktopSID != "" {
-			code := desktopResult(desktop.Install(context.Background(), cfg.desktopSID))
-			if code == desktopUnconfirmed {
-				return scmFailure
-			}
-			return code
-		}
-		return 0
+			return 0
+		}, desktop.Install)
 	}
 	if action == "start" {
 		for _, entry := range entries {

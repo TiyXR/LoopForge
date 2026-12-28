@@ -41,6 +41,36 @@ func desktopResult(err error) int {
 	}
 }
 
+func installServices(sid string, create func() int, register func(context.Context, string) error) int {
+	// Match desktop.Install's Windows account type before persisting the SID
+	// in SCM. System identities and groups are not SidTypeUser accounts.
+	if sid != "" {
+		target, err := windows.StringToSid(sid)
+		if err != nil {
+			return badConfig
+		}
+		_, _, kind, err := target.LookupAccount("")
+		if err != nil {
+			return desktopInstallResult(err)
+		}
+		if kind != windows.SidTypeUser {
+			return badConfig
+		}
+	}
+	if code := create(); code != 0 || sid == "" {
+		return code
+	}
+	return desktopInstallResult(register(context.Background(), sid))
+}
+
+func desktopInstallResult(err error) int {
+	code := desktopResult(err)
+	if code == desktopUnconfirmed {
+		return scmFailure
+	}
+	return code
+}
+
 // Installer only. A scheduling request does not prove that the pipe is ready.
 func activateDesktop(ctx context.Context, sid string, p desktopPresence, start func(context.Context, string) (desktop.Session, error)) int {
 	if p.DesktopCode == desktopWaiting || p.DesktopCode == desktopConflict {
