@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"agentflow/internal/desktop"
+	"agentflow/internal/domain"
 	"agentflow/internal/runner"
 )
 
@@ -16,9 +17,19 @@ func desktopCLI(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 	return runDesktop(ctx, args, desktop.CheckCurrent, func(ctx context.Context) error {
-		// Until a desktop task projection exists, verify presence only.
-		return runner.RunDesktopClient(ctx, nil)
+		return runner.RunDesktopClient(ctx, desktopExecutor(args[1], desktop.CheckCurrent))
 	})
+}
+
+// A client may reconnect within one process. Recheck immediately before
+// starting the script as well as when subscribing to session changes.
+func desktopExecutor(sid string, check func(string) (desktop.Session, error)) runner.LocalExecute {
+	return func(ctx context.Context, task domain.RunnerTask, emit func(domain.RunnerTaskEvent) error) (runner.CompleteRequest, error) {
+		if _, err := check(sid); err != nil {
+			return runner.CompleteRequest{}, err
+		}
+		return runner.RunDesktopTask(ctx, task, emit)
+	}
 }
 
 func runDesktop(ctx context.Context, args []string, check func(string) (desktop.Session, error), connect func(context.Context) error) int {
