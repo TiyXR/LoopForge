@@ -9,6 +9,7 @@ function Invoke-RunnerSetup {
         [Parameter(Mandatory)][string]$ProgramData,
         [Parameter(Mandatory)][string]$DesktopUserSid,
         [switch]$SystemOperations,
+        [string]$DesktopCodexExe,
         [scriptblock]$Step = ${function:Invoke-LocalSetupStep}
     )
     $ErrorActionPreference = 'Stop'
@@ -37,6 +38,9 @@ function Invoke-RunnerSetup {
     if ($DesktopUserSid -cnotmatch '\AS-1-5-21-(?:[0-9]{1,10}-){3}[0-9]{1,10}\z') { return New-SetupResult 2 }
     try { $sid = [Security.Principal.SecurityIdentifier]::new($DesktopUserSid) } catch { return New-SetupResult 2 }
     if ($sid.Value -cne $DesktopUserSid) { return New-SetupResult 2 }
+    # Match desktop.ValidCodexExe without probing the designated user's filesystem.
+    if ($PSBoundParameters.ContainsKey('DesktopCodexExe') -and
+        $DesktopCodexExe -cnotmatch '\A[A-Za-z]:[\\/][^"\x00\r\n]*(?i:\.exe)\z') { return New-SetupResult 2 }
     # Match service install and SCM readback before URI normalization can turn
     # an alias into loopback or remove the explicit default port.
     if ($Server -cmatch '\Ahttp://127\.0\.0\.1:([1-9][0-9]{0,4})\z' -and [int]$Matches[1] -le 65535) {
@@ -69,6 +73,7 @@ function Invoke-RunnerSetup {
         '-state',(Join-Path $layout.Control 'state.json'),'-workspace',$layout.Work,'-auto-update=false')
     if ($SystemOperations) { $install += '-system-operations' }
     $install += @('-desktop-user-sid',$DesktopUserSid)
+    if ($DesktopCodexExe) { $install += @('-desktop-codex-exe',$DesktopCodexExe) }
     $commands = @{
         install=$install
         start=@('service','start')

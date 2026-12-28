@@ -66,6 +66,11 @@ foreach ($badSid in 'S-1-5-18','S-1-5-19','S-1-5-32-544','user','S-1-5-21-1-2-3-
     $invalid.DesktopUserSid = $badSid
     Assert-Case ((Invoke-RunnerSetup @invalid -Step { throw 'unexpected' }).code -eq 2) 'reject unsuitable SID'
 }
+foreach ($bad in '','codex.exe','C:codex.exe','1:\codex.exe','\\server\codex.exe',
+    'C:\codex.cmd','C:\bad" -system-operations "tool.exe',"C:\bad`ntool.exe") {
+    $result = Invoke-RunnerSetup @settings -DesktopCodexExe $bad -Step { throw 'unexpected' }
+    Assert-Case ($result.code -eq 2 -and $result.stage -eq 'configuration') 'reject malformed desktop path'
+}
 $native = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
 foreach ($exitCode in 0,2,5,9,11,12,23) {
     $rc = Invoke-RunnerCommand $native @('-NoProfile','-NonInteractive','-Command',"exit $exitCode")
@@ -151,6 +156,7 @@ Assert-Case ($failed.stage -eq 'start' -and $failed.code -eq 14) 'missing execut
     Assert-Case ((Get-RunnerBindingStatus $folder -LocalDelivery) -eq 6) 'registration outcome unknown'
 }
 
+$codex = 'C:\' + [char]0x5408 + [char]0x6210 + ' & test\Codex CLI\codex.exe'
 $order = 'elevation','inventory','owner','protectedFiles','install','permissions','binding','start','status'
 foreach ($enabled in $false,$true) {
     $seen = @{}
@@ -167,6 +173,20 @@ foreach ($enabled in $false,$true) {
     Assert-Case ($seen.start -ceq 'service|start' -and $seen.status -ceq 'service|status|-timeout|90s|-require-ready') 'bounded status'
     Assert-Case ($result.code -eq 0 -and $result.stage -eq 'status' -and
         ($result.completed -join ',') -eq ($order -join ',')) 'simulated ready only after all stages'
+}
+foreach ($enabled in $false,$true) {
+    $seen = @{}
+    $result = Invoke-RunnerSetup @settings -DesktopCodexExe $codex -SystemOperations:$enabled -Step {
+        param($name,$layout,$argv)
+        if ($argv) { $seen[$name] = $argv }
+        0
+    }
+    $install = $seen.install
+    Assert-Case ($result.code -eq 0 -and $install[-4] -ceq '-desktop-user-sid' -and
+        $install[-3] -ceq $settings.DesktopUserSid -and $install[-2] -ceq '-desktop-codex-exe' -and
+        $install[-1] -ceq $codex -and ($install -ccontains '-system-operations') -eq $enabled -and
+        ($seen.start -join ' ') -ceq 'service start' -and
+        ($seen.status -join ' ') -ceq 'service status -timeout 90s -require-ready') "single desktop path system=$enabled"
 }
 foreach ($failure in $order) {
     $calls = [Collections.Generic.List[string]]::new()
