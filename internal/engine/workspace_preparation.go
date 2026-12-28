@@ -28,6 +28,14 @@ func (e *Engine) workspaceSandboxProfile(run domain.Run) (domain.SandboxProfile,
 			return profile, runtime.SandboxResources{}, err
 		}
 	}
+	if spec.Profile.Driver == domain.SandboxDriverWindowsDirect {
+		if run.WorkflowSnapshot.SandboxSnapshot == nil {
+			return domain.SandboxProfile{}, runtime.SandboxResources{}, fmt.Errorf("direct execution requires a frozen profile")
+		}
+		if err := e.requireDirectBinding(run.WorkflowSnapshot, run.ExecutionContext, spec.Profile); err != nil {
+			return domain.SandboxProfile{}, runtime.SandboxResources{}, err
+		}
+	}
 	if err := domain.ValidateFrozenSandbox(spec.Profile); err != nil {
 		return domain.SandboxProfile{}, runtime.SandboxResources{}, err
 	}

@@ -39,6 +39,9 @@ func preparesBorrowedCheckout(inv *domain.RunnerInvocation) bool {
 }
 
 func (d *Daemon) acquireExecutionTaskSandbox(ctx context.Context, task domain.RunnerTask) (runtime.Sandbox, func(), error) {
+	if err := d.validateDirectTask(task); err != nil {
+		return nil, nil, err
+	}
 	if task.Sandbox != nil {
 		return d.acquireTaskSandbox(ctx, task)
 	}
@@ -64,11 +67,19 @@ func (d *Daemon) acquireTaskSandbox(ctx context.Context, task domain.RunnerTask)
 	if task.Sandbox == nil {
 		return nil, nil, fmt.Errorf("frozen run sandbox definition is required")
 	}
+	profile := task.Sandbox.Profile
+	if profile.Driver == domain.SandboxDriverWindowsDirect {
+		if err := d.validateDirectWorkspace(task); err != nil {
+			return nil, nil, err
+		}
+		// Only translate the checked copy at the local runtime boundary.
+		profile.Driver = domain.SandboxDriverLocal
+	}
 	ctx = runtime.WithPrivilegedSandboxSetting(ctx, d.client.privilegedSandboxSetting)
 	requirements, resources := taskSandboxSpec(task)
 	key, id, shared := runSandboxKey(task, requirements, resources)
 	if !shared || d.cfg.DisableRunSandboxReuse {
-		sandbox, err := runtime.OpenRemoteSandbox(ctx, task.ID, d.taskWorkspace(task), task.Sandbox.Profile, requirements, resources)
+		sandbox, err := runtime.OpenRemoteSandbox(ctx, task.ID, d.taskWorkspace(task), profile, requirements, resources)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -97,7 +108,7 @@ func (d *Daemon) acquireTaskSandbox(ctx context.Context, task domain.RunnerTask)
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
 	if entry.sandbox == nil {
-		sandbox, err := runtime.OpenRemoteSandbox(ctx, id, d.taskWorkspace(task), task.Sandbox.Profile, requirements, resources)
+		sandbox, err := runtime.OpenRemoteSandbox(ctx, id, d.taskWorkspace(task), profile, requirements, resources)
 		if err != nil {
 			release()
 			return nil, nil, err

@@ -38,6 +38,9 @@ func (d *Daemon) maintenanceResponse(ctx, daemonCtx context.Context, request *do
 	if request == nil {
 		return domain.RunnerWorkspaceResponse{Status: http.StatusBadRequest, Error: "缺少更新请求"}, nil
 	}
+	if d.cfg.TerminalOnly && request.Provider != "" {
+		return domain.RunnerWorkspaceResponse{Status: http.StatusForbidden, Error: "terminal-only mode disables CLI maintenance"}, nil
+	}
 	provider := request.Provider
 	key, version := runnerMaintenanceKey, runnerVersion
 	updateAvailable := true

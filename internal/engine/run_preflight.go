@@ -191,8 +191,14 @@ func (e *Engine) PreflightSOPDefinition(ctx context.Context, wf domain.WorkflowD
 	if err != nil {
 		return out, err
 	}
+	if err := e.requireDirectBinding(wf, ec, profile); err != nil {
+		return out, err
+	}
 	out.AutoSandbox = wf.AutoSelectSandbox
 	out.Sandbox = cmp.Or(profile.Name, profile.ID)
+	if profile.Driver == domain.SandboxDriverWindowsDirect {
+		out.Sandbox = lang.Text("Windows 本机直接运行（无沙箱隔离）", "Windows direct execution (no sandbox isolation)")
+	}
 	if profile.ID == repo.GenericDockerSandboxID {
 		out.Sandbox = lang.Message(out.Sandbox)
 	}
@@ -217,7 +223,7 @@ func (e *Engine) PreflightSOPDefinition(ctx context.Context, wf domain.WorkflowD
 		if !found || runner.Status != domain.RunnerStatusOnline {
 			return out, errors.New(lang.Text("所选执行机器当前离线，请上线后重试或切换执行机器", "The selected runner is offline. Start it before retrying or select another runner."))
 		}
-		if profile.Driver != domain.SandboxDriverDocker && !runner.SupportsNativeSandbox(profile.Driver) {
+		if profile.Driver != domain.SandboxDriverWindowsDirect && profile.Driver != domain.SandboxDriverDocker && !runner.SupportsNativeSandbox(profile.Driver) {
 			return out, fmt.Errorf(lang.Text("所选执行机器不支持沙箱「%s」", "The selected runner does not support sandbox %q."), out.Sandbox)
 		}
 	} else {

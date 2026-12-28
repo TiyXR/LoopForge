@@ -209,11 +209,14 @@ func (e *Engine) startWorkflowDefinitionSeeded(ctx context.Context, wf domain.Wo
 	if err != nil {
 		return domain.Run{}, err
 	}
+	if err := e.requireDirectBinding(wf, executionContext, profile); err != nil {
+		return domain.Run{}, err
+	}
 	sandbox, err := resolveSandbox(profile)
 	if err != nil {
 		return domain.Run{}, err
 	}
-	if executionContext.WorkflowRunnerPinned && profile.Driver != domain.SandboxDriverDocker {
+	if executionContext.WorkflowRunnerPinned && profile.Driver != domain.SandboxDriverWindowsDirect && profile.Driver != domain.SandboxDriverDocker {
 		runner, _ := e.repo.Runner(executionContext.ExecutionRunnerID)
 		if !runner.SupportsNativeSandbox(profile.Driver) {
 			return domain.Run{}, apperr.Newf(apperr.Conflict, "绑定的执行机器不支持沙箱「%s」", profile.ID)

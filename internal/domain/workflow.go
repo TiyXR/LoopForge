@@ -65,9 +65,10 @@ type WorkflowNode struct {
 	// SOPWorkflowID is the referenced workflow when Type is "sop".
 	SOPWorkflowID string `json:"sopWorkflowId,omitempty"`
 	// RunOnWorkspaceRebuild replays this script when restoring an already-used environment.
-	RunOnWorkspaceRebuild bool   `json:"runOnWorkspaceRebuild,omitempty"`
-	ScriptLanguage        string `json:"scriptLanguage,omitempty"` // shell, python
-	Script                string `json:"script,omitempty"`
+	RunOnWorkspaceRebuild bool     `json:"runOnWorkspaceRebuild,omitempty"`
+	ScriptLanguage        string   `json:"scriptLanguage,omitempty"` // shell, python; Windows direct also supports powershell, pwsh and cmd
+	ScriptArgs            []string `json:"scriptArgs,omitempty"`
+	Script                string   `json:"script,omitempty"`
 	// CredentialEnv requests platform-managed credentials as environment
 	// variables for script and verification commands.
 	CredentialEnv   map[string]string  `json:"credentialEnv,omitempty"`
@@ -209,6 +210,8 @@ type WorkflowDefinition struct {
 	Tags              []string              `json:"tags,omitempty"`
 	Description       string                `json:"description"`
 	SandboxProfileID  string                `json:"sandboxProfileId"`
+	// Explicit workflow opt-in survives profile edits and ID reuse.
+	DirectRunnerID string `json:"directRunnerId,omitempty"`
 	// AutoSelectSandbox resolves a sandbox for each new run in its target project.
 	AutoSelectSandbox bool `json:"autoSelectSandbox,omitempty"`
 	// BrowserVerification opts LOOP agents into preparing the built-in browser.

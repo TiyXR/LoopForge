@@ -194,13 +194,12 @@ func builtinRuntimes() []domain.RunnerRuntime {
 			Capabilities: []string{"non_interactive"},
 			Status:       domain.RuntimeStatusOnline,
 		},
-		{
-			Provider:     terminalProviderKind,
-			BinaryPath:   "(builtin)",
-			Capabilities: []string{"terminal"},
-			Status:       domain.RuntimeStatusOnline,
-		},
+		terminalRuntime(),
 	}
+}
+
+func terminalRuntime() domain.RunnerRuntime {
+	return domain.RunnerRuntime{Provider: terminalProviderKind, BinaryPath: "(builtin)", Capabilities: []string{"terminal"}, Status: domain.RuntimeStatusOnline}
 }
 
 func probeVersion(ctx context.Context, path string, flags []string, environments ...map[string]string) string {

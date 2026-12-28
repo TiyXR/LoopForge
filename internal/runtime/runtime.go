@@ -117,6 +117,8 @@ type CommandSpec struct {
 	// The cwd is mounted at the same absolute path in host and Docker modes.
 	WorkingDir      string
 	OwnProcessGroup bool
+	// A fresh console keeps Windows script encoding changes local even in a service.
+	WindowsNewConsole bool
 	// Only ExecRunnerCommand requests an in-container exit acknowledgement.
 	runnerDockerExit *string
 	// NetworkIsolated runs this single command in an ephemeral `--network none`

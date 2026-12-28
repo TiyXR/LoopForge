@@ -1107,11 +1107,13 @@ func (h *runnersHandlers) runnerTaskClaim(c *gin.Context) {
 				err = errors.New(domain.RunnerPrivilegedSandboxUpgradeMessage)
 			case profile.HasCPUMemoryLimits() && !input.SupportsDockerSandboxLimits:
 				err = errors.New(domain.RunnerDockerSandboxLimitsUpgradeMessage)
+			case profile.Driver == domain.SandboxDriverWindowsDirect:
+				err = h.engine.ValidateDirectClaim(task, runner.ID)
 			case task.RunID != "" && task.Action == "":
 				err = domain.ValidateFrozenSandbox(profile)
-				if err == nil {
-					task.ProjectCredentialEnv, err = h.runnerTaskProjectCredentialEnv(c.Request.Context(), task, runner)
-				}
+			}
+			if err == nil && task.RunID != "" && task.Action == "" {
+				task.ProjectCredentialEnv, err = h.runnerTaskProjectCredentialEnv(c.Request.Context(), task, runner)
 			}
 			if err != nil {
 				// Finish the task before sending an unusable sandbox to the runner.

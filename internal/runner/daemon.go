@@ -70,6 +70,8 @@ type Daemon struct {
 }
 
 type Config struct {
+	Direct         bool
+	TerminalOnly   bool
 	ServerURL      string
 	BootstrapToken string
 	StatePath      string
@@ -112,6 +114,9 @@ func DefaultStatePath() (string, error) {
 }
 
 func New(cfg Config) (*Daemon, error) {
+	if err := cfg.ValidateMode(); err != nil {
+		return nil, err
+	}
 	cfg.ManagedCLIRoot = strings.TrimSpace(cfg.ManagedCLIRoot)
 	cfg.ServerURL = trimTrailingSlash(cfg.ServerURL)
 	if cfg.ServerURL == "" {
@@ -408,7 +413,9 @@ func (d *Daemon) reregister(ctx context.Context) error {
 
 func (d *Daemon) refreshRuntimes(ctx context.Context) {
 	var runtimes []domain.RunnerRuntime
-	if d.cfg.ManagedCLIRoot == "" {
+	if d.cfg.TerminalOnly {
+		runtimes = []domain.RunnerRuntime{terminalRuntime()}
+	} else if d.cfg.ManagedCLIRoot == "" {
 		runtimes = DetectRuntimes(ctx, d.cfg.ExtraBinaries)
 	} else {
 		var err error
@@ -416,6 +423,13 @@ func (d *Daemon) refreshRuntimes(ctx context.Context) {
 		if err != nil {
 			log.Printf("managed CLI discovery: %v", err)
 			return
+		}
+	}
+	if d.cfg.Direct && goruntime.GOOS == "windows" {
+		for i := range runtimes {
+			if runtimes[i].Provider == terminalProviderKind {
+				runtimes[i].Capabilities = append(runtimes[i].Capabilities, domain.WindowsDirectCapability)
+			}
 		}
 	}
 	d.mu.Lock()
@@ -706,8 +720,8 @@ func (d *Daemon) executeTask(ctx context.Context, task domain.RunnerTask) {
 	var result execResult
 	var artifacts map[string]string
 	managed := d.managedTaskState(task.ID)
-	var workspaceErr error
-	if task.RunID != "" && task.Action == "" {
+	workspaceErr := d.validateDirectTask(task)
+	if workspaceErr == nil && task.RunID != "" && task.Action == "" {
 		workspaceErr = d.bindWorkspace(relativeWorkspaceOwner(task.Workspace), true)
 	}
 	switch {
@@ -964,6 +978,14 @@ func (d *Daemon) executeTerminal(ctx context.Context, task domain.RunnerTask) ex
 		}
 	}
 	command := runtime.CommandSpec{Argv: []string{"sh", "-lc", task.Command}, Provider: "script"}
+	if runnerTaskSandboxDriver(task) == domain.SandboxDriverWindowsDirect {
+		var cleanup func()
+		command, cleanup, err = directScript(task, workspace)
+		if err != nil {
+			return execResult{status: domain.RunnerTaskFailed, exitCode: -1, errMsg: err.Error()}
+		}
+		defer cleanup()
+	}
 	if task.Invocation != nil {
 		servers := task.Invocation.MCPCallServers
 		if len(servers) == 0 {

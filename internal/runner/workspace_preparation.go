@@ -33,7 +33,21 @@ func (d *Daemon) workspaceSandboxTask(root string, request domain.RunnerWorkspac
 	if err != nil {
 		return domain.RunnerTask{}, err
 	}
-	return domain.RunnerTask{ID: "workspace-" + request.RunID, RunID: request.RunID, Provider: "terminal", Workspace: filepath.ToSlash(relative), Sandbox: request.Sandbox}, nil
+	task := domain.RunnerTask{ID: "workspace-" + request.RunID, RunID: request.RunID, Provider: "terminal", Workspace: filepath.ToSlash(relative), Sandbox: request.Sandbox}
+	if request.Sandbox.Profile.Driver == domain.SandboxDriverWindowsDirect {
+		p := request.Sandbox.Profile
+		if request.Operation != domain.RunnerWorkspaceOperationPrepare || request.WorkspaceRunID != request.RunID ||
+			request.Workflow.SandboxProfileID != p.ID || request.Workflow.ProjectID != p.ProjectID ||
+			(d.cfg.TerminalOnly && (len(request.Repositories) > 0 || len(invocationRepositories(request.PreparationInvocation)) > 0)) {
+			return domain.RunnerTask{}, fmt.Errorf("unsupported Windows direct workspace request")
+		}
+		task.RunnerID = d.runnerID()
+		task.Invocation = request.PreparationInvocation
+		if err := d.validateDirectWorkspace(task); err != nil {
+			return domain.RunnerTask{}, err
+		}
+	}
+	return task, nil
 }
 
 func onceRelease(callbacks ...func()) func() {

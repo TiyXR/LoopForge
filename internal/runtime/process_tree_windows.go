@@ -4,6 +4,9 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"syscall"
+
+	"golang.org/x/sys/windows"
 
 	"agentflow/internal/processgroup"
 )
@@ -26,7 +29,11 @@ func prepareCommandProcess(cmd *exec.Cmd) {
 }
 
 // Every Windows command gets a Job regardless of OwnProcessGroup.
-func configureOwnedProcessGroup(cmd *exec.Cmd) {}
+func configureOwnedProcessGroup(cmd *exec.Cmd, newConsole bool) {
+	if newConsole {
+		cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NEW_CONSOLE}
+	}
+}
 
 func startCommandProcess(cmd *exec.Cmd) (func(), error) {
 	return processgroup.Start(cmd)

@@ -590,6 +590,15 @@ func (r *CatalogRepo) PutSandbox(v domain.SandboxProfile) error {
 	if strings.TrimSpace(v.Driver) == domain.SandboxDriverLocal {
 		return errors.New("local 沙箱已移除，请改用 native 沙箱")
 	}
+	if strings.TrimSpace(v.Driver) == domain.SandboxDriverWindowsDirect {
+		// Check the raw request before normalization drops Docker-only fields.
+		if err := domain.ValidateSandboxAssets(v); err != nil {
+			return err
+		}
+		if existing, ok := r.Sandbox(v.ID); ok && existing.Driver != domain.SandboxDriverWindowsDirect {
+			return fmt.Errorf("cannot convert an isolated profile to Windows direct execution in place")
+		}
+	}
 	stored := normalizeSandboxProfile(v)
 	if err := domain.ValidateSandboxAssets(stored); err != nil {
 		return err
@@ -764,8 +773,10 @@ func (r *CatalogRepo) putWorkflow(v domain.WorkflowDefinition, publishing bool) 
 			return err
 		}
 	}
+	var selected domain.SandboxProfile
 	if !v.AutoSelectSandbox {
-		if _, ok := r.Sandbox(v.SandboxProfileID); !ok {
+		var found bool
+		if selected, found = r.Sandbox(v.SandboxProfileID); !found {
 			return fmt.Errorf("sandbox profile %q not found", v.SandboxProfileID)
 		}
 	}
@@ -789,6 +800,9 @@ func (r *CatalogRepo) putWorkflow(v domain.WorkflowDefinition, publishing bool) 
 		if v.Revision != old.Revision {
 			return fmt.Errorf("workflow revision conflict: current revision is %d", old.Revision)
 		}
+	}
+	if err := v.ValidateDirectSelection(selected); err != nil {
+		return err
 	}
 	if v.Shared && !v.Generic {
 		roles, err := r.privateWorkflowAgents(v)
