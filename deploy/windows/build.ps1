@@ -15,7 +15,7 @@ $Payload = (Get-Item -LiteralPath $Payload).FullName
 $MakeNSIS = (Get-Item -LiteralPath $MakeNSIS).FullName
 $output = Join-Path (Get-Item -LiteralPath $OutputDirectory).FullName 'TiyLoop-Runner-Setup.exe'
 if (Test-Path -LiteralPath $output) { throw 'Output already exists' }
-$receipt = Get-Content -LiteralPath (Join-Path $Payload 'manifest.txt')
+$receipt = @(Get-Content -LiteralPath (Join-Path $Payload 'manifest.txt'))
 if ($receipt[0] -cne $Revision) { throw 'Source revision mismatch' }
 
 function Get-PayloadRecord([string]$Name) {
