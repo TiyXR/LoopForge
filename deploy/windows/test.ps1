@@ -132,9 +132,10 @@ Assert-Case ($failed.stage -eq 'start' -and $failed.code -eq 14) 'missing execut
         "$data|/grant:r|*$($worker.Value):(X)"
         "$data|/grant:r|*$($settings.DesktopUserSid):(X)"
         "$data|/grant|*$($settings.DesktopUserSid):(RA)"
+        "$data|/grant|*$($worker.Value):(RA)"
     )
-    Assert-Case (($dataAccess -join "`n") -ceq ($expectedDataAccess -join "`n")) 'data root adds only desktop read attributes'
-    Assert-Case ($grants.Count -eq 25 -and $grants.Contains("$bin|/verify|/T") -and
+    Assert-Case (($dataAccess -join "`n") -ceq ($expectedDataAccess -join "`n")) 'data root adds only desktop and worker SID read attributes'
+    Assert-Case ($grants.Count -eq 26 -and $grants.Contains("$bin|/verify|/T") -and
         $grants.Contains("$data|/verify|/T")) 'only specified rights and verification'
 }
 

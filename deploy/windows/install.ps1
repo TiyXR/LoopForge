@@ -162,6 +162,8 @@ function Grant-RunnerAccess($Layout, $ControlSid, $WorkerSid) {
     }
     # Git checks the data root's attributes when resolving absolute ref paths.
     Invoke-RunnerAcl $Layout.Data /grant ('*' + $Layout.DesktopUserSid.Value + ':(RA)')
+    # PowerShell checks the data root's attributes when resolving the worker's workspace.
+    Invoke-RunnerAcl $Layout.Data /grant ('*' + $WorkerSid.Value + ':(RA)')
     Invoke-RunnerAcl $Layout.Control /grant:r ('*' + $ControlSid.Value + ':(OI)(CI)M')
     Invoke-RunnerAcl $Layout.Bin /verify /T
     Invoke-RunnerAcl $Layout.Data /verify /T
