@@ -28,12 +28,16 @@ This build does not adapt Codex configuration materialization for users without 
 
 [Build](../deploy/windows/build.ps1) with PowerShell 7 and [NSIS 3.13](https://nsis.sourceforge.io/Download) Unicode, zlib, no plugins. A native service pair needs a machine-wide installer. [Upstream #875](https://github.com/Tencent/LoopForge/pull/875) is a lifecycle reference only. Use a trusted build directory with both x64 executables and manifest.txt (first line full revision, one line per executable with filename, byte count and SHA-256 separated by spaces). The four-part version labels the package. The receipt pairs the files and cannot establish their provenance independently.
 
-在 Fork 根目录调用以下脚本。传入同次构建的可信清单和双件，单独指定四段包版本、完整 Fork 源提交、编译器及已有空输出目录。输出为单个 TiyLoop-Runner-Setup.exe，标准输出含摘要。离线自测改用 [test.ps1](../deploy/windows/test.ps1)，省略 -Version，使用合成版本 0.1.0.0，并在输出目录保留小型反例。安装包附带 Fork、[NSIS 与 zlib](https://nsis.sourceforge.io/License)、go-winio v0.6.2 MIT 和 x/sys v0.50.0 BSD 声明。合入服务后将本地 go-winio 声明改为复用服务源文件。
+在 Fork 根目录调用以下脚本。传入同次构建的可信清单和双件，单独指定四段包版本、完整 Fork 源提交、编译器及已有空输出目录。输出为单个 TiyLoop-Runner-Setup.exe，标准输出含摘要。离线自测改用 [test.ps1](../deploy/windows/test.ps1)，省略 -Version，使用合成版本 0.1.0.0，并在输出目录保留小型反例。安装包附带 Fork、[NSIS 与 zlib](https://nsis.sourceforge.io/License)、go-winio v0.6.2 MIT 和 x/sys v0.50.0 BSD 声明。直接复用[服务侧许可](../cmd/agentflow-runner/service_go_winio_LICENSE.txt)。
 
 ```powershell
 ./deploy/windows/build.ps1 -Payload $directory -Revision $commit -Version $version -MakeNSIS $compiler -OutputDirectory $out
 ```
 
-**Compile check only.** [Setup](../deploy/windows/setup.nsi) requests admin once and aborts before extraction, including silent mode. [Service sequencing](../deploy/windows/install.ps1) is exercised through simulated steps only. Codes 2–7 retain service meanings. Code 8 means integration incomplete, 9 means indeterminate step failure. No successful installation path is enabled.
+**Installation disabled.** [NSIS](../deploy/windows/setup.nsi) stops before extraction. The [Windows PowerShell entry](../deploy/windows/entry.ps1) independently refuses this build. Enable only after the paired service implements desktop installation via `-desktop-user-sid` and bounded readiness via `-require-ready`. Exit codes 2–12 belong to the Runner. Setup reports 13 for a missing contract and 14 for an unknown outcome. Only explicit completion after required readiness can succeed.
 
-**仅供编译验证。** 未获系统授权时由外层记录。获授权后仍在解包前拒绝安装。接线时先核目录、服务和任务冲突及执行契约，再以管理员和 SYSTEM 专用新目录投放，登记双服务后核查服务 SID 对 Control、Work 的分离权限和相互查询权限。原站在首启前受保护投放 bind.once，安装器不读取。还需接入指定普通用户、桌面任务和有界就绪判断。系统操作默认关闭。心跳成功仍需验证 Worker、执行能力、系统开关和桌面会话。部分失败保留阶段，登记未知先回查，不自动重投。
+**当前禁止安装。** 未获授权由外层记录。授权后仍在解包前停止。以下是[安装流程](../deploy/windows/install.ps1)的接线边界，尚未实装验证。
+
+1. x64 Windows PowerShell 5.1 询问 HTTPS 站点和已启用的本地普通用户，排除直接管理员成员。仅输入大写 YES 开启系统操作。用户会话和实际普通令牌由 Desktop 核验。
+2. 全新安装要求 Program Files 和 ProgramData 下均无 TiyLoop 目录，双服务和桌面任务无重名。使用 [Directory.CreateDirectory](https://learn.microsoft.com/en-us/dotnet/api/system.io.directory.createdirectory?view=netframework-4.8.1) 创建管理员和 SYSTEM 专用目录，登记服务后用 [icacls](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/icacls) 按 SID 分配程序读取执行、控制端 Control 修改和 Worker 的 Work 修改权限。/verify 只检查 ACL 结构，跨账户访问和 SCM 相互查询需另验。
+3. 原站需在 90 秒内把 bind.once 安全投放到 Control，安装器只检查文件元数据。服务启动后只调用一次 `service status -timeout 90s -require-ready`。9 表示等待登录或解锁。失败显示阶段，不自动重试、重绑或重装。开放前核查临时解包保护、脚本执行策略、现场投放时序和真实会话。
