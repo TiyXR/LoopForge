@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -148,5 +149,89 @@ func TestWindowsDirectBackground(t *testing.T) {
 	worker.ready = false
 	if len(d.currentRuntimes()) != 0 || d.claimCapacity() != 0 || worker.calls.Load() != 7 {
 		t.Fatal("stale readiness or duplicate execution")
+	}
+}
+
+func TestSystemScriptBoundaries(t *testing.T) {
+	w := &testBackgroundWorker{ready: true}
+	d := &Daemon{cfg: Config{WindowsService: true, Direct: true, TerminalOnly: true, SystemOperations: true, BackgroundWorker: w, DefaultWorkspaceRoot: t.TempDir()}, state: daemonState{RunnerID: "target"}}
+	var started atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/start") {
+			started.Add(1)
+			d.mu.Lock()
+			d.runtimes = nil
+			d.mu.Unlock()
+		}
+		fmt.Fprint(out, "{}")
+	}))
+	defer srv.Close()
+	d.client = NewClient(srv.URL)
+	d.refreshRuntimes(t.Context())
+	if !d.systemReady() {
+		t.Fatal("missing system runtime")
+	}
+	task := domain.RunnerTask{ID: "task", RunID: "run", NodeID: "node", Attempt: 1, Provider: "terminal", Workspace: filepath.Join(t.TempDir(), "runs", "run", "workspace"), RunnerID: "target",
+		Sandbox:    &domain.RunnerSandboxSpec{Profile: domain.SandboxProfile{ID: "windows-direct-p-target", ProjectID: "p", DirectRunnerID: "target", Driver: domain.SandboxDriverWindowsDirect}},
+		Invocation: &domain.RunnerInvocation{RunID: "run", NodeID: "node", DirectScriptLanguage: "powershell"}}
+	task.Action = domain.RunnerTaskActionWindowsSystemScript
+	task.MaxAttempts = 1
+	task.LeaseOwner = "target"
+	task.Command = "Write-Output 'not expected'"
+	if _, err := ProjectBackgroundTask(task); err == nil {
+		t.Fatal("worker projection accepted system")
+	}
+	for _, desktop := range []bool{false, true} {
+		if _, err := localTask(task, desktop); err == nil {
+			t.Fatal("system task accepted by local pipe")
+		}
+	}
+	if r, err := RunBackgroundScript(t.Context(), task, nil); err != nil || r.Status != "failed" || r.ExitCode != nil {
+		t.Fatal("worker ran system script")
+	}
+	task.Workspace = "runs/run/workspace"
+	reject := func(t *testing.T, v domain.RunnerTask) {
+		t.Helper()
+		got := d.dispatchBackground(t.Context(), v)
+		if got.Status != "failed" || got.ExitCode != nil || w.calls.Load() != 0 || started.Load() != 0 {
+			t.Fatalf("unexpected execution: %+v", got)
+		}
+	}
+	for name, change := range map[string]func(*domain.RunnerTask){
+		"wrong-machine":    func(v *domain.RunnerTask) { v.RunnerID = "other" },
+		"wrong-lease":      func(v *domain.RunnerTask) { v.LeaseOwner = "other" },
+		"retry":            func(v *domain.RunnerTask) { v.MaxAttempts = 2 },
+		"repeat":           func(v *domain.RunnerTask) { v.Attempt = 2 },
+		"workspace":        func(v *domain.RunnerTask) { v.Workspace = "runs/other/workspace" },
+		"stale-invocation": func(v *domain.RunnerTask) { v.Invocation.NodeID = "different" },
+		"credentials":      func(v *domain.RunnerTask) { v.ProjectCredentialIDs = []string{"fixture"} },
+		"AI":               func(v *domain.RunnerTask) { v.Provider = "codex" },
+		"desktop":          func(v *domain.RunnerTask) { v.Provider = "windows-desktop" },
+		"unknown":          func(v *domain.RunnerTask) { v.Action = "other" },
+	} {
+		t.Run(name, func(t *testing.T) { v := task; inv := *task.Invocation; v.Invocation = &inv; change(&v); reject(t, v) })
+	}
+	w.ready = false
+	reject(t, task)
+	ordinary := task
+	ordinary.Action = ""
+	reject(t, ordinary)
+	w.ready = true
+	d.cfg.SystemOperations = false
+	reject(t, task)
+	d.refreshRuntimes(t.Context())
+	d.cfg.SystemOperations = true
+	reject(t, task) // switch alone without current advertised capability
+	d.cfg.WindowsService = false
+	d.refreshRuntimes(t.Context())
+	if d.systemReady() {
+		t.Fatal("foreground offered system")
+	}
+	reject(t, task)
+	d.cfg.WindowsService = true
+	d.refreshRuntimes(t.Context())
+	got := d.dispatchBackground(t.Context(), task)
+	if started.Load() != 1 || got.Status != "failed" || got.ExitCode != nil || w.calls.Load() != 0 || !strings.Contains(got.Error, "capability unavailable") {
+		t.Fatalf("capability withdrawn at start: %+v", got)
 	}
 }

@@ -30,9 +30,13 @@ func (d *Daemon) backgroundReady() bool {
 // marshal the original claim: it can include repository credentials even for
 // workflows without a checkout.
 func ProjectBackgroundTask(t domain.RunnerTask) (domain.RunnerTask, error) {
+	return projectServiceScript(t, "")
+}
+
+func projectServiceScript(t domain.RunnerTask, action string) (domain.RunnerTask, error) {
 	inv := t.Invocation
 	if goruntime.GOOS != "windows" || t.ID == "" || t.Attempt < 1 || !validWorkspaceOwner(t.RunID) || t.NodeID == "" ||
-		t.Action != "" || t.DesiredState != "" || t.Provider != terminalProviderKind || strings.TrimSpace(t.Command) == "" || t.Prompt != "" ||
+		t.Action != action || t.DesiredState != "" || t.Provider != terminalProviderKind || strings.TrimSpace(t.Command) == "" || t.Prompt != "" ||
 		t.Sandbox == nil || t.Sandbox.Dockerfile != nil || inv == nil || inv.RunID != t.RunID || inv.NodeID != t.NodeID ||
 		!filepath.IsAbs(t.Workspace) || filepath.Clean(t.Workspace) != t.Workspace || filepath.Base(t.Workspace) != "workspace" ||
 		filepath.Base(filepath.Dir(t.Workspace)) != t.RunID || filepath.Base(filepath.Dir(filepath.Dir(t.Workspace))) != "runs" {
@@ -56,7 +60,7 @@ func ProjectBackgroundTask(t domain.RunnerTask) (domain.RunnerTask, error) {
 		return domain.RunnerTask{}, errors.New("background worker supports standalone scripts only")
 	}
 	return domain.RunnerTask{
-		ID: t.ID, Attempt: t.Attempt, RunnerID: t.RunnerID, RunID: t.RunID, NodeID: t.NodeID,
+		ID: t.ID, Attempt: t.Attempt, RunnerID: t.RunnerID, RunID: t.RunID, NodeID: t.NodeID, Action: action,
 		Workspace: t.Workspace, Provider: t.Provider, Command: t.Command, Args: slices.Clone(t.Args),
 		Sandbox:    &domain.RunnerSandboxSpec{Profile: domain.SandboxProfile{ID: p.ID, Driver: p.Driver, ProjectID: p.ProjectID, DirectRunnerID: p.DirectRunnerID, Environment: maps.Clone(p.Environment)}},
 		Invocation: &domain.RunnerInvocation{RunID: t.RunID, NodeID: t.NodeID, DirectScriptLanguage: inv.DirectScriptLanguage, DirectWorkBranches: inv.DirectWorkBranches},
@@ -74,6 +78,10 @@ func RunBackgroundScript(ctx context.Context, task domain.RunnerTask, emit func(
 	if err != nil {
 		return backgroundFailure(err.Error()), nil
 	}
+	return executeProjectedScript(ctx, t, emit)
+}
+
+func executeProjectedScript(ctx context.Context, t domain.RunnerTask, emit func(domain.RunnerTaskEvent) error) (CompleteRequest, error) {
 	if ctx.Err() != nil {
 		return CompleteRequest{Status: domain.RunnerTaskCanceled}, nil
 	}
@@ -119,15 +127,33 @@ func RunBackgroundScript(ctx context.Context, task domain.RunnerTask, emit func(
 	return result, nil
 }
 
+// The engine checks the action against the frozen node at claim time.
+// Recheck this service instance and its current terminal before execution.
+func (d *Daemon) systemReady() bool {
+	if !d.cfg.WindowsService || !d.cfg.Direct || !d.cfg.SystemOperations {
+		return false
+	}
+	r := domain.Runner{OS: goruntime.GOOS, Status: domain.RunnerStatusOnline, RunnerVersion: Version(), Runtimes: d.currentRuntimes()}
+	return r.SupportsWindowsSystem()
+}
+
 func (d *Daemon) dispatchBackground(ctx context.Context, t domain.RunnerTask) CompleteRequest {
-	if t.Sandbox == nil || t.Sandbox.Profile.Driver != domain.SandboxDriverWindowsDirect || d.validateDirectTask(t) != nil {
+	if t.Sandbox == nil || t.Sandbox.Profile.Driver != domain.SandboxDriverWindowsDirect {
+		return backgroundFailure("invalid Windows service task")
+	}
+	system := t.Action == domain.RunnerTaskActionWindowsSystemScript
+	if system {
+		if !d.systemReady() || t.LeaseOwner != d.runnerID() || t.Attempt != 1 || t.MaxAttempts != 1 || d.validateDirectWorkspace(t) != nil {
+			return backgroundFailure("Windows system script unavailable or binding mismatch")
+		}
+	} else if d.validateDirectTask(t) != nil {
 		return backgroundFailure("invalid Windows service task")
 	}
 	if t.Action == domain.RunnerTaskActionCleanupRun && t.Command == "" && t.Invocation == nil {
 		result := d.executeRunCleanup(ctx, t)
 		return CompleteRequest{Status: result.status, Result: result.result, Error: result.errMsg}
 	}
-	if t.Action != "" {
+	if !system && t.Action != "" {
 		return backgroundFailure("unsupported service action")
 	}
 	if !d.backgroundReady() {
@@ -141,7 +167,12 @@ func (d *Daemon) dispatchBackground(ctx context.Context, t domain.RunnerTask) Co
 	if err != nil {
 		return backgroundFailure(err.Error())
 	}
-	input, err := ProjectBackgroundTask(t)
+	var input domain.RunnerTask
+	if system {
+		input, err = projectServiceScript(t, domain.RunnerTaskActionWindowsSystemScript)
+	} else {
+		input, err = ProjectBackgroundTask(t)
+	}
 	if err != nil {
 		return backgroundFailure(err.Error())
 	}
@@ -171,7 +202,17 @@ func (d *Daemon) dispatchBackground(ctx context.Context, t domain.RunnerTask) Co
 	}
 	done := make(chan CompleteRequest, 1)
 	go func() {
-		result, err := d.cfg.BackgroundWorker.Execute(work, input, func(ev domain.RunnerTaskEvent) error {
+		execute := d.cfg.BackgroundWorker.Execute
+		if system {
+			// StartTask involved a round trip. A withdrawn capability
+			// must fail here, never redirect this action to the worker.
+			if !d.systemReady() {
+				done <- backgroundFailure("Windows system capability unavailable")
+				return
+			}
+			execute = executeProjectedScript
+		}
+		result, err := execute(work, input, func(ev domain.RunnerTaskEvent) error {
 			if ev.Type != "stdout" && ev.Type != "stderr" {
 				return errors.New("invalid background event")
 			}

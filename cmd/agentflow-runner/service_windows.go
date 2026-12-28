@@ -36,7 +36,6 @@ const (
 
 type serviceConfig struct {
 	runner.Config
-	systemOperations bool
 }
 
 func parseService(args []string) (serviceConfig, bool) {
@@ -46,7 +45,7 @@ func parseService(args []string) (serviceConfig, bool) {
 	fs.StringVar(&cfg.ServerURL, "server", "", "site root")
 	fs.StringVar(&cfg.StatePath, "state", "", "machine state.json")
 	fs.StringVar(&cfg.DefaultWorkspaceRoot, "workspace", "", "workspace")
-	fs.BoolVar(&cfg.systemOperations, "system-operations", false, "allow explicitly selected system operations")
+	fs.BoolVar(&cfg.SystemOperations, "system-operations", false, "allow explicitly selected system operations")
 	update := fs.Bool("auto-update", false, "unsupported by service")
 	if fs.Parse(args) != nil || fs.NArg() != 0 || *update {
 		return serviceConfig{}, false
@@ -65,7 +64,7 @@ func parseService(args []string) (serviceConfig, bool) {
 
 func serviceArgs(c serviceConfig) []string {
 	args := []string{"service", "run", "-server", c.ServerURL, "-state", c.StatePath, "-workspace", c.DefaultWorkspaceRoot, "-auto-update=false"}
-	if c.systemOperations {
+	if c.SystemOperations {
 		args = append(args, "-system-operations")
 	}
 	return args
@@ -399,7 +398,7 @@ func serve(ctx context.Context, cfg serviceConfig) error {
 	if err != nil {
 		return err
 	}
-	p := presence{PID: pid, Started: started, SystemOperations: cfg.systemOperations}
+	p := presence{PID: pid, Started: started, SystemOperations: cfg.SystemOperations}
 	cfg.BackgroundWorker = worker
 	changes := make(chan struct{}, 1)
 	cfg.ServiceChanges = changes
