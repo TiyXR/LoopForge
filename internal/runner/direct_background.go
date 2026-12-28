@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"os"
 	"path/filepath"
 	goruntime "runtime"
 	"slices"
@@ -142,7 +143,13 @@ func (d *Daemon) dispatchBackground(ctx context.Context, t domain.RunnerTask) Co
 		return backgroundFailure("invalid Windows service task")
 	}
 	system := t.Action == domain.RunnerTaskActionWindowsSystemScript
-	if system {
+	desktop := t.Provider == domain.WindowsDesktopProvider
+	if desktop {
+		if !d.cfg.WindowsService || d.cfg.DesktopWorker == nil || !d.cfg.DesktopWorker.Ready() || t.Action != "" ||
+			t.LeaseOwner != d.runnerID() || t.Attempt != 1 || t.MaxAttempts != 1 || d.validateDirectWorkspace(t) != nil {
+			return backgroundFailure("Windows desktop unavailable or binding mismatch")
+		}
+	} else if system {
 		if !d.systemReady() || t.LeaseOwner != d.runnerID() || t.Attempt != 1 || t.MaxAttempts != 1 || d.validateDirectWorkspace(t) != nil {
 			return backgroundFailure("Windows system script unavailable or binding mismatch")
 		}
@@ -168,7 +175,13 @@ func (d *Daemon) dispatchBackground(ctx context.Context, t domain.RunnerTask) Co
 		return backgroundFailure(err.Error())
 	}
 	var input domain.RunnerTask
-	if system {
+	var baseline runtime.ArtifactOutputBaseline
+	if desktop {
+		input, err = ProjectDesktopTask(t)
+		if err == nil {
+			baseline, err = desktopOutputBaseline(t)
+		}
+	} else if system {
 		input, err = projectServiceScript(t, domain.RunnerTaskActionWindowsSystemScript)
 	} else {
 		input, err = ProjectBackgroundTask(t)
@@ -203,7 +216,13 @@ func (d *Daemon) dispatchBackground(ctx context.Context, t domain.RunnerTask) Co
 	done := make(chan CompleteRequest, 1)
 	go func() {
 		execute := d.cfg.BackgroundWorker.Execute
-		if system {
+		if desktop {
+			if !d.cfg.DesktopWorker.Ready() {
+				done <- backgroundFailure("Windows desktop no longer ready")
+				return
+			}
+			execute = d.cfg.DesktopWorker.Execute
+		} else if system {
 			// StartTask involved a round trip. A withdrawn capability
 			// must fail here, never redirect this action to the worker.
 			if !d.systemReady() {
@@ -221,6 +240,9 @@ func (d *Daemon) dispatchBackground(ctx context.Context, t domain.RunnerTask) Co
 		})
 		if err != nil || !validBackgroundResult(result) {
 			result = unknown()
+		} else if desktop && result.Status == domain.RunnerTaskSuccess && len(baseline) > 0 && work.Err() == nil {
+			// Keep cancellation polling active through the native transfer.
+			result.Outputs = d.uploadDesktopOutputs(work, t, baseline)
 		}
 		done <- result
 	}()
@@ -234,6 +256,9 @@ func (d *Daemon) dispatchBackground(ctx context.Context, t domain.RunnerTask) Co
 		select {
 		case result := <-done:
 			flushEvents()
+			if desktop && result.Status == domain.RunnerTaskSuccess && work.Err() != nil {
+				return CompleteRequest{Status: domain.RunnerTaskCanceled}
+			}
 			return result
 		case <-stopping:
 			// Allow the endpoint's cancellation confirmation window before
@@ -258,6 +283,40 @@ func (d *Daemon) dispatchBackground(ctx context.Context, t domain.RunnerTask) Co
 			}
 		}
 	}
+}
+
+// Only upload fresh declared images. No output recovery or repository probes
+// run under the controller identity.
+func (d *Daemon) uploadDesktopOutputs(ctx context.Context, t domain.RunnerTask, baseline runtime.ArtifactOutputBaseline) *domain.RunnerTaskOutputs {
+	out := &domain.RunnerTaskOutputs{}
+	markFreshTaskOutputs(t.Workspace, out, baseline, nil)
+	inv := *t.Invocation
+	inv.OutputFiles = out.FreshOutputFiles
+	t.Invocation = &inv
+	d.uploadTaskOutputs(ctx, t, out)
+	return out
+}
+
+func desktopOutputBaseline(t domain.RunnerTask) (runtime.ArtifactOutputBaseline, error) {
+	inv := t.Invocation
+	if !inv.ReportOutputs || !inv.ArtifactTransfer || inv.RecoverOutputs || len(inv.RetainedOutputSHA256) != 0 ||
+		len(inv.Artifacts) != 0 || inv.ArtifactDirectory != "" || !slices.Equal(inv.OutputFiles, inv.FreshOutputFiles) {
+		return nil, errors.New("invalid desktop output contract")
+	}
+	for _, rel := range inv.OutputFiles {
+		if !domain.SafeWorkspaceRelPath(rel) || strings.Contains(rel, ":") || !strings.EqualFold(filepath.Ext(rel), ".png") {
+			return nil, errors.New("invalid desktop PNG path")
+		}
+	}
+	// A new workspace is created by the desktop user, not the controller.
+	if _, err := os.Stat(t.Workspace); os.IsNotExist(err) {
+		baseline := runtime.ArtifactOutputBaseline{}
+		for _, rel := range inv.OutputFiles {
+			baseline[rel] = nil
+		}
+		return baseline, nil
+	}
+	return runtime.SnapshotArtifactOutputs(t.Workspace, inv.OutputFiles)
 }
 
 func validBackgroundResult(r CompleteRequest) bool {
