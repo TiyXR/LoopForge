@@ -12,22 +12,35 @@ VIAddVersionKey "LegalCopyright" "See bundled licenses"
 
 ; Unconditional, including /S. No command line or build flag can enable setup.
 Function .onInit
-  MessageBox MB_ICONSTOP|MB_OK "Installation unavailable. Service execution and desktop readiness are not integrated." /SD IDOK
-  SetErrorLevel 8
+  MessageBox MB_ICONSTOP|MB_OK "Installation unavailable. Runner lacks -desktop-user-sid and -require-ready." /SD IDOK
+  SetErrorLevel 13
   Abort
 FunctionEnd
 
 Section
   ; Compile the exact payload without allowing extraction on this candidate.
-  SetOutPath "$PROGRAMFILES64\TiyLoop\Runner"
+  InitPluginsDir
+  SetOutPath "$PLUGINSDIR"
   SetOverwrite off
   File "${PAYLOAD}\agentflow-runner.exe"
   File "${PAYLOAD}\agentflow-gate-mcp.exe"
   File "..\..\LICENSE"
-  File "go-winio-LICENSE.txt"
+  File "..\..\cmd\agentflow-runner\service_go_winio_LICENSE.txt"
   File "x-sys-LICENSE.txt"
   File "NSIS-LICENSE.txt"
   File "install.ps1"
-  SetErrorLevel 8
+  File "entry.ps1"
+  IfErrors failed
+  ClearErrors
+  ExecWait '"$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -File "$PLUGINSDIR\entry.ps1"' $0
+  IfErrors failed
+  StrCmp $0 100 done
+  StrCmp $0 0 failed
+  MessageBox MB_ICONSTOP|MB_OK "Setup incomplete ($0). Check the last stage before retrying." /SD IDOK
+  SetErrorLevel $0
   Abort
+failed:
+  SetErrorLevel 14
+  Abort
+done:
 SectionEnd
