@@ -70,14 +70,16 @@ type Daemon struct {
 }
 
 type Config struct {
-	Direct         bool
-	TerminalOnly   bool
-	ServerURL      string
-	BootstrapToken string
-	StatePath      string
-	Name           string
-	Labels         []string
-	MaxConcurrency int // fallback when the server supplies no personal run limit
+	WindowsService   bool
+	BackgroundWorker BackgroundWorker
+	Direct           bool
+	TerminalOnly     bool
+	ServerURL        string
+	BootstrapToken   string
+	StatePath        string
+	Name             string
+	Labels           []string
+	MaxConcurrency   int // fallback when the server supplies no personal run limit
 	// DefaultWorkspaceRoot is where per-task workspaces are created when a
 	// task does not carry its own absolute workspace path.
 	DefaultWorkspaceRoot string
@@ -114,6 +116,10 @@ func DefaultStatePath() (string, error) {
 }
 
 func New(cfg Config) (*Daemon, error) {
+	if cfg.WindowsService {
+		cfg.TerminalOnly = true
+		cfg.DisableAutoUpdate = true
+	}
 	if err := cfg.ValidateMode(); err != nil {
 		return nil, err
 	}
@@ -413,7 +419,7 @@ func (d *Daemon) reregister(ctx context.Context) error {
 
 func (d *Daemon) refreshRuntimes(ctx context.Context) {
 	var runtimes []domain.RunnerRuntime
-	if d.cfg.TerminalOnly {
+	if d.cfg.TerminalOnly || d.cfg.WindowsService {
 		runtimes = []domain.RunnerRuntime{terminalRuntime()}
 	} else if d.cfg.ManagedCLIRoot == "" {
 		runtimes = DetectRuntimes(ctx, d.cfg.ExtraBinaries)
@@ -438,6 +444,9 @@ func (d *Daemon) refreshRuntimes(ctx context.Context) {
 }
 
 func (d *Daemon) currentRuntimes() []domain.RunnerRuntime {
+	if d.cfg.WindowsService && !d.backgroundReady() {
+		return nil
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return append([]domain.RunnerRuntime(nil), d.runtimes...)
@@ -581,6 +590,13 @@ func (d *Daemon) claimCapacity() int {
 	if d.awaitingRunLimit.Load() {
 		return 0
 	}
+	if d.cfg.WindowsService {
+		// A local endpoint accepts one attempt per connection.
+		if atomic.LoadInt32(&d.running) != 0 || !d.backgroundReady() {
+			return 0
+		}
+		return 1
+	}
 	limit := d.taskConcurrency()
 	if limit == 0 {
 		// Unlimited: each request leases just one task. No slot pool to size.
@@ -700,9 +716,7 @@ func (d *Daemon) executeTask(ctx context.Context, task domain.RunnerTask) {
 	// locks, cloning repositories, creating sandboxes and collecting outputs too.
 	ctx, stopLease := d.keepTaskLease(ctx, task, leaseRenewInterval)
 	defer stopLease()
-	ctx = runtime.WithProjectCredentialEnv(ctx, task.ProjectCredentialEnv)
-	ctx = d.withDockerRunnerHelperWait(ctx)
-	ctx = gitwork.WithSSHKnownHosts(ctx, task.GitSSHKnownHosts)
+
 	// The read fence ends before the completion report: once the control plane
 	// sees this task terminal (and lets a paused run continue), a follow-up
 	// preparation or snapshot must not still find the gate held.
@@ -717,6 +731,15 @@ func (d *Daemon) executeTask(ctx context.Context, task domain.RunnerTask) {
 	defer d.unregisterTaskControl(task.ID)
 	log.Printf("task %s claimed (provider=%s attempt=%d)", task.ID, task.Provider, task.Attempt)
 
+	if d.cfg.WindowsService {
+		report := d.dispatchBackground(ctx, task)
+		releaseGate()
+		d.finishTask(task.ID, report)
+		return
+	}
+	ctx = runtime.WithProjectCredentialEnv(ctx, task.ProjectCredentialEnv)
+	ctx = d.withDockerRunnerHelperWait(ctx)
+	ctx = gitwork.WithSSHKnownHosts(ctx, task.GitSSHKnownHosts)
 	var result execResult
 	var artifacts map[string]string
 	managed := d.managedTaskState(task.ID)
@@ -786,28 +809,34 @@ func (d *Daemon) executeTask(ctx context.Context, task domain.RunnerTask) {
 		}
 	}
 	releaseGate()
-	completeCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
 	req := CompleteRequest{Status: result.status, Result: result.result, Error: result.errMsg, Artifacts: artifacts, Outputs: result.outputs}
-	if result.status == domain.RunnerTaskFailed || result.status == domain.RunnerTaskSuccess {
+	if task.Action == "" && task.Command != "" && runnerTaskSandboxDriver(task) == domain.SandboxDriverWindowsDirect {
+		req.ExitCode = result.directExit
+	} else if result.status == domain.RunnerTaskFailed || result.status == domain.RunnerTaskSuccess {
 		exit := result.exitCode
 		req.ExitCode = &exit
 	}
-	if err := d.reportTaskCompletion(completeCtx, task.ID, req); err != nil {
-		log.Printf("task %s complete report: %v", task.ID, err)
+	d.finishTask(task.ID, req)
+}
+
+func (d *Daemon) finishTask(taskID string, req CompleteRequest) {
+	completeCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := d.reportTaskCompletion(completeCtx, taskID, req); err != nil {
+		log.Printf("task %s complete report: %v", taskID, err)
 		if !errors.Is(err, ErrTaskLeaseLost) && !errors.Is(err, ErrUnauthorized) {
 			reportCtx, stop := context.WithTimeout(context.Background(), 10*time.Second)
 			defer stop()
 			report := CompleteRequest{Status: domain.RunnerTaskFailed, Error: fmt.Sprintf("%s：%.512s", domain.RunnerResultReportError, err.Error())}
-			if result.dockerExit != "" {
-				report.Outputs = &domain.RunnerTaskOutputs{DockerExit: result.dockerExit}
+			if req.Outputs != nil && req.Outputs.DockerExit != "" {
+				report.Outputs = &domain.RunnerTaskOutputs{DockerExit: req.Outputs.DockerExit}
 			}
-			if reportErr := retryTaskTransfer(reportCtx, func() error { return d.client.Complete(reportCtx, task.ID, report) }); reportErr != nil && !errors.Is(reportErr, ErrTaskLeaseLost) {
-				log.Printf("task %s report completion failure: %v", task.ID, reportErr)
+			if reportErr := retryTaskTransfer(reportCtx, func() error { return d.client.Complete(reportCtx, taskID, report) }); reportErr != nil && !errors.Is(reportErr, ErrTaskLeaseLost) {
+				log.Printf("task %s report completion failure: %v", taskID, reportErr)
 			}
 		}
 	}
-	log.Printf("task %s finished (%s)", task.ID, result.status)
+	log.Printf("task %s finished (%s)", taskID, req.Status)
 }
 
 func (d *Daemon) reportTaskCompletion(ctx context.Context, taskID string, req CompleteRequest) error {
@@ -982,7 +1011,7 @@ func (d *Daemon) executeTerminal(ctx context.Context, task domain.RunnerTask) ex
 		var cleanup func()
 		command, cleanup, err = directScript(task, workspace)
 		if err != nil {
-			return execResult{status: domain.RunnerTaskFailed, exitCode: -1, errMsg: err.Error()}
+			return execResult{status: domain.RunnerTaskFailed, errMsg: err.Error()}
 		}
 		defer cleanup()
 	}

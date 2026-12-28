@@ -129,6 +129,9 @@ func (d *Daemon) executeSandboxProcess(ctx context.Context, task domain.RunnerTa
 				return result
 			}
 			result.exitCode = exitCode(err)
+			if runnerTaskSandboxDriver(task) == domain.SandboxDriverWindowsDirect {
+				result.directExit = directProcessExit(completed.err)
+			}
 			if err != nil {
 				result.status = domain.RunnerTaskFailed
 				result.errMsg = err.Error()
@@ -319,6 +322,7 @@ func (b *eventBatcher) taskResult(rawFallback string) string {
 type execResult struct {
 	status        string
 	exitCode      int
+	directExit    *int
 	result        string
 	errMsg        string
 	dockerExit    string
@@ -470,6 +474,9 @@ func (d *Daemon) executeHostCommand(ctx context.Context, task domain.RunnerTask,
 				return result
 			}
 			result.exitCode = code
+			if runnerTaskSandboxDriver(task) == domain.SandboxDriverWindowsDirect {
+				result.directExit = directProcessExit(processErr)
+			}
 			if err != nil {
 				result.status = domain.RunnerTaskFailed
 				result.errMsg = err.Error()

@@ -31,6 +31,22 @@ func systemToolsOnly(t *testing.T) {
 	}
 }
 
+func windowsNegativeOne() int {
+	code := ^uint32(0)
+	return int(code)
+}
+
+func checkMissingInterpreter(t *testing.T, r CompleteRequest, tool string) {
+	t.Helper()
+	t.Logf("missing %s status=%s exit=%v error=%s", tool, r.Status, r.ExitCode, r.Error)
+	if r.ExitCode != nil {
+		t.Errorf("missing interpreter returned exit %d: %s", *r.ExitCode, r.Error)
+	}
+	if r.Status != domain.RunnerTaskFailed || !strings.Contains(r.Error, tool) || (r.Outputs != nil && r.Outputs.RecoveryState == domain.RunRecoveryRetryDecision) {
+		t.Errorf("missing interpreter: %+v", r)
+	}
+}
+
 func TestWindowsDirectScript(t *testing.T) {
 	python := os.Getenv("TEST_PYTHON_DIR")
 	systemToolsOnly(t)
@@ -81,6 +97,7 @@ func TestWindowsDirectScript(t *testing.T) {
 	check(run("powershell", task.Command), 23, "现场 0.1.0.23")
 	check(run("powershell", `if ($PWD.Path -ne $env:AGENTFLOW_WORKSPACE -or $env:AGENTFLOW_EXECUTION_SCOPE -ne "run") {throw "cwd"}
  $args -join "|"`, "中 文", "a'\"$b", "", "尾"), 0, "中 文|a'\"$b||尾")
+	checkMissingInterpreter(t, run("pwsh", "exit 0"), "pwsh.exe")
 	for _, shell := range []string{"powershell", "pwsh"} {
 		if shell == "pwsh" {
 			dir := os.Getenv("TEST_PWSH_DIR")
@@ -108,9 +125,8 @@ func TestWindowsDirectScript(t *testing.T) {
 		t.Fatal(matches)
 	}
 	missing := run("python", "print('no')")
-	if missing.Status != domain.RunnerTaskFailed || !strings.Contains(missing.Error, "python.exe") {
-		t.Fatal(missing)
-	}
+	checkMissingInterpreter(t, missing, "python.exe")
+	check(run("cmd", "echo negative\nexit /b -1"), windowsNegativeOne(), "negative")
 	if python != "" {
 		t.Setenv("PATH", os.Getenv("PATH")+";"+python)
 		check(run("python", "import sys; print('现场', sys.argv[1]);sys.exit(23)", "0.1.0.23 测试"), 23, "现场 0.1.0.23 测试")
@@ -120,6 +136,10 @@ func TestWindowsDirectScript(t *testing.T) {
 // Exercise the durable HTTP cancellation fallback without a control socket.
 // Process handles are acquired while both processes are alive, before cancel.
 func TestWindowsDirectReconnectCancel(t *testing.T) {
+	t.Run("foreground", func(t *testing.T) { testDirectCancellation(t, false) })
+	t.Run("worker", func(t *testing.T) { testDirectCancellation(t, true) })
+}
+func testDirectCancellation(t *testing.T, service bool) {
 	systemToolsOnly(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
 	defer cancel()
@@ -202,6 +222,16 @@ func TestWindowsDirectReconnectCancel(t *testing.T) {
 	defer srv.Close()
 	d := &Daemon{cfg: Config{Direct: true, TerminalOnly: true, DefaultWorkspaceRoot: filepath.Join(t.TempDir(), "现场 测试")}, state: daemonState{RunnerID: "win"}, client: NewClient(srv.URL), controls: map[string]chan string{}, pendingControls: map[string]string{}}
 	defer d.closeAllRunSandboxes(t.Context())
+	if service {
+		worker := &testBackgroundWorker{ready: true}
+		d.cfg.WindowsService = true
+		d.cfg.BackgroundWorker = worker
+		defer func() {
+			if worker.calls.Load() != 1 {
+				t.Errorf("worker calls=%d", worker.calls.Load())
+			}
+		}()
+	}
 	d.cfg.DisableAutoUpdate = true
 	d.awaitingRunLimit.Store(true)
 	d.refreshRuntimes(ctx)
