@@ -97,6 +97,16 @@ func TestServiceConfigRoundTrip(t *testing.T) {
 	if _, ok := installedConfig(c, exe); ok {
 		t.Fatal("wrong account")
 	}
+	c.ServiceStartName = serviceAccount
+	dev, ok := parseService(append(args, "-desktop-codex-exe", testDesktopCodexExe))
+	if !ok {
+		t.Fatal("desktop executable rejected")
+	}
+	c.BinaryPathName = windows.ComposeCommandLine(append([]string{exe}, serviceArgs(dev)...))
+	got, ok = installedConfig(c, exe)
+	if !ok || got.desktopCodexExe != testDesktopCodexExe || got.desktopSID != cfg.desktopSID || got.SystemOperations {
+		t.Fatal("desktop executable lost during SCM round trip")
+	}
 	for _, extra := range []string{"-auto-update=true", "-token=fixture", "-server=https://user@example.invalid", "-state=state.json", "-direct", "-terminal-only"} {
 		if _, ok := parseService(append(args, extra)); ok {
 			t.Fatal("unsupported flag accepted")

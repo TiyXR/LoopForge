@@ -20,36 +20,39 @@ import (
 	"golang.org/x/sys/windows/svc"
 )
 
+const testDesktopCodexExe = `C:\合成 & Tools\Codex CLI\codex.exe`
+
 func TestServiceDesktopInstallOrder(t *testing.T) {
 	user, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil {
 		t.Fatal(err)
 	}
 	valid := user.User.Sid.String()
+	cfg := serviceConfig{desktopSID: valid, desktopCodexExe: testDesktopCodexExe}
 	var creates, registrations int
 	create := func() int {
 		creates++
 		return 0
 	}
-	register := func(_ context.Context, sid string) error {
+	register := func(_ context.Context, sid, codexExe string) error {
 		registrations++
-		if sid != valid || creates != 1 {
+		if sid != valid || codexExe != testDesktopCodexExe || creates != 1 {
 			return desktop.ErrUser
 		}
 		return nil
 	}
 	for _, sid := range []string{"S-1-5-18", "S-1-5-19", "S-1-5-20", "S-1-5-32-545"} {
-		if code := installServices(sid, create, register); code != badConfig || creates != 0 || registrations != 0 {
+		if code := installServices(serviceConfig{desktopSID: sid}, create, register); code != badConfig || creates != 0 || registrations != 0 {
 			t.Errorf("%s code=%d SCM writes=%d registrations=%d", sid, code, creates, registrations)
 		}
 	}
-	if code := installServices(valid, create, register); code != 0 || creates != 1 || registrations != 1 {
+	if code := installServices(cfg, create, register); code != 0 || creates != 1 || registrations != 1 {
 		t.Fatalf("corrected installation code=%d writes=%d registrations=%d", code, creates, registrations)
 	}
-	if code := installServices("", create, register); code != 0 || creates != 2 || registrations != 1 {
+	if code := installServices(serviceConfig{}, create, register); code != 0 || creates != 2 || registrations != 1 {
 		t.Fatal("background-only install")
 	}
-	if code := installServices(valid, func() int { return scmFailure }, register); code != scmFailure || registrations != 1 {
+	if code := installServices(cfg, func() int { return scmFailure }, register); code != scmFailure || registrations != 1 {
 		t.Fatal("scheduled after service creation failure")
 	}
 }
@@ -68,7 +71,7 @@ func TestServiceDesktopConfig(t *testing.T) {
 		t.Fatal("user SID lost")
 	}
 	round, ok := parseService(serviceArgs(c)[2:])
-	if !ok || round.desktopSID != sid {
+	if !ok || round.desktopSID != sid || round.desktopCodexExe != "" {
 		t.Fatal("SCM arguments lost SID")
 	}
 	if _, ok = parseService(append(args, "-desktop-user-sid", sid)); ok {
@@ -79,6 +82,32 @@ func TestServiceDesktopConfig(t *testing.T) {
 	}
 	if serviceCommand([]string{"worker", "-desktop-user-sid", sid}) != badConfig {
 		t.Fatal("SID reached worker")
+	}
+}
+
+func TestServiceDesktopCodexConfig(t *testing.T) {
+	const flag = "-desktop-codex-exe"
+	base := []string{"-server", "http://127.0.0.1:18090", "-state", `C:\Control dir\state.json`, "-workspace", `C:\work`, "-auto-update=false"}
+	if _, ok := parseService(append(base, flag, testDesktopCodexExe)); ok {
+		t.Fatal("accepted path without designated SID")
+	}
+	args := append(base, "-desktop-user-sid", "S-1-5-21-1-2-3-1001")
+	for _, bad := range []string{"", "codex.exe", `C:codex.exe`, `1:\Tools\codex.exe`, `_:\Tools\codex.exe`, `C:\agent\codex.cmd`, `\\server\bin\codex.exe`, `C:\tool" -x "codex.exe`} {
+		if _, ok := parseService(append(args, flag, bad)); ok {
+			t.Errorf("accepted %q", bad)
+		}
+	}
+	for _, good := range []string{testDesktopCodexExe, "c" + testDesktopCodexExe[1:]} {
+		cfg, ok := parseService(append(args, flag, good))
+		if !ok || cfg.desktopCodexExe != good {
+			t.Errorf("did not preserve %q", good)
+		}
+	}
+	if _, ok := parseService(append(args, flag, testDesktopCodexExe, flag, testDesktopCodexExe)); ok {
+		t.Fatal("accepted duplicate path")
+	}
+	if serviceCommand([]string{"worker", flag, testDesktopCodexExe}) != badConfig {
+		t.Fatal("path reached worker")
 	}
 }
 
@@ -94,9 +123,10 @@ func TestServiceDesktopActivation(t *testing.T) {
 		}
 	}
 	calls := 0
-	start := func(ctx context.Context, sid string) (desktop.Session, error) {
+	cfg := serviceConfig{desktopSID: "fixture", desktopCodexExe: testDesktopCodexExe}
+	start := func(ctx context.Context, sid, codexExe string) (desktop.Session, error) {
 		calls++
-		if sid != "fixture" {
+		if sid != "fixture" || codexExe != testDesktopCodexExe {
 			t.Fatal("wrong target")
 		}
 		return desktop.Session{ID: 7}, nil
@@ -110,23 +140,23 @@ func TestServiceDesktopActivation(t *testing.T) {
 		if readiness("ready", p, true) != code {
 			t.Fatal(code)
 		}
-		activateDesktop(t.Context(), "fixture", p.desktopPresence, start)
+		activateDesktop(t.Context(), cfg, p.desktopPresence, start)
 	}
 	if calls != 0 {
 		t.Fatal("scheduled before listener")
 	}
 	p.DesktopCode = 0
 	p.DesktopSession = 7
-	if activateDesktop(t.Context(), "fixture", p.desktopPresence, start) != 0 || calls != 1 {
+	if activateDesktop(t.Context(), cfg, p.desktopPresence, start) != 0 || calls != 1 {
 		t.Fatal("activation failed")
 	}
 	p.DesktopConnected, p.DesktopAdapterReady = true, true
-	if activateDesktop(t.Context(), "fixture", p.desktopPresence, start) != 0 || calls != 1 || readiness("ready", p, true) != 0 {
+	if activateDesktop(t.Context(), cfg, p.desktopPresence, start) != 0 || calls != 1 || readiness("ready", p, true) != 0 {
 		t.Fatal("duplicate start or missing readiness")
 	}
 	p.DesktopConnected = false
 	p.DesktopSession = 8
-	if activateDesktop(t.Context(), "fixture", p.desktopPresence, start) != 11 {
+	if activateDesktop(t.Context(), cfg, p.desktopPresence, start) != 11 {
 		t.Fatal("session change not reported")
 	}
 }
