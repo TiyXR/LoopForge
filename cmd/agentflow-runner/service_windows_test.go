@@ -53,6 +53,34 @@ func TestServiceStopResult(t *testing.T) {
 	}
 }
 
+func TestServiceLoopbackSite(t *testing.T) {
+	exe := `C:\Test Dir\runner.exe`
+	args := []string{"-server", "", "-state", `C:\Control\state.json`, "-workspace", `D:\work space\`, "-auto-update=false", "-system-operations", "-desktop-user-sid", "S-1-5-21-1-2-3-1001"}
+	for _, site := range []string{"http://127.0.0.1:18090", "http://127.0.0.1:19653", "http://127.0.0.1:1", "http://127.0.0.1:65535", "https://example.invalid:8443"} {
+		args[1] = site
+		cfg, ok := parseService(args)
+		if !ok || cfg.ServerURL != site {
+			t.Errorf("service rejected %s", site)
+			continue
+		}
+		c := mgr.Config{SidType: windows.SERVICE_SID_TYPE_UNRESTRICTED, ServiceType: windows.SERVICE_WIN32_OWN_PROCESS, StartType: mgr.StartAutomatic, ServiceStartName: serviceAccount, BinaryPathName: windows.ComposeCommandLine(append([]string{exe}, serviceArgs(cfg)...))}
+		got, ok := installedConfig(c, exe)
+		if !ok || got.ServerURL != site || !got.SystemOperations || !got.DisableAutoUpdate || got.desktopSID != args[len(args)-1] || got.DefaultWorkspaceRoot != args[5] {
+			t.Errorf("SCM round trip failed for %s", site)
+		}
+	}
+	for _, site := range []string{
+		"http://example.invalid:18090", "http://127.0.0.2:18090", "http://localhost:18090", "http://[::1]:18090", "http://127.0.0.1.example.invalid:18090",
+		"http://127.0.0.1", "http://127.0.0.1:", "http://127.0.0.1:0", "http://127.0.0.1:65536", "http://127.0.0.1:018090", "http://127.0.0.1:xyz",
+		"http://127.0.0.1:18090/", "http://127.0.0.1:18090/path", "http://127.0.0.1:18090?", "http://127.0.0.1:18090#", "http://user@127.0.0.1:18090", "ws://127.0.0.1:18090",
+	} {
+		args[1] = site
+		if _, ok := parseService(args); ok {
+			t.Errorf("accepted %s", site)
+		}
+	}
+}
+
 func TestServiceConfigRoundTrip(t *testing.T) {
 	args := []string{"-server", "https://example.invalid/", "-state", `C:\Test 目录\state.json`, "-workspace", `D:\work space\`, "-desktop-user-sid", "S-1-5-21-1-2-3-1001"}
 	cfg, ok := parseService(args)

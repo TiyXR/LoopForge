@@ -358,10 +358,14 @@ func TestServiceDesktopDaemonChanges(t *testing.T) {
 	worker.ready.Store(true)
 	host := new(serviceTestEndpoint)
 	updates := make(chan desktopPresence)
-	cfg := runner.Config{ServerURL: server.URL, StatePath: path, DesktopWorker: host, HeartbeatInterval: time.Hour}
+	cfg, ok := parseService([]string{"-server", server.URL, "-state", path, "-workspace", t.TempDir(), "-desktop-user-sid", "S-1-5-21-1-2-3-1001"})
+	if !ok {
+		t.Fatal("loopback service configuration")
+	}
+	cfg.DesktopWorker, cfg.HeartbeatInterval = host, time.Hour
 	done := make(chan error, 1)
 	go func() {
-		done <- runServiceDaemon(ctx, cfg, presence{PID: pid, Started: started}, worker, updates)
+		done <- runServiceDaemon(ctx, cfg.Config, presence{PID: pid, Started: started}, worker, updates)
 	}()
 	expect := func(want capabilities) {
 		t.Helper()
