@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -177,5 +178,148 @@ func TestServicePipeDesktop(t *testing.T) {
 	task.Prompt, task.Command = "fixture", ""
 	if r, err := e.Execute(t.Context(), task, nil); err != nil || r.Status != "success" {
 		t.Fatal(err)
+	}
+}
+
+func TestServicePipeBlockedEmitter(t *testing.T) {
+	if testing.Short() {
+		t.Skip("real cancellation timeout")
+	}
+	release := make(chan struct{})
+	defer close(release)
+	canceled := make(chan struct{})
+	var calls atomic.Int32
+	e, _ := localFixture(t, false, testPeer, func(ctx context.Context, _ domain.RunnerTask, emit func(domain.RunnerTaskEvent) error) (CompleteRequest, error) {
+		calls.Add(1)
+		if err := emit(domain.RunnerTaskEvent{Type: "stdout"}); err != nil {
+			return CompleteRequest{}, err
+		}
+		<-ctx.Done()
+		close(canceled)
+		<-release
+		return CompleteRequest{}, ErrLocalUnknown
+	})
+	waitLocal(t, e, true)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	entered := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		_, err := e.Execute(ctx, fixtureTask(), func(domain.RunnerTaskEvent) error { close(entered); <-release; return nil })
+		done <- err
+	}()
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("missing output")
+	}
+	start := time.Now()
+	cancel()
+	select {
+	case <-canceled:
+	case <-time.After(2 * time.Second):
+		t.Error("worker did not receive cancellation while output blocked")
+	}
+	select {
+	case err := <-done:
+		if err != ErrLocalUnknown || time.Since(start) < 10*time.Second {
+			t.Fatalf("unexpected confirmation %v after %v", err, time.Since(start))
+		}
+	case <-time.After(time.Until(start.Add(12 * time.Second))):
+		t.Error("unconfirmed execution still blocked after 12 seconds")
+	}
+	if calls.Load() != 1 || e.Ready() {
+		t.Fatal("unexpected replay or readiness")
+	}
+}
+
+func TestServicePipeChild(t *testing.T) {
+	if os.Getenv("RUNNER_TEST_CHILD_PIPE") != "1" {
+		return
+	}
+	parent := os.Getppid()
+	path := fmt.Sprintf(`\\.\pipe\AgentFlowRunner.ChildTest.%d`, parent)
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	go func() {
+		var b [1]byte
+		_, _ = os.Stdin.Read(b[:])
+		cancel()
+	}()
+	if err := runLocalClient(ctx, path, func(pid uint32) bool { return int(pid) == parent }, false, nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestServicePipeProcessReplacement(t *testing.T) {
+	if os.Getenv("RUNNER_TEST_CHILD_PIPE") == "1" {
+		return
+	}
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := fmt.Sprintf(`\\.\pipe\AgentFlowRunner.ChildTest.%d`, os.Getpid())
+	e, err := listenLocal(t.Context(), path, user.User.Sid, func(pid uint32) bool { return pid != uint32(os.Getpid()) }, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitPeer := func(want uint32) {
+		t.Helper()
+		select {
+		case <-e.Changes():
+			got, seen, ready := e.Snapshot()
+			if got != want || ready || (seen == 0) != (want == 0) {
+				t.Fatalf("pid=%d want=%d seen=%d ready=%v", got, want, seen, ready)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("no pipe transition")
+		}
+	}
+	for range 2 {
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestServicePipeChild$")
+		cmd.Env = append(os.Environ(), "RUNNER_TEST_CHILD_PIPE=1")
+		in, err := cmd.StdinPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("test worker pid=%d", cmd.Process.Pid)
+		waitPeer(uint32(cmd.Process.Pid))
+		in.Close()
+		if err = cmd.Wait(); err != nil {
+			t.Fatal(err)
+		}
+		waitPeer(0)
+	}
+}
+
+func TestServicePipeConfirmedWhileBlocked(t *testing.T) {
+	release := make(chan struct{})
+	defer close(release)
+	e, _ := localFixture(t, false, testPeer, func(ctx context.Context, _ domain.RunnerTask, emit func(domain.RunnerTaskEvent) error) (CompleteRequest, error) {
+		if err := emit(domain.RunnerTaskEvent{Type: "stdout"}); err != nil {
+			return CompleteRequest{}, err
+		}
+		<-ctx.Done()
+		return CompleteRequest{Status: domain.RunnerTaskCanceled}, nil
+	})
+	waitLocal(t, e, true)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan bool, 1)
+	go func() {
+		result, err := e.Execute(ctx, fixtureTask(), func(domain.RunnerTaskEvent) error { cancel(); <-release; return nil })
+		done <- err == nil && result.Status == domain.RunnerTaskCanceled
+	}()
+	select {
+	case ok := <-done:
+		if !ok {
+			t.Fatal("lost confirmation")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("blocked confirmation")
 	}
 }

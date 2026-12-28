@@ -100,7 +100,7 @@ func listenLocal(ctx context.Context, path string, peer *windows.SID, check peer
 	if err != nil {
 		return nil, err
 	}
-	e := &LocalEndpoint{desktop: desktop}
+	e := &LocalEndpoint{desktop: desktop, changes: make(chan struct{}, 1)}
 	go func() {
 		defer l.Close()
 		stop := context.AfterFunc(ctx, func() { l.Close() })
@@ -110,8 +110,10 @@ func listenLocal(ctx context.Context, path string, peer *windows.SID, check peer
 			if err != nil {
 				return
 			}
-			if checkPipePeer(c, true, check) {
-				e.accept(ctx, c)
+			seen := time.Now().UnixNano()
+			var peer uint32
+			if checkPipePeer(c, true, func(pid uint32) bool { peer = pid; return check(pid) }) {
+				e.accept(ctx, c, peer, seen)
 			}
 			c.Close()
 		}

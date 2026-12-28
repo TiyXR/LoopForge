@@ -296,16 +296,30 @@ func waitService(s serviceControl, action string, installed runner.Config, timeo
 }
 
 // A successful SCM start says nothing about the platform connection.
-func printStatus(state string, p presence, workers []serviceControl) {
-	workerRunning := false
-	if len(workers) > 0 {
-		st, err := workers[0].Query()
-		workerRunning = err == nil && st.State == svc.Running
+func workerStatus(p presence, workers []serviceControl) (bool, bool, bool) {
+	if len(workers) == 0 {
+		return false, false, false
 	}
+	st, err := workers[0].Query()
+	if err != nil || st.State != svc.Running {
+		return false, false, false
+	}
+	if !p.WorkerConnected || st.ProcessId == 0 || st.ProcessId != p.WorkerPID {
+		return true, false, false
+	}
+	// A process created after pipe verification cannot own the sampled link,
+	// even when Windows has already recycled the PID.
+	started, err := processStart(st.ProcessId)
+	connected := err == nil && started <= p.WorkerSeen
+	return true, connected, connected && p.WorkerReady
+}
+
+func printStatus(state string, p presence, workers []serviceControl) {
+	workerRunning, connected, ready := workerStatus(p, workers)
 	_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
 		"scm": state, "runnerId": p.ID, "online": p.Online,
-		"workerRunning": workerRunning, "workerConnected": workerRunning && p.WorkerConnected,
-		"workerReady": workerRunning && p.WorkerReady, "desktopReady": false,
+		"workerRunning": workerRunning, "workerConnected": connected,
+		"workerReady": ready, "desktopReady": false,
 		"systemOperationsConfigured": p.SystemOperations, "executionEnabled": false,
 	})
 }
@@ -317,6 +331,8 @@ type presence struct {
 	Online           bool
 	At               time.Time
 	WorkerConnected  bool
+	WorkerPID        uint32
+	WorkerSeen       int64
 	WorkerReady      bool
 	SystemOperations bool
 }
@@ -361,14 +377,61 @@ func serve(ctx context.Context, cfg serviceConfig) error {
 	if err != nil {
 		return err
 	}
-	return runner.RunServicePresence(ctx, cfg.Config, func(id string, online bool) error {
-		raw, err := json.Marshal(presence{PID: pid, Started: started, ID: id, Online: online, At: time.Now(),
-			WorkerConnected: worker.Connected(), WorkerReady: worker.Ready(), SystemOperations: cfg.systemOperations})
-		if err != nil {
-			return err
-		}
-		return os.WriteFile(cfg.StatePath+".presence", raw, 0600)
+	p := presence{PID: pid, Started: started, SystemOperations: cfg.systemOperations}
+	return publishPresence(ctx, cfg.StatePath, p, worker, func(ctx context.Context, report func(string, bool) error) error {
+		return runner.RunServicePresence(ctx, cfg.Config, report)
 	})
+}
+
+type workerSnapshot interface {
+	Changes() <-chan struct{}
+	Snapshot() (uint32, int64, bool)
+}
+
+// One writer handles both sources. Pipe changes must never renew a heartbeat.
+func publishPresence(parent context.Context, path string, p presence, worker workerSnapshot, run func(context.Context, func(string, bool) error) error) error {
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+	type beat struct {
+		id     string
+		online bool
+		at     time.Time
+	}
+	beats := make(chan beat)
+	done := make(chan error, 1)
+	go func() {
+		done <- run(ctx, func(id string, online bool) error {
+			select {
+			case beats <- beat{id, online, time.Now()}:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		})
+	}()
+	for {
+		select {
+		case err := <-done:
+			return err
+		case b := <-beats:
+			p.ID, p.Online, p.At = b.id, b.online, b.at
+		case <-worker.Changes():
+			if p.At.IsZero() {
+				continue
+			}
+		}
+		p.WorkerPID, p.WorkerSeen, p.WorkerReady = worker.Snapshot()
+		p.WorkerConnected = p.WorkerPID != 0
+		raw, err := json.Marshal(p)
+		if err == nil {
+			err = os.WriteFile(path+".presence", raw, 0600)
+		}
+		if err != nil {
+			cancel()
+			<-done
+			return runner.ErrServiceStorage
+		}
+	}
 }
 
 type serviceHandler struct {

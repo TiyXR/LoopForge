@@ -204,3 +204,90 @@ func TestServiceRoleSeparation(t *testing.T) {
 		t.Fatal("worker account on control")
 	}
 }
+
+func TestServiceWorkerInstance(t *testing.T) {
+	pid := uint32(os.Getpid())
+	started, err := processStart(pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := svc.Status{State: svc.Running, ProcessId: pid}
+	for _, pair := range []struct {
+		name string
+		peer uint32
+		seen int64
+		want bool
+	}{
+		{"current", pid, started + 100, true}, {"restarted", pid + 1, started + 100, false}, {"reusedPID", pid, started - 100, false},
+	} {
+		var p presence
+		if err := json.Unmarshal([]byte(fmt.Sprintf(`{"WorkerConnected":true,"WorkerReady":true,"WorkerPID":%d,"WorkerSeen":%d}`, pair.peer, pair.seen)), &p); err != nil {
+			t.Fatal(err)
+		}
+		_, connected, ready := workerStatus(p, []serviceControl{&stopFixture{st: st}})
+		if connected != pair.want || ready != pair.want {
+			t.Errorf("%s connected=%t ready=%t want %t", pair.name, connected, ready, pair.want)
+		}
+	}
+}
+
+type sampledWorker struct {
+	changes chan struct{}
+	samples chan uint32
+}
+
+func (w sampledWorker) Changes() <-chan struct{} { return w.changes }
+func (w sampledWorker) Snapshot() (uint32, int64, bool) {
+	pid := <-w.samples
+	return pid, time.Now().UnixNano(), pid != 0
+}
+
+func TestServicePipePresenceTransitions(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	path := filepath.Join(t.TempDir(), "state.json")
+	pid := uint32(os.Getpid())
+	started, err := processStart(pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := sampledWorker{make(chan struct{}, 1), make(chan uint32, 4)}
+	w.samples <- pid
+	done := make(chan error, 1)
+	go func() {
+		done <- publishPresence(ctx, path, presence{PID: pid, Started: started}, w, func(ctx context.Context, report func(string, bool) error) error {
+			if err := report("sample", true); err != nil {
+				return err
+			}
+			<-ctx.Done()
+			return nil
+		})
+	}()
+	var beat time.Time
+	for i, peer := range []uint32{pid, 0, pid} {
+		if i != 0 {
+			w.samples <- peer
+			w.changes <- struct{}{}
+		}
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			p := readPresence(path, pid)
+			if p.Online && p.ID == "sample" && p.WorkerPID == peer && p.WorkerConnected == (peer != 0) && p.WorkerReady == (peer != 0) {
+				if i == 0 {
+					beat = p.At
+				} else if !beat.Equal(p.At) {
+					t.Fatal("worker event refreshed heartbeat")
+				}
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("transition %d not published", i)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}

@@ -25,10 +25,12 @@ var (
 // Each connection carries at most one attempt. Never requeue a sent task on
 // a replacement connection. The daemon retains ownership of leases and results.
 type LocalEndpoint struct {
-	desktop   bool
-	mu        sync.Mutex
-	idle      *localConn
-	connected bool
+	desktop bool
+	mu      sync.Mutex
+	idle    *localConn
+	peerPID uint32
+	seen    int64
+	changes chan struct{}
 }
 
 type localConn struct {
@@ -51,10 +53,26 @@ func (e *LocalEndpoint) Ready() bool {
 func (e *LocalEndpoint) Connected() bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return e.connected
+	return e.peerPID != 0
 }
 
-func (e *LocalEndpoint) accept(ctx context.Context, c net.Conn) {
+// Changes coalesces transitions. Read the latest instance and readiness together.
+func (e *LocalEndpoint) Changes() <-chan struct{} { return e.changes }
+
+func (e *LocalEndpoint) Snapshot() (pid uint32, seen int64, ready bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.peerPID, e.seen, e.idle != nil
+}
+
+func (e *LocalEndpoint) changedLocked() {
+	select {
+	case e.changes <- struct{}{}:
+	default:
+	}
+}
+
+func (e *LocalEndpoint) accept(ctx context.Context, c net.Conn, pid uint32, seen int64) {
 	stop := context.AfterFunc(ctx, func() { c.Close() })
 	defer stop()
 	dec := json.NewDecoder(c)
@@ -64,13 +82,20 @@ func (e *LocalEndpoint) accept(ctx context.Context, c net.Conn) {
 		return
 	}
 	c.SetReadDeadline(time.Time{})
+	link := &localConn{c, make(chan localReply), make(chan struct{})}
 	e.mu.Lock()
-	e.connected = true
+	e.peerPID, e.seen = pid, seen
+	if ready {
+		e.idle = link
+	}
+	e.changedLocked()
 	e.mu.Unlock()
 	defer func() {
 		e.mu.Lock()
-		e.connected = false
+		e.peerPID, e.seen, e.idle = 0, 0, nil
+		e.changedLocked()
 		e.mu.Unlock()
+		close(link.replies)
 	}()
 	if !ready {
 		// No adapter is wired. Keep the verified peer idle, never claim work.
@@ -78,18 +103,6 @@ func (e *LocalEndpoint) accept(ctx context.Context, c net.Conn) {
 		_ = dec.Decode(&unused)
 		return
 	}
-	link := &localConn{c, make(chan localReply), make(chan struct{})}
-	e.mu.Lock()
-	e.idle = link
-	e.mu.Unlock()
-	defer func() {
-		e.mu.Lock()
-		if e.idle == link {
-			e.idle = nil
-		}
-		e.mu.Unlock()
-		close(link.replies)
-	}()
 	for {
 		var reply localReply
 		if dec.Decode(&reply) != nil {
@@ -153,6 +166,9 @@ func (e *LocalEndpoint) Execute(ctx context.Context, task domain.RunnerTask, emi
 	e.mu.Lock()
 	link := e.idle
 	e.idle = nil
+	if link != nil {
+		e.changedLocked()
+	}
 	e.mu.Unlock()
 	if link == nil {
 		return empty, ErrLocalUnavailable
@@ -166,18 +182,40 @@ func (e *LocalEndpoint) Execute(ctx context.Context, task domain.RunnerTask, emi
 	}
 	cancel := ctx.Done()
 	var timeout <-chan time.Time
+	// Allow only one outstanding callback. Never run it on the goroutine
+	// responsible for sending cancellation and enforcing its deadline.
+	replies := link.replies
+	var emitted <-chan error
+	var next *domain.RunnerTaskEvent
+	startEmit := func(ev domain.RunnerTaskEvent) {
+		finished := make(chan error, 1)
+		replies, emitted = nil, finished
+		go func() { finished <- emit(ev) }()
+	}
 	for {
 		select {
 		case <-cancel:
 			cancel = nil
+			timeout = time.After(10 * time.Second)
+			// A cancellation confirmation can arrive before the last
+			// output sink returns. Read ahead by at most one message.
+			replies = link.replies
 			link.SetWriteDeadline(time.Now().Add(5 * time.Second))
 			if enc.Encode(domain.RunnerTask{ID: input.ID, RunID: input.RunID, NodeID: input.NodeID, Attempt: input.Attempt, DesiredState: domain.RunnerTaskDesiredCancel}) != nil {
 				return empty, ErrLocalUnknown
 			}
-			timeout = time.After(10 * time.Second)
 		case <-timeout:
 			return empty, ErrLocalUnknown
-		case reply, ok := <-link.replies:
+		case err := <-emitted:
+			if err != nil {
+				return empty, ErrLocalUnknown
+			}
+			replies, emitted = link.replies, nil
+			if next != nil {
+				startEmit(*next)
+				next = nil
+			}
+		case reply, ok := <-replies:
 			if !ok {
 				return empty, ErrLocalUnknown
 			}
@@ -189,8 +227,10 @@ func (e *LocalEndpoint) Execute(ctx context.Context, task domain.RunnerTask, emi
 					return empty, ErrLocalUnknown
 				}
 			}
-			if emit != nil && emit(*reply.Event) != nil {
-				return empty, ErrLocalUnknown
+			if emitted != nil {
+				next, replies = reply.Event, nil
+			} else if emit != nil {
+				startEmit(*reply.Event)
 			}
 		}
 	}
