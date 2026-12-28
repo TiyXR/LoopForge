@@ -210,6 +210,8 @@ type WorkflowDefinition struct {
 	Tags              []string              `json:"tags,omitempty"`
 	Description       string                `json:"description"`
 	SandboxProfileID  string                `json:"sandboxProfileId"`
+	// Explicit workflow opt-in survives profile edits and ID reuse.
+	DirectRunnerID string `json:"directRunnerId,omitempty"`
 	// AutoSelectSandbox resolves a sandbox for each new run in its target project.
 	AutoSelectSandbox bool `json:"autoSelectSandbox,omitempty"`
 	// BrowserVerification opts LOOP agents into preparing the built-in browser.

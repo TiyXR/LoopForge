@@ -40,6 +40,7 @@ func TestWindowsDirectBinding(t *testing.T) {
 	must(s.PutSandbox(profile))
 	wf, _ = s.Workflow(wf.ID)
 	wf.SandboxProfileID = profile.ID
+	wf.DirectRunnerID = r.ID
 	must(s.PutWorkflow(wf))
 	check, err := e.PreflightSOPRun(t.Context(), wf.ID, nil, ec)
 	must(err)

@@ -7,7 +7,7 @@ import (
 )
 
 // Windows direct execution is an explicit, unisolated project choice.
-// The profile ID is also the workflow's opt-in. Never infer it from the OS.
+// Profile IDs alone never opt an existing workflow into direct execution.
 const (
 	SandboxDriverWindowsDirect = "windows-direct"
 	WindowsDirectCapability    = "windows-direct-v1"
@@ -23,6 +23,22 @@ func (p SandboxProfile) ValidateWindowsDirect() error {
 		return fmt.Errorf("Windows direct execution is unisolated and cannot apply sandbox settings")
 	}
 	return p.ValidateResourceLimits()
+}
+
+func (wf WorkflowDefinition) ValidateDirectSelection(p SandboxProfile) error {
+	if p.Driver != SandboxDriverWindowsDirect {
+		if wf.DirectRunnerID != "" {
+			return fmt.Errorf("directRunnerId requires a fixed Windows direct profile")
+		}
+		return nil
+	}
+	if err := p.ValidateWindowsDirect(); err != nil {
+		return err
+	}
+	if wf.DirectRunnerID != p.DirectRunnerID || wf.AutoSelectSandbox || wf.Generic || wf.Shared || wf.ProjectID != p.ProjectID || wf.SandboxProfileID != p.ID {
+		return fmt.Errorf("Windows direct execution requires explicit directRunnerId %q on a private workflow in the same project", p.DirectRunnerID)
+	}
+	return nil
 }
 
 func (r Runner) SupportsWindowsDirect() bool {

@@ -197,14 +197,7 @@ func validateWithStore(st *repo.Store, wf domain.WorkflowDefinition) error {
 	ids := make(map[string]bool, len(wf.Nodes))
 	for _, n := range wf.Nodes {
 		ids[n.ID] = true
-		direct := false
-		if len(n.ScriptArgs) > 0 || (n.Type == "script" && n.ScriptLanguage != "" && n.ScriptLanguage != "shell" && n.ScriptLanguage != "python") {
-			if st != nil && !wf.AutoSelectSandbox {
-				p, ok := st.WorkflowSandbox(wf.SandboxProfileID)
-				direct = ok && p.Driver == domain.SandboxDriverWindowsDirect
-			}
-		}
-		if err := validateNodeMode(wf.ID, n, direct); err != nil {
+		if err := validateNodeMode(wf.ID, n, wf.DirectRunnerID != "" && !wf.AutoSelectSandbox); err != nil {
 			return err
 		}
 	}
