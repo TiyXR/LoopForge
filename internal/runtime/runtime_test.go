@@ -2304,8 +2304,8 @@ func TestMCPStartupWaitReachesCodeBuddyProcess(t *testing.T) {
 	}
 }
 
-// A short-lived git reader holding .git/index.lock (an IDE status refresh, an
-// agent's commit) must not fail workspace preparation: it waits for release.
+// Wait for a confirmed short-lived holder. Windows cannot confirm ownership
+// and must preserve the lock without racing a delayed release.
 func TestProjectAgentGitIndexWaitsForBriefLiveLock(t *testing.T) {
 	workspace := t.TempDir()
 	testRuntimeGit(t, workspace, "init", "-b", "main")
@@ -2324,6 +2324,13 @@ func TestProjectAgentGitIndexWaitsForBriefLiveLock(t *testing.T) {
 	lock, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if runtime.GOOS == "windows" {
+		defer os.Remove(lockPath)
+		defer lock.Close()
+		err = RestoreLegacyProjectAgentConfig(context.Background(), workspace)
+		requireUnconfirmedIndexLock(t, err, lockPath, "")
+		return
 	}
 	go func() {
 		time.Sleep(300 * time.Millisecond)
