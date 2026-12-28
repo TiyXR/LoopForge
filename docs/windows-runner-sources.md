@@ -36,7 +36,9 @@ This build does not adapt Codex configuration materialization for users without 
 
 **Interactive first installation.** [Setup](../deploy/windows/setup.nsi) requires an administrator and an explicit site owner decision. The original site issues a single code. The controller owns registration. The build receipt distinguishes an enabled installer (`installable=true`) from actual installation evidence (`installationVerified=false`).
 
-**安装前置条件。** 先核对服务和安装进程均信任本站 HTTPS 根地址，原站可登录并签发一次性登记材料，指定桌面用户已具备普通交互会话条件。切换前由原负责人核对在途任务并停止旧前台，保留历史登记。新服务首次登记会取得新 ID。
+**安装前置条件。** 先核对安装进程和控制服务均能到达同一站点，原站可登录并签发一次性登记材料，已明确指定本机普通桌面用户。切换前由原负责人核对在途任务并停止旧前台，保留历史登记。新服务首次登记会取得新 ID。
+
+站点根地址使用受信 HTTPS。配套服务支持回环时也可使用精确的 `http://127.0.0.1:端口`，十进制 1–65535，必须显式写端口，禁止前导零、尾斜线及路径。安装进程直连这一回环地址，跨机段仍由既有 HTTPS 入口验证。原站看到的 Host 与 Origin 必须匹配，会话 Cookie 必须能在本机地址正常往返。若转发拒绝登录或 Secure Cookie 无法随 HTTP 回环请求发送，安装在创建目录前停止。可用 [回环合成测试](../deploy/windows/test-loopback.ps1) 的 `-OutputDirectory` 指向空测试目录，验证登录、身份确认、单次签发与拒绝分支。
 
 1. [Windows 请求管理员授权](https://nsis.sourceforge.io/Reference/RequestExecutionLevel)。外层记录拒绝或等待超时。进入安装代码后，[核对管理员令牌](https://learn.microsoft.com/en-us/dotnet/api/system.security.principal.windowsprincipal.isinrole?view=netframework-4.8.1)，权限不足返回 15。Windows PowerShell 5.1 使用明确选择的本机普通用户，仅输入大写 YES 才传 `-system-operations`。授权安装与系统任务开关分别生效。
 2. [安装脚本](../deploy/windows/install.ps1)只接收全新目录、服务和计划任务。用 [Directory.CreateDirectory](https://learn.microsoft.com/en-us/dotnet/api/system.io.directory.createdirectory?view=netframework-4.8.1) 先限管理员和 SYSTEM。双服务登记后以 [服务 SID](https://learn.microsoft.com/en-us/windows/win32/api/winsvc/ns-winsvc-service_sid_info) 和目标 SID 通过 [icacls](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/icacls) 授权。三者对程序目录只读执行，业务身份中仅控制端可修改 Control。Work 只读执行，三者可在 runs 下建目录，修改权限仅继承到其后代。Worker 和桌面进程在各自身份下创建任务工作区，控制端负责声明产物回传、清理及明确获准的系统任务。这是共享的运行目录，跨账户有效权限及 SCM 相互查询需在实机核验。

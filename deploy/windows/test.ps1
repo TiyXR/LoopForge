@@ -26,6 +26,31 @@ foreach ($bad in 'http://example.invalid','https://u:p@example.invalid','https:/
     $result = Invoke-RunnerSetup @invalid -Step { throw 'unexpected' }
     Assert-Case ($result.code -eq 2 -and $result.stage -eq 'configuration') 'reject invalid origin'
 }
+foreach ($suffix in '0','01','65536','18090/','18090/path','18090?','18090#','-1','+1','xyz','') {
+    $bad = $settings.Clone()
+    $bad.Server = 'http://127.0.0.1:' + $suffix
+    Assert-Case ((Invoke-RunnerSetup @bad -Step { throw 'unexpected' }).code -eq 2) 'reject noncanonical port or suffix'
+}
+foreach ($url in 'http://127.0.0.1','http://127.0.0.2:18090','http://localhost:18090','http://[::1]:18090',
+    'http://2130706433:18090','http://127.1:18090','http://user@127.0.0.1:18090','http://127.0.0.1.example.invalid:18090',
+    'http://example.invalid:18090','HTTP://127.0.0.1:18090','ws://127.0.0.1:18090') {
+    $bad = $settings.Clone()
+    $bad.Server = $url
+    Assert-Case ((Invoke-RunnerSetup @bad -Step { throw 'unexpected' }).code -eq 2) 'reject other plaintext origin'
+}
+foreach ($port in 1,80,18090,19653,65535) {
+    $localSettings = $settings.Clone()
+    $localSettings.Server = "http://127.0.0.1:$port"
+    $observed = @{}
+    $result = Invoke-RunnerSetup @localSettings -Step {
+        param($stage,$layout,$argv)
+        if ($stage -eq 'owner') { $observed.Origin = $layout.Origin }
+        if ($stage -eq 'install') { $observed.Server = $argv[3] }
+        0
+    }
+    Assert-Case ($result.code -eq 0 -and $observed.Server -ceq $localSettings.Server -and
+        $observed.Origin -ceq $localSettings.Server) "preserve local origin and service argument $port"
+}
 $paths = @{ Bin="$PSScriptRoot\build.ps1"; Data="$PSScriptRoot\test.ps1" }
 Assert-Case ((Test-RunnerConflicts $paths @() @()) -eq 2) 'existing program path'
 $paths.Bin = "$PSScriptRoot\missing-bin"

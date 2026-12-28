@@ -37,10 +37,17 @@ function Invoke-RunnerSetup {
     if ($DesktopUserSid -cnotmatch '\AS-1-5-21-(?:[0-9]{1,10}-){3}[0-9]{1,10}\z') { return New-SetupResult 2 }
     try { $sid = [Security.Principal.SecurityIdentifier]::new($DesktopUserSid) } catch { return New-SetupResult 2 }
     if ($sid.Value -cne $DesktopUserSid) { return New-SetupResult 2 }
-    $uri = $null
-    if ($Server -notmatch '\Ahttps://[a-z0-9.\-:\[\]]+/?\z' -or
-        ![uri]::TryCreate($Server,[UriKind]::Absolute,[ref]$uri) -or
-        $uri.HostNameType -notin 'Dns','IPv4','IPv6' -or $uri.Port -lt 1) { return New-SetupResult 2 }
+    # Match service install and SCM readback before URI normalization can turn
+    # an alias into loopback or remove the explicit default port.
+    if ($Server -cmatch '\Ahttp://127\.0\.0\.1:([1-9][0-9]{0,4})\z' -and [int]$Matches[1] -le 65535) {
+        $origin = $Server
+    } else {
+        $uri = $null
+        if ($Server -notmatch '\Ahttps://[a-z0-9.\-:\[\]]+/?\z' -or
+            ![uri]::TryCreate($Server,[UriKind]::Absolute,[ref]$uri) -or
+            $uri.HostNameType -notin 'Dns','IPv4','IPv6' -or $uri.Port -lt 1) { return New-SetupResult 2 }
+        $origin = $uri.GetLeftPart([UriPartial]::Authority)
+    }
     foreach ($root in $ProgramFiles64,$ProgramData) {
         if ($root -notmatch '\A[A-Za-z]:\\[^":*?<>|\x00-\x1f/]+\z' -or
             $root -match '[. ](\\|$)') { return New-SetupResult 2 }
@@ -49,7 +56,7 @@ function Invoke-RunnerSetup {
     $data = Join-Path $ProgramData 'TiyLoop\Runner'
     if ($bin -eq $data) { return New-SetupResult 2 }
     $layout = @{
-        Origin=$uri.GetLeftPart([UriPartial]::Authority)
+        Origin=$origin
         DesktopUserSid=$sid
         Bin=$bin
         Data=$data

@@ -3,7 +3,7 @@ $ErrorActionPreference = 'Stop'
 try {
     . "$PSScriptRoot\install.ps1"
     if (!(Test-RunnerElevation)) { exit 15 }
-    $server = Read-Host 'Site HTTPS root'
+    $server = Read-Host 'Site HTTPS root or http://127.0.0.1:port'
     $name = Read-Host 'Local desktop user name'
     if ([string]::IsNullOrWhiteSpace($name) -or [Management.Automation.WildcardPattern]::ContainsWildcardCharacters($name)) { exit 2 }
     $user = Get-LocalUser -Name $name

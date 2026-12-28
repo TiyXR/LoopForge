@@ -3,9 +3,12 @@ function New-RunnerSiteClient([string]$Origin) {
     Add-Type -AssemblyName System.Net.Http
     $handler = [Net.Http.HttpClientHandler]::new()
     $handler.AllowAutoRedirect = $false
+    $local = $Origin.StartsWith('http://',[StringComparison]::Ordinal)
+    if ($local) { $handler.UseProxy = $false }
     $handler.CookieContainer = [Net.CookieContainer]::new()
     $client = [Net.Http.HttpClient]::new($handler)
     $client.BaseAddress = [uri]$Origin
+    if ($local) { $client.DefaultRequestHeaders.Host = $Origin.Substring('http://'.Length) }
     $client.Timeout = [TimeSpan]::FromSeconds(25)
     $client.DefaultRequestHeaders.Add('Origin',$Origin)
     return $client
