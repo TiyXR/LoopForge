@@ -14,6 +14,8 @@ const (
 	WindowsSystemCapability    = "windows-system-v1"
 	WindowsExecutionBackground = "background"
 	WindowsExecutionSystem     = "system"
+	WindowsExecutionDesktop    = "desktop"
+	WindowsDesktopProvider     = "windows-desktop"
 	WindowsDirectPrefix        = "windows-direct-"
 )
 
@@ -32,8 +34,19 @@ func (n WorkflowNode) ValidateWindowsExecution(direct bool) error {
 	if n.WindowsExecution == "" {
 		return nil
 	}
-	if !direct || n.Type != "script" || (n.WindowsExecution != WindowsExecutionBackground && n.WindowsExecution != WindowsExecutionSystem) {
-		return fmt.Errorf("node %s requires a Windows direct script with windowsExecution background or system", n.ID)
+	if !direct || n.Type != "script" {
+		return fmt.Errorf("node %s windowsExecution requires a Windows direct script", n.ID)
+	}
+	switch n.WindowsExecution {
+	case WindowsExecutionBackground, WindowsExecutionSystem:
+	case WindowsExecutionDesktop:
+		for _, output := range n.ArtifactOutputs {
+			if !SafeWorkspaceRelPath(output.Path) || strings.Contains(output.Path, ":") || !strings.HasSuffix(strings.ToLower(output.Path), ".png") {
+				return fmt.Errorf("node %s requires workspace-relative desktop PNG outputs", n.ID)
+			}
+		}
+	default:
+		return fmt.Errorf("node %s has invalid windowsExecution %q", n.ID, n.WindowsExecution)
 	}
 	return nil
 }
@@ -57,6 +70,19 @@ func (wf WorkflowDefinition) ValidateDirectSelection(p SandboxProfile) error {
 		return fmt.Errorf("Windows direct execution requires explicit directRunnerId %q on a private workflow in the same project", p.DirectRunnerID)
 	}
 	return nil
+}
+
+// Offline means the configured desktop is waiting for an interactive session.
+// An absent or disabled provider cannot accept desktop workflows.
+func (r Runner) WindowsDesktopStatus() string {
+	if r.SupportsWindowsDirect() {
+		for _, rt := range r.Runtimes {
+			if rt.Provider == WindowsDesktopProvider && (rt.Status == RuntimeStatusOnline || rt.Status == RuntimeStatusOffline) {
+				return rt.Status
+			}
+		}
+	}
+	return RuntimeStatusDisabled
 }
 
 func (r Runner) SupportsWindowsDirect() bool {

@@ -20,6 +20,7 @@ import (
 var (
 	ErrRunnerTaskNotClaimable = errors.New("runner task is not claimable")
 	ErrRunnerTaskLeaseLost    = errors.New("runner task lease ownership changed")
+	ErrDesktopOutput          = errors.New("desktop outputs require fresh, declared files from a successful attempt")
 	ErrRunnerNotFound         = errors.New("runner not found")
 	ErrRunnerRenameForbidden  = errors.New("只能重命名自己绑定的执行机器")
 )
@@ -645,22 +646,39 @@ func (r *RunnersRepo) RunnerTasks() []domain.RunnerTask {
 	return out
 }
 
-// RunnerTaskAvailable checks for eligible queued work without taking a lease.
-func (r *RunnersRepo) RunnerTaskAvailable(runnerID string, providers []string) (bool, error) {
-	if strings.TrimSpace(runnerID) == "" || len(providers) == 0 {
-		return false, nil
-	}
+// A previous long poll can still include the desktop after logout. Recheck
+// the latest heartbeat before selecting a task, under the lease transaction
+// for actual claims. Keep all ordinary providers eligible.
+func (r *RunnersRepo) claimProviders(tx *gorm.DB, runnerID string, providers []string) ([]string, error) {
 	allowed := make([]string, 0, len(providers))
 	for _, provider := range providers {
 		if provider = strings.TrimSpace(provider); provider != "" {
 			allowed = append(allowed, provider)
 		}
 	}
-	if len(allowed) == 0 {
+	if slices.Contains(allowed, domain.WindowsDesktopProvider) {
+		row, err := r.lockRunner(tx, runnerID)
+		if err != nil {
+			return nil, err
+		}
+		if runnerFromRow(row).WindowsDesktopStatus() != domain.RuntimeStatusOnline {
+			allowed = slices.DeleteFunc(allowed, func(p string) bool { return p == domain.WindowsDesktopProvider })
+		}
+	}
+	return allowed, nil
+}
+
+// RunnerTaskAvailable checks for eligible queued work without taking a lease.
+func (r *RunnersRepo) RunnerTaskAvailable(runnerID string, providers []string) (bool, error) {
+	if strings.TrimSpace(runnerID) == "" || len(providers) == 0 {
 		return false, nil
 	}
+	allowed, err := r.claimProviders(r.DB, runnerID, providers)
+	if err != nil || len(allowed) == 0 {
+		return false, err
+	}
 	var rows []runnerTaskRow
-	err := r.DB.Select("id").Where("status = ? AND (runner_id = '' OR runner_id = ?) AND provider IN ?", domain.RunnerTaskQueued, runnerID, allowed).Limit(1).Find(&rows).Error
+	err = r.DB.Select("id").Where("status = ? AND (runner_id = '' OR runner_id = ?) AND provider IN ?", domain.RunnerTaskQueued, runnerID, allowed).Limit(1).Find(&rows).Error
 	return len(rows) > 0, err
 }
 
@@ -675,18 +693,13 @@ func (r *RunnersRepo) ClaimRunnerTask(runnerID string, providers []string, now t
 	if len(providers) == 0 {
 		return domain.RunnerTask{}, false, nil
 	}
-	allowed := make([]string, 0, len(providers))
-	for _, p := range providers {
-		if p = strings.TrimSpace(p); p != "" {
-			allowed = append(allowed, p)
-		}
-	}
-	if len(allowed) == 0 {
-		return domain.RunnerTask{}, false, nil
-	}
 	var claimed domain.RunnerTask
 	var found bool
 	err := r.DB.Transaction(func(tx *gorm.DB) error {
+		allowed, err := r.claimProviders(tx, runnerID, providers)
+		if err != nil || len(allowed) == 0 {
+			return err
+		}
 		var rows []runnerTaskRow
 		// Select only what the lease update needs; see RunnerTasks.
 		if err := r.locking(tx).Select("id", "attempt").
@@ -736,6 +749,15 @@ func (r *RunnersRepo) StartRunnerTask(id, runnerID string, now time.Time) error 
 			return ErrRunnerTaskLeaseLost
 		}
 		task := runnerTaskFromRow(row)
+		if task.Provider == domain.WindowsDesktopProvider {
+			var runner runnerRow
+			if err := tx.Where("id = ?", runnerID).Take(&runner).Error; err != nil {
+				return err
+			}
+			if runnerFromRow(runner).WindowsDesktopStatus() != domain.RuntimeStatusOnline {
+				return ErrRunnerTaskLeaseLost
+			}
+		}
 		task.Status = domain.RunnerTaskRunning
 		if task.StartedAt == nil {
 			started := now
@@ -792,6 +814,22 @@ func (r *RunnersRepo) CompleteRunnerTask(id, runnerID, status string, exitCode *
 			return ErrRunnerTaskLeaseLost
 		}
 		task := runnerTaskFromRow(row)
+		if task.Provider == domain.WindowsDesktopProvider {
+			if len(artifacts) != 0 {
+				return ErrDesktopOutput
+			}
+			if outputs != nil {
+				if len(outputs.Files)+len(outputs.Patches)+len(outputs.Recovered) != 0 {
+					return ErrDesktopOutput
+				}
+				for rel := range outputs.FileBlobs {
+					if status != domain.RunnerTaskSuccess || exitCode == nil || *exitCode != 0 || task.StartedAt == nil || task.DesiredState != "" || task.Invocation == nil ||
+						!slices.Contains(task.Invocation.OutputFiles, rel) || !slices.Contains(outputs.FreshOutputFiles, rel) {
+						return ErrDesktopOutput
+					}
+				}
+			}
+		}
 		task.Status = status
 		task.ExitCode = exitCode
 		task.Result = result
@@ -933,13 +971,15 @@ func (r *RunnersRepo) ExpireRunnerTasks(now time.Time) ([]domain.RunnerTask, err
 				return err
 			}
 			online := make(map[string]bool, len(runners))
+			desktop := make(map[string]bool, len(runners))
 			for _, rr := range runners {
 				if rr.Status == domain.RunnerStatusOnline {
 					online[rr.ID] = true
+					desktop[rr.ID] = runnerFromRow(rr).WindowsDesktopStatus() != domain.RuntimeStatusDisabled
 				}
 			}
 			for _, row := range queuedRows {
-				if online[row.RunnerID] {
+				if online[row.RunnerID] && (row.Provider != domain.WindowsDesktopProvider || desktop[row.RunnerID]) {
 					continue
 				}
 				task := runnerTaskFromRow(row)
@@ -948,6 +988,9 @@ func (r *RunnersRepo) ExpireRunnerTasks(now time.Time) ([]domain.RunnerTask, err
 				}
 				task.Status = domain.RunnerTaskFailed
 				task.Error = "execution machine went offline before claiming task"
+				if online[row.RunnerID] {
+					task.Error = "execution machine no longer supports windows-desktop"
+				}
 				completed := now
 				task.CompletedAt = &completed
 				task.LeaseOwner = ""

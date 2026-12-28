@@ -436,3 +436,69 @@ func TestRunnerSessionLookup(t *testing.T) {
 		t.Fatal("expired session resolved")
 	}
 }
+
+func TestWindowsDesktopQueue(t *testing.T) {
+	s := newTestRunner(t)
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	const desktop = "windows-desktop"
+	r := domain.Runner{ID: "win", Name: "win", OS: "windows", Status: domain.RunnerStatusOnline, RunnerVersion: domain.RunnerVersionDockerExit, Runtimes: []domain.RunnerRuntime{
+		{Provider: "terminal", Status: "online", Capabilities: []string{domain.WindowsDirectCapability}},
+		{Provider: desktop, Status: "offline"},
+	}}
+	must(s.PutRunner(r))
+	queue := func(id, provider string) {
+		must(s.PutRunnerTask(domain.RunnerTask{ID: id, RunnerID: r.ID, Provider: provider, MaxAttempts: 1}))
+	}
+	queue("screen", desktop)
+	providers := []string{desktop, "terminal"}
+	ok, err := s.RunnerTaskAvailable(r.ID, providers)
+	must(err)
+	if ok {
+		t.Error("offline desktop announced available")
+	}
+	claim := func(want string) {
+		t.Helper()
+		task, ok, err := s.ClaimRunnerTask(r.ID, providers, time.Now(), time.Minute)
+		must(err)
+		if task.ID != want || ok != (want != "") {
+			t.Errorf("claimed %q, want %q", task.ID, want)
+		}
+	}
+	claim("")
+	queue("ordinary", "terminal")
+	claim("ordinary")
+	if v, _ := s.RunnerTask("screen"); v.Status != domain.RunnerTaskQueued || v.Attempt != 0 {
+		t.Errorf("desktop status=%s attempt=%d", v.Status, v.Attempt)
+	}
+	must(s.CancelRunnerTask("screen", time.Now()))
+	if v, _ := s.RunnerTask("screen"); v.Status != domain.RunnerTaskCanceled {
+		t.Error("waiting cancellation failed")
+	}
+	queue("ready", desktop)
+	r.Runtimes[1].Status = "online"
+	must(s.PutRunner(r))
+	claim("ready")
+	r.Runtimes[1].Status = "offline"
+	must(s.PutRunner(r))
+	if err := s.StartRunnerTask("ready", r.ID, time.Now()); err != ErrRunnerTaskLeaseLost {
+		t.Fatal("started after logout", err)
+	}
+	queue("waiting", desktop)
+	_, err = s.ExpireRunnerTasks(time.Now().Add(3 * time.Minute))
+	must(err)
+	if v, _ := s.RunnerTask("waiting"); v.Status != domain.RunnerTaskQueued {
+		t.Fatal("expired configured desktop")
+	}
+	r.Runtimes[1].Status = domain.RuntimeStatusDisabled
+	must(s.PutRunner(r))
+	_, err = s.ExpireRunnerTasks(time.Now().Add(3 * time.Minute))
+	must(err)
+	if v, _ := s.RunnerTask("waiting"); v.Status != domain.RunnerTaskFailed {
+		t.Fatal("waited for unsupported desktop")
+	}
+}

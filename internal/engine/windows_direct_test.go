@@ -1,6 +1,8 @@
 package engine
 
 import (
+	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -211,5 +213,69 @@ func TestWindowsSystemDispatch(t *testing.T) {
 		sb := &runEnvironment{sandbox: &cvESandbox{id: "sb", workspace: t.TempDir()}}
 		_, err = e.dispatchRunnerScript(t.Context(), r.ID, tc.run, tc.run.Generation, node.ID, runnerWorkspaceRel(tc.run, node.ID), "powershell", node.Script, "", nil, sb, "", "", "", domain.AgentAssetBundle{}, nil, node.ScriptArgs...)
 		must(err)
+	}
+}
+
+func TestWindowsDesktopDispatch(t *testing.T) {
+	s, err := repo.OpenTest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.Close)
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	e := New(s, nil)
+	e.ConfigureExecution("", "", 0, false)
+	p := domain.Project{ID: "p", OwnerID: 801}
+	must(s.PutProject(p))
+	r := domain.Runner{ID: "win", Name: "win", OwnerUserID: p.OwnerID, OS: "windows", Status: domain.RunnerStatusOnline, RunnerVersion: domain.RunnerVersionDockerExit, Runtimes: []domain.RunnerRuntime{{Provider: "terminal", Status: "online", Capabilities: []string{domain.WindowsDirectCapability}}}}
+	must(s.PutRunner(r))
+	must(s.SetRunnerSharedProjects(r.ID, p.OwnerID, []string{p.ID}))
+	profile := domain.SandboxProfile{ID: "windows-direct-p-win", Name: "Windows", Driver: domain.SandboxDriverWindowsDirect, DirectRunnerID: r.ID, ProjectID: p.ID}
+	must(s.PutSandbox(profile))
+	node := domain.WorkflowNode{ID: "step", Type: "script", Script: "echo ok", ExecutionRunnerID: r.ID, WindowsExecution: domain.WindowsExecutionDesktop, ArtifactOutputs: []domain.ArtifactContract{{Name: "window", Path: "window.png", Required: true}}}
+	wf := domain.WorkflowDefinition{ID: "wf", Name: "wf", ProjectID: p.ID, SandboxProfileID: profile.ID, DirectRunnerID: r.ID, Nodes: []domain.WorkflowNode{node}}
+	must(s.PutWorkflow(wf))
+	ec := domain.TelemetryContext{ProjectID: p.ID, ResponsibleUserID: p.OwnerID}
+	if _, err := e.PreflightSOPRun(t.Context(), wf.ID, nil, ec); err == nil {
+		t.Fatal("unsupported desktop")
+	}
+	r.Runtimes = append(r.Runtimes, domain.RunnerRuntime{Provider: domain.WindowsDesktopProvider, Status: domain.RuntimeStatusOffline})
+	must(s.PutRunner(r))
+	_, err = e.PreflightSOPRun(t.Context(), wf.ID, nil, ec)
+	must(err)
+	run, err := e.StartWithRepositories(t.Context(), wf.ID, "", nil, ec)
+	must(err)
+	wf, _ = s.Workflow(wf.ID)
+	wf.Nodes[0].WindowsExecution = ""
+	must(s.PutWorkflow(wf))
+	e.ConfigureExecution("desktop-test", "host", time.Minute, true)
+	run = leaseRunnerDispatch(t, e, run)
+	sb := &runEnvironment{sandbox: &cvESandbox{id: "sb", workspace: t.TempDir()}}
+	sb.beginReportedOutputs(node.ID, nil).transfer = true
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	var notified, waiting bool
+	e.SetRunnerDispatchNotify(func(p string) { notified = p == domain.WindowsDesktopProvider })
+	_, err = e.dispatchRunnerScript(ctx, r.ID, run, run.Generation, node.ID, runnerWorkspaceRel(run, node.ID), "powershell", node.Script, "", node.ArtifactOutputs, sb, "", "", "", domain.AgentAssetBundle{}, func(ev domain.TelemetryEvent) {
+		if ev.Name == "runner.waiting_desktop" && ev.Message == "等待桌面" {
+			waiting = true
+			cancel()
+		}
+	})
+	if !errors.Is(err, context.Canceled) || !notified || !waiting {
+		t.Fatalf("notified=%v waiting=%v err=%v", notified, waiting, err)
+	}
+	tasks := s.RunnerTasks()
+	if len(tasks) != 1 || tasks[0].Status != domain.RunnerTaskCanceled || tasks[0].Attempt != 0 {
+		t.Fatal("waiting task not canceled")
+	}
+	task, _ := s.RunnerTask(tasks[0].ID)
+	if task.Provider != domain.WindowsDesktopProvider || task.Action != "" || task.Invocation == nil || !task.Invocation.ArtifactTransfer || len(task.Invocation.FreshOutputFiles) != 1 || task.Invocation.FreshOutputFiles[0] != "window.png" {
+		t.Fatal("lost desktop projection")
 	}
 }

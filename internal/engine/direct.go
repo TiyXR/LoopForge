@@ -21,6 +21,12 @@ func (e *Engine) ValidateDirectClaim(task domain.RunnerTask, runnerID string) er
 	if err := e.requireDirectBinding(run.WorkflowSnapshot, run.ExecutionContext, frozen.Profile); err != nil {
 		return err
 	}
+	if task.Provider == domain.WindowsDesktopProvider {
+		r, _ := e.repo.Runner(runnerID)
+		if r.WindowsDesktopStatus() != domain.RuntimeStatusOnline {
+			return fmt.Errorf("等待桌面")
+		}
+	}
 	expected, err := directScriptAction(run, task)
 	if err != nil {
 		return err
@@ -31,11 +37,15 @@ func (e *Engine) ValidateDirectClaim(task domain.RunnerTask, runnerID string) er
 	return nil
 }
 
-// Only the frozen node can opt into a system action. Check the same payload
+// Only the frozen node can opt into a system or desktop script. Check the same payload
 // before enqueue and after lease, without consulting the editable workflow.
 func directScriptAction(run domain.Run, task domain.RunnerTask) (string, error) {
 	node := nodesByID(run.WorkflowSnapshot)[task.NodeID]
-	if node.WindowsExecution != domain.WindowsExecutionSystem {
+	desktop := node.WindowsExecution == domain.WindowsExecutionDesktop
+	if desktop != (task.Provider == domain.WindowsDesktopProvider) {
+		return "", fmt.Errorf("Windows desktop provider does not match frozen node")
+	}
+	if !desktop && node.WindowsExecution != domain.WindowsExecutionSystem {
 		return "", nil
 	}
 	language := node.ScriptLanguage
@@ -43,10 +53,20 @@ func directScriptAction(run domain.Run, task domain.RunnerTask) (string, error) 
 		language = "powershell"
 	}
 	inv := task.Invocation
-	if node.Type != "script" || task.Provider != "terminal" || task.MaxAttempts != 1 || task.Command == "" || task.Command != node.Script ||
+	if node.Type != "script" || (!desktop && task.Provider != "terminal") || task.MaxAttempts != 1 || task.Command == "" || task.Command != node.Script ||
 		!slices.Equal(task.Args, node.ScriptArgs) || task.Workspace != runnerWorkspaceRel(run, node.ID) ||
 		inv == nil || inv.RunID != run.ID || inv.NodeID != node.ID || inv.DirectScriptLanguage != language {
-		return "", fmt.Errorf("Windows system task does not match frozen script %q", node.ID)
+		return "", fmt.Errorf("Windows task does not match frozen script %q", node.ID)
+	}
+	if desktop {
+		if task.Action != "" || task.Prompt != "" || inv.HumanContext != "" || len(task.ProjectCredentialIDs) != 0 || len(task.ProjectCredentialEnv) != 0 ||
+			inv.Repository != nil || len(inv.Repositories)+len(inv.Inputs)+len(inv.ArchivedFiles)+len(inv.StaleInputs)+len(inv.Artifacts) != 0 ||
+			len(inv.MCPCallServers)+len(inv.Assets.MCPServers)+len(inv.Assets.MCPFiles) != 0 || inv.ArtifactDirectory != "" || inv.GateResultPath != "" ||
+			!inv.ReportOutputs || !inv.ArtifactTransfer || inv.RecoverOutputs || len(inv.RetainedOutputSHA256) != 0 ||
+			!slices.Equal(inv.OutputFiles, artifactOutputFiles(run, node)) || !slices.Equal(inv.FreshOutputFiles, inv.OutputFiles) {
+			return "", fmt.Errorf("invalid desktop script inputs or window outputs for %q", node.ID)
+		}
+		return "", nil
 	}
 	return domain.RunnerTaskActionWindowsSystemScript, nil
 }
@@ -67,9 +87,10 @@ func (e *Engine) requireDirectBinding(wf domain.WorkflowDefinition, ec domain.Te
 	if ec.WorkspaceRunID != "" || ec.ParentRunID != "" {
 		return fmt.Errorf("Windows direct execution requires a new workspace")
 	}
-	system := false
+	system, desktop := false, false
 	for _, node := range wf.Nodes {
 		system = system || node.WindowsExecution == domain.WindowsExecutionSystem
+		desktop = desktop || node.WindowsExecution == domain.WindowsExecutionDesktop
 		if node.Type != "script" && node.Type != "command" {
 			continue
 		}
@@ -83,6 +104,9 @@ func (e *Engine) requireDirectBinding(wf domain.WorkflowDefinition, ec domain.Te
 	r, _ := e.repo.Runner(p.DirectRunnerID)
 	if !r.SupportsWindowsDirect() {
 		return fmt.Errorf("runner %q does not advertise %s", r.ID, domain.WindowsDirectCapability)
+	}
+	if desktop && r.WindowsDesktopStatus() == domain.RuntimeStatusDisabled {
+		return fmt.Errorf("runner %q does not support %s", r.ID, domain.WindowsDesktopProvider)
 	}
 	if system && !r.SupportsWindowsSystem() {
 		return fmt.Errorf("runner %q does not advertise %s", r.ID, domain.WindowsSystemCapability)
