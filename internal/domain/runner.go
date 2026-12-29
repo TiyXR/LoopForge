@@ -582,6 +582,9 @@ type RunnerTask struct {
 	CompletedAt  *time.Time `json:"completedAt,omitempty"`
 	CreatedAt    time.Time  `json:"createdAt"`
 	UpdatedAt    time.Time  `json:"updatedAt"`
+	// ProcessTreeExitedAttempt is set only for the claim whose Windows Job
+	// was observed empty. It says nothing about other workspace writers.
+	ProcessTreeExitedAttempt int `json:"processTreeExitedAttempt,omitempty"`
 	// RunID/NodeID link a task to a workflow execution. Runner events for a
 	// linked task are bridged into the run timeline (adapter runner-v1).
 	RunID      string            `json:"runId,omitempty"`

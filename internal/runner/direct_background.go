@@ -262,7 +262,7 @@ func (d *Daemon) dispatchBackground(ctx context.Context, t domain.RunnerTask) Co
 		if err != nil {
 			result = unknown()
 		} else if codex {
-			if !validDesktopCodexResult(input.Invocation, result) {
+			if !validDesktopCodexResult(input, result) {
 				result = unknown()
 			} else if result.Outputs != nil && work.Err() == nil {
 				d.uploadTaskOutputs(work, input, result.Outputs)
@@ -349,7 +349,7 @@ func desktopOutputBaseline(t domain.RunnerTask) (runtime.ArtifactOutputBaseline,
 }
 
 func validBackgroundResult(r CompleteRequest) bool {
-	if r.Outputs != nil || len(r.Artifacts) > 0 {
+	if r.Outputs != nil || len(r.Artifacts) > 0 || r.ProcessTreeExitedAttempt != 0 {
 		return false
 	}
 	switch r.Status {

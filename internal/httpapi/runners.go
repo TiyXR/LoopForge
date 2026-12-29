@@ -1416,12 +1416,13 @@ func (h *runnersHandlers) runnerTaskComplete(c *gin.Context) {
 		return
 	}
 	var input struct {
-		Status    string                    `json:"status"`
-		ExitCode  *int                      `json:"exitCode"`
-		Result    string                    `json:"result"`
-		Error     string                    `json:"error"`
-		Artifacts map[string]string         `json:"artifacts"`
-		Outputs   *domain.RunnerTaskOutputs `json:"outputs"`
+		Status                   string                    `json:"status"`
+		ExitCode                 *int                      `json:"exitCode"`
+		Result                   string                    `json:"result"`
+		Error                    string                    `json:"error"`
+		Artifacts                map[string]string         `json:"artifacts"`
+		Outputs                  *domain.RunnerTaskOutputs `json:"outputs"`
+		ProcessTreeExitedAttempt int                       `json:"processTreeExitedAttempt"`
 	}
 	// Legacy runners still post several inline files in one completion.
 	if !decodeLimit(c, &input, 16<<20) {
@@ -1429,6 +1430,10 @@ func (h *runnersHandlers) runnerTaskComplete(c *gin.Context) {
 	}
 	if input.Status == "" {
 		input.Status = domain.RunnerTaskSuccess
+	}
+	if input.ProcessTreeExitedAttempt != 0 && (runner.OS != "windows" || input.ProcessTreeExitedAttempt < 1) {
+		c.JSON(http.StatusBadRequest, map[string]string{"error": repo.ErrRunnerTaskProcessTreeExit.Error()})
+		return
 	}
 	if len(input.Artifacts) > 64 {
 		c.JSON(http.StatusBadRequest, map[string]string{"error": "单次最多上报 64 个产物文件"})
@@ -1447,8 +1452,8 @@ func (h *runnersHandlers) runnerTaskComplete(c *gin.Context) {
 	if input.Outputs != nil && (len(input.Outputs.FileBlobs) != 0 || len(input.Outputs.FileErrors) != 0) && !h.validateRunnerOutputTransfer(c, runner.ID, input.Outputs) {
 		return
 	}
-	if err := h.repo.CompleteRunnerTask(c.Param("id"), runner.ID, input.Status, input.ExitCode, input.Result, input.Error, input.Artifacts, input.Outputs, time.Now().UTC()); err != nil {
-		if err == repo.ErrDesktopOutput {
+	if err := h.repo.CompleteRunnerTask(c.Param("id"), runner.ID, input.Status, input.ExitCode, input.Result, input.Error, input.Artifacts, input.Outputs, time.Now().UTC(), input.ProcessTreeExitedAttempt); err != nil {
+		if err == repo.ErrDesktopOutput || err == repo.ErrRunnerTaskProcessTreeExit {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}

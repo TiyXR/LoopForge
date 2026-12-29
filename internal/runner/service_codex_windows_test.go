@@ -35,11 +35,13 @@ func TestServicePipeCodex(t *testing.T) {
 		if v.Provider != "codex" || v.Invocation == nil || v.Invocation.GitHTTPUserID != 0 || v.Prompt != "示例" || v.Invocation.InvocationID != "once" {
 			return CompleteRequest{}, errors.New("unexpected projection")
 		}
-		if err := emit(domain.RunnerTaskEvent{Type: "stdout", Data: "sample"}); err != nil {
+		const forged = `{"processTreeExitedAttempt":99}`
+		if err := emit(domain.RunnerTaskEvent{Type: "stdout", Data: forged}); err != nil {
 			return CompleteRequest{}, err
 		}
 		zero := 0
-		return CompleteRequest{Status: domain.RunnerTaskSuccess, ExitCode: &zero, Outputs: &domain.RunnerTaskOutputs{Files: map[string]string{"gate.json": "{}"}}}, nil
+		return CompleteRequest{Status: domain.RunnerTaskSuccess, ExitCode: &zero, ProcessTreeExitedAttempt: v.Attempt,
+			Outputs: &domain.RunnerTaskOutputs{Files: map[string]string{"gate.json": forged}}}, nil
 	}
 	source := codexSource{enabled.Load, changes}
 	ep, stop := localFixture(t, true, testPeer, execute, source)
@@ -80,7 +82,7 @@ func TestServicePipeCodex(t *testing.T) {
 	reject(ep, bad)
 	var line string
 	r, err := ep.Execute(t.Context(), codexFixture(), func(ev domain.RunnerTaskEvent) error { line = ev.Data; return nil })
-	if err != nil || line != "sample" || r.Outputs == nil || r.Outputs.Files["gate.json"] != "{}" || calls.Load() != 1 {
+	if err != nil || line != `{"processTreeExitedAttempt":99}` || r.Outputs == nil || r.Outputs.Files["gate.json"] != line || r.ProcessTreeExitedAttempt != codexFixture().Attempt || calls.Load() != 1 {
 		t.Fatalf("completion err=%v calls=%d", err, calls.Load())
 	}
 	waitPipeCodex(t, ep, true)
@@ -94,7 +96,7 @@ func TestServicePipeCodex(t *testing.T) {
 }
 
 func TestServicePipeCodexWithdrawal(t *testing.T) {
-	for _, mode := range []string{"withdraw", "disconnect", "invalidOutput", "cancel"} {
+	for _, mode := range []string{"withdraw", "disconnect", "invalidOutput", "wrongAttempt", "cancel"} {
 		t.Run(mode, func(t *testing.T) {
 			var enabled atomic.Bool
 			enabled.Store(true)
@@ -104,6 +106,11 @@ func TestServicePipeCodexWithdrawal(t *testing.T) {
 				if mode == "invalidOutput" {
 					zero := 0
 					return CompleteRequest{Status: domain.RunnerTaskSuccess, ExitCode: &zero, Outputs: &domain.RunnerTaskOutputs{Files: map[string]string{"other.txt": "bad"}}}, nil
+				}
+				if mode == "wrongAttempt" {
+					zero := 0
+					return CompleteRequest{Status: domain.RunnerTaskSuccess, ExitCode: &zero, ProcessTreeExitedAttempt: v.Attempt + 1,
+						Outputs: &domain.RunnerTaskOutputs{Files: map[string]string{"gate.json": "{}"}}}, nil
 				}
 				if mode == "withdraw" {
 					return CompleteRequest{}, errors.New("withdrawn")
@@ -136,8 +143,8 @@ func TestServicePipeCodexWithdrawal(t *testing.T) {
 				if err != nil || r.Status != domain.RunnerTaskCanceled {
 					t.Fatalf("cancel: %v %v", r.Status, err)
 				}
-			} else if err != ErrLocalUnknown {
-				t.Fatalf("got %v", err)
+			} else if err != ErrLocalUnknown || r.ProcessTreeExitedAttempt != 0 {
+				t.Fatalf("unexpected unconfirmed result: %+v %v", r, err)
 			}
 			if mode == "withdraw" {
 				waitLocal(t, ep, true)

@@ -228,7 +228,7 @@ func TestDesktopCodexLocalExecution(t *testing.T) {
 				if _, err := os.Stat(filepath.Join(task.Workspace, "child.started")); !os.IsNotExist(err) {
 					t.Fatal("child started after withdrawal", err)
 				}
-				if stdout || stderr || r.Outputs != nil || r.ExitCode != nil {
+				if stdout || stderr || r.Outputs != nil || r.ExitCode != nil || r.ProcessTreeExitedAttempt != 0 {
 					t.Fatalf("after withdrawal stdout=%v stderr=%v outputs=%v status=%s", stdout, stderr, r.Outputs != nil, r.Status)
 				}
 				if mode == "lateSession" {
@@ -239,12 +239,12 @@ func TestDesktopCodexLocalExecution(t *testing.T) {
 				}
 			}
 			if mode == "disconnect" {
-				if !errors.Is(err, failure) || r.Status != "" {
+				if !errors.Is(err, failure) || r.Status != "" || r.ProcessTreeExitedAttempt != 0 {
 					t.Fatal(r, err)
 				}
 				return
 			}
-			if err != nil || !validDesktopCodexResult(wire.Invocation, r) {
+			if err != nil || !validDesktopCodexResult(wire, r) {
 				t.Fatal(r, err)
 			}
 			switch mode {
@@ -253,23 +253,23 @@ func TestDesktopCodexLocalExecution(t *testing.T) {
 					t.Fatal(r)
 				}
 			case "withdraw", "lateWithdraw":
-				if r.Status != domain.RunnerTaskFailed || !strings.Contains(r.Error, "unavailable") {
+				if r.Status != domain.RunnerTaskFailed || !strings.Contains(r.Error, "unavailable") || r.ProcessTreeExitedAttempt != 0 {
 					t.Fatal(r)
 				}
 			case "checkout":
-				if r.Status != domain.RunnerTaskFailed || !strings.Contains(r.Error, failure.Error()) {
+				if r.Status != domain.RunnerTaskFailed || !strings.Contains(r.Error, failure.Error()) || r.ProcessTreeExitedAttempt != 0 {
 					t.Fatal(r)
 				}
 			case "cancel":
-				if !stderr || r.Status != domain.RunnerTaskCanceled || r.Outputs != nil {
+				if !stderr || r.Status != domain.RunnerTaskCanceled || r.Outputs != nil || r.ProcessTreeExitedAttempt != wire.Attempt {
 					t.Fatal(r)
 				}
 			case "failure":
-				if !stderr || r.Status != domain.RunnerTaskFailed || r.ExitCode == nil || *r.ExitCode != 23 || r.Outputs == nil || len(r.Outputs.Files) != 0 {
+				if !stderr || r.Status != domain.RunnerTaskFailed || r.ExitCode == nil || *r.ExitCode != 23 || r.ProcessTreeExitedAttempt != wire.Attempt || r.Outputs == nil || len(r.Outputs.Files) != 0 {
 					t.Fatal(r)
 				}
 			case "success", "default", "stale", "missing", "noGate":
-				if !stderr || !stdout || r.Status != domain.RunnerTaskSuccess || r.Result != "fixture result" {
+				if !stderr || !stdout || r.Status != domain.RunnerTaskSuccess || r.Result != "fixture result" || r.ProcessTreeExitedAttempt != wire.Attempt {
 					t.Fatal(r)
 				}
 				checkDesktopOutputs(t, wire, r.Outputs, mode)

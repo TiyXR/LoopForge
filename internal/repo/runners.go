@@ -18,11 +18,12 @@ import (
 // durable: a runner disconnect only affects delivery, never the task itself.
 
 var (
-	ErrRunnerTaskNotClaimable = errors.New("runner task is not claimable")
-	ErrRunnerTaskLeaseLost    = errors.New("runner task lease ownership changed")
-	ErrDesktopOutput          = errors.New("desktop outputs require fresh, declared files from a successful attempt")
-	ErrRunnerNotFound         = errors.New("runner not found")
-	ErrRunnerRenameForbidden  = errors.New("只能重命名自己绑定的执行机器")
+	ErrRunnerTaskNotClaimable    = errors.New("runner task is not claimable")
+	ErrRunnerTaskLeaseLost       = errors.New("runner task lease ownership changed")
+	ErrRunnerTaskProcessTreeExit = errors.New("process tree exit observation requires a started Windows Desktop Codex task")
+	ErrDesktopOutput             = errors.New("desktop outputs require fresh, declared files from a successful attempt")
+	ErrRunnerNotFound            = errors.New("runner not found")
+	ErrRunnerRenameForbidden     = errors.New("只能重命名自己绑定的执行机器")
 )
 
 type runnerTaskPayload struct {
@@ -46,8 +47,9 @@ type runnerTaskPayload struct {
 	// Artifacts holds artifact content uploaded by the runner at completion
 	// (name → file content) so the engine can write them into the run
 	// workspace and reuse the existing verification/handoff pipeline.
-	Artifacts map[string]string         `json:"artifacts,omitempty"`
-	Outputs   *domain.RunnerTaskOutputs `json:"outputs,omitempty"`
+	Artifacts                map[string]string         `json:"artifacts,omitempty"`
+	Outputs                  *domain.RunnerTaskOutputs `json:"outputs,omitempty"`
+	ProcessTreeExitedAttempt int                       `json:"processTreeExitedAttempt,omitempty"`
 
 	ProjectCredentialIDs []string `json:"projectCredentialIds,omitempty"`
 }
@@ -132,6 +134,7 @@ func runnerTaskFromRow(row runnerTaskRow) domain.RunnerTask {
 		t.IntegrationLabel = p.IntegrationLabel
 		t.Artifacts = p.Artifacts
 		t.Outputs = p.Outputs
+		t.ProcessTreeExitedAttempt = p.ProcessTreeExitedAttempt
 	}
 	return t
 }
@@ -150,7 +153,8 @@ func runnerTaskPayloadBytes(v domain.RunnerTask) []byte {
 		Invocation: v.Invocation, Sandbox: v.Sandbox, Command: v.Command, Action: v.Action,
 		PreviewArchive: v.PreviewArchive, WorkBranchMessage: v.WorkBranchMessage, Artifacts: v.Artifacts,
 		Outputs: v.Outputs, IntegrationLabel: v.IntegrationLabel,
-		ProjectCredentialIDs: v.ProjectCredentialIDs,
+		ProcessTreeExitedAttempt: v.ProcessTreeExitedAttempt,
+		ProjectCredentialIDs:     v.ProjectCredentialIDs,
 	})
 }
 
@@ -600,6 +604,7 @@ func (r *RunnersRepo) putRunnerTask(tx *gorm.DB, v domain.RunnerTask) error {
 	if v.MaxAttempts < 1 {
 		v.MaxAttempts = 1
 	}
+	v.ProcessTreeExitedAttempt = 0
 	v.UpdatedAt = now
 	return upsert(tx, "runner_tasks", runnerTaskRowValues(v))
 }
@@ -804,9 +809,16 @@ func (r *RunnersRepo) RenewRunnerTaskLease(id, runnerID string, ttl time.Duratio
 // CompleteRunnerTask finalizes a task. Only the lease owner may complete it.
 // artifacts (legacy, by contract name) and outputs carry what the runner
 // reported about its workspace; either may be nil.
-func (r *RunnersRepo) CompleteRunnerTask(id, runnerID, status string, exitCode *int, result, errMsg string, artifacts map[string]string, outputs *domain.RunnerTaskOutputs, now time.Time) error {
+func (r *RunnersRepo) CompleteRunnerTask(id, runnerID, status string, exitCode *int, result, errMsg string, artifacts map[string]string, outputs *domain.RunnerTaskOutputs, now time.Time, processTreeExitedAttempt ...int) error {
 	if status != domain.RunnerTaskSuccess && status != domain.RunnerTaskFailed && status != domain.RunnerTaskCanceled {
 		return fmt.Errorf("invalid final task status %q", status)
+	}
+	if len(processTreeExitedAttempt) > 1 {
+		return ErrRunnerTaskProcessTreeExit
+	}
+	var observedAttempt int
+	if len(processTreeExitedAttempt) == 1 {
+		observedAttempt = processTreeExitedAttempt[0]
 	}
 	return r.DB.Transaction(func(tx *gorm.DB) error {
 		row, ok := r.takeRunnerTaskForLease(tx, id, runnerID)
@@ -814,6 +826,17 @@ func (r *RunnersRepo) CompleteRunnerTask(id, runnerID, status string, exitCode *
 			return ErrRunnerTaskLeaseLost
 		}
 		task := runnerTaskFromRow(row)
+		if observedAttempt != 0 {
+			if task.Attempt < 1 || observedAttempt != task.Attempt || task.LeaseUntil == nil || !task.LeaseUntil.After(now) {
+				return ErrRunnerTaskLeaseLost
+			}
+			if task.Status != domain.RunnerTaskRunning || task.StartedAt == nil || task.RunnerID != runnerID ||
+				task.Provider != "codex" || task.Action != "" || task.RunID == "" || task.NodeID == "" ||
+				task.Invocation == nil || task.Invocation.CredentialSource != domain.RuntimeAuthLocal ||
+				task.Sandbox == nil || task.Sandbox.Profile.Driver != domain.SandboxDriverWindowsDirect || task.Sandbox.Profile.DirectRunnerID != runnerID {
+				return ErrRunnerTaskProcessTreeExit
+			}
+		}
 		if task.Provider == domain.WindowsDesktopProvider {
 			if status == domain.RunnerTaskSuccess && (task.Status != domain.RunnerTaskRunning || task.StartedAt == nil || task.DesiredState != "" || exitCode == nil || *exitCode != 0) {
 				return ErrDesktopOutput
@@ -837,6 +860,7 @@ func (r *RunnersRepo) CompleteRunnerTask(id, runnerID, status string, exitCode *
 		task.ExitCode = exitCode
 		task.Result = result
 		task.Error = errMsg
+		task.ProcessTreeExitedAttempt = observedAttempt
 		if artifacts != nil {
 			task.Artifacts = artifacts
 		}

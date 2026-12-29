@@ -136,7 +136,7 @@ func (d desktopExecutor) runCodex(ctx context.Context, t domain.RunnerTask, emit
 	if !d.codexReady() {
 		return backgroundFailure("desktop Codex unavailable"), nil
 	}
-	result, err := executeDesktopCodex(ctx, sb, cmd, inv.Executor, emit)
+	result, err := executeDesktopCodex(ctx, sb, cmd, inv.Executor, t.Attempt, emit)
 	if err == nil && result.Status != domain.RunnerTaskCanceled {
 		result.Outputs = collectTaskOutputs(workspace, inv, baseline)
 	}
@@ -154,14 +154,14 @@ func prepareDesktopInvocation(ctx context.Context, workspace string, inv *domain
 	return prepareInvocationWorkspace(workspace, &domain.RunnerInvocation{GateResultPath: inv.GateResultPath})
 }
 
-func executeDesktopCodex(ctx context.Context, sb runtime.Sandbox, cmd runtime.CommandSpec, executor domain.ExecutorDefinition, emit func(domain.RunnerTaskEvent) error) (CompleteRequest, error) {
+func executeDesktopCodex(ctx context.Context, sb runtime.Sandbox, cmd runtime.CommandSpec, executor domain.ExecutorDefinition, attempt int, emit func(domain.RunnerTaskEvent) error) (CompleteRequest, error) {
 	work, cancel := context.WithCancel(ctx)
 	defer cancel()
 	// Keep the native JSONL result parser without creating a platform client.
 	stream := eventBatcher{observer: runtime.NewProtocolObserver(executor, nil)}
 	var emitErr error
 	var seq int64
-	output, _, processErr := runtime.ExecRunnerCommand(work, sb, cmd, func(ev domain.TelemetryEvent) {
+	output, _, processTreeExited, processErr := runtime.ExecRunnerCommandWithProcessTreeExit(work, sb, cmd, func(ev domain.TelemetryEvent) {
 		if ev.Name != "process.stdout" && ev.Name != "process.stderr" {
 			return
 		}
@@ -177,12 +177,17 @@ func executeDesktopCodex(ctx context.Context, sb runtime.Sandbox, cmd runtime.Co
 	if emitErr != nil {
 		return CompleteRequest{}, emitErr
 	}
+	result := CompleteRequest{}
+	if processTreeExited {
+		result.ProcessTreeExitedAttempt = attempt
+	}
 	if ctx.Err() != nil {
-		return CompleteRequest{Status: domain.RunnerTaskCanceled}, nil
+		result.Status = domain.RunnerTaskCanceled
+		return result, nil
 	}
 	err := stream.protocolProcessError(processErr, false)
 	stream.finalizeProtocol(err == nil)
-	result := CompleteRequest{Status: domain.RunnerTaskSuccess, Result: stream.taskResult(output), ExitCode: directProcessExit(processErr)}
+	result.Status, result.Result, result.ExitCode = domain.RunnerTaskSuccess, stream.taskResult(output), directProcessExit(processErr)
 	if err != nil {
 		result.Status, result.Error = domain.RunnerTaskFailed, err.Error()
 		if processErr == nil {

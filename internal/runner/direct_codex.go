@@ -177,9 +177,14 @@ func declaredCodexPaths(inv *domain.RunnerInvocation, paths []string) bool {
 	return true
 }
 
-func validDesktopCodexResult(inv *domain.RunnerInvocation, r CompleteRequest) bool {
+func validDesktopCodexResult(task domain.RunnerTask, r CompleteRequest) bool {
+	if r.ProcessTreeExitedAttempt != 0 && (task.Attempt < 1 || r.ProcessTreeExitedAttempt != task.Attempt) {
+		return false
+	}
+	inv := task.Invocation
 	out := r.Outputs
 	r.Outputs = nil
+	r.ProcessTreeExitedAttempt = 0
 	if !validBackgroundResult(r) {
 		return false
 	}

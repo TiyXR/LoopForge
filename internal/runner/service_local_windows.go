@@ -307,7 +307,7 @@ func (e *LocalEndpoint) Execute(ctx context.Context, task domain.RunnerTask, emi
 						return empty, ErrLocalUnknown
 					}
 				}
-				if input.Provider == "codex" && !validDesktopCodexResult(input.Invocation, *r) {
+				if input.Provider == "codex" && !validDesktopCodexResult(input, *r) {
 					return empty, ErrLocalUnknown
 				}
 				switch r.Status {
@@ -430,7 +430,7 @@ func serveLocal(parent context.Context, c net.Conn, desktop bool, execute LocalE
 		defer writes.Unlock()
 		return enc.Encode(localReply{Event: &ev})
 	})
-	if err == nil && parent.Err() == nil && (raw.Provider != "codex" || validDesktopCodexResult(raw.Invocation, result)) {
+	if err == nil && parent.Err() == nil && (task.Provider != "codex" || validDesktopCodexResult(task, result)) {
 		_ = enc.Encode(localReply{Complete: &result})
 	}
 }

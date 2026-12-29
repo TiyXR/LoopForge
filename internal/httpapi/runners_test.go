@@ -89,6 +89,94 @@ func registerTestRunner(t *testing.T, h http.Handler) (runnerID, session string)
 	return out.RunnerID, out.SessionToken
 }
 
+func TestRunnerCompletionProcessTreeExit(t *testing.T) {
+	f := cvBNewHTTPFixture(t)
+	runnerID, session := registerTestRunner(t, f.h)
+	otherID, otherSession := registerTestRunner(t, f.h)
+	for _, id := range []string{runnerID, otherID} {
+		runner, _ := f.s.Runner(id)
+		runner.OS = "windows"
+		if err := f.s.PutRunner(runner); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var zero, nonzero = 0, 23
+	for _, tc := range []struct {
+		name, status string
+		exitCode     *int
+		claim        int
+		observed     int
+		wantStatus   int
+	}{
+		{"success", domain.RunnerTaskSuccess, &zero, 1, 1, http.StatusOK},
+		{"failed command", domain.RunnerTaskFailed, &nonzero, 1, 1, http.StatusOK},
+		{"canceled command", domain.RunnerTaskCanceled, nil, 1, 1, http.StatusOK},
+		{"legacy and output self-report", domain.RunnerTaskSuccess, &zero, 1, 0, http.StatusOK},
+		{"older claim", domain.RunnerTaskSuccess, &zero, 2, 1, http.StatusConflict},
+		{"expired lease", domain.RunnerTaskSuccess, &zero, 1, 1, http.StatusConflict},
+		{"different machine", domain.RunnerTaskSuccess, &zero, 1, 1, http.StatusConflict},
+		{"before start", domain.RunnerTaskSuccess, &zero, 1, 1, http.StatusBadRequest},
+		{"different provider", domain.RunnerTaskSuccess, &zero, 1, 1, http.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Now().UTC()
+			if tc.name == "expired lease" {
+				now = now.Add(-2 * time.Minute)
+			}
+			provider := "codex"
+			if tc.name == "different provider" {
+				provider = "terminal"
+			}
+			task := domain.RunnerTask{ID: "process-tree-" + strings.ReplaceAll(tc.name, " ", "-"), RunnerID: runnerID, Provider: provider,
+				Attempt: tc.claim - 1, MaxAttempts: tc.claim, RunID: "run", NodeID: "node", ProcessTreeExitedAttempt: 99,
+				Invocation: &domain.RunnerInvocation{CredentialSource: domain.RuntimeAuthLocal},
+				Sandbox:    &domain.RunnerSandboxSpec{Profile: domain.SandboxProfile{DirectRunnerID: runnerID, Driver: domain.SandboxDriverWindowsDirect}},
+			}
+			if err := f.s.PutRunnerTask(task); err != nil {
+				t.Fatal(err)
+			}
+			claimed, ok, err := f.s.ClaimRunnerTask(runnerID, []string{provider}, now, time.Minute)
+			if err != nil || !ok || claimed.ID != task.ID || claimed.Attempt != tc.claim || claimed.ProcessTreeExitedAttempt != 0 {
+				t.Fatalf("claim: %+v %v", claimed, err)
+			}
+			if tc.name != "before start" {
+				if err := f.s.StartRunnerTask(task.ID, runnerID, now); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.status == domain.RunnerTaskCanceled {
+				if err := f.s.CancelRunnerTask(task.ID, now); err != nil {
+					t.Fatal(err)
+				}
+			}
+			auth := session
+			if tc.name == "different machine" {
+				auth = otherSession
+			}
+			body := map[string]any{"status": tc.status, "exitCode": tc.exitCode,
+				"outputs": map[string]any{"processTreeExitedAttempt": tc.claim}}
+			if tc.observed != 0 {
+				body["processTreeExitedAttempt"] = tc.observed
+			}
+			got := requestWithHeaders(t, f.h, http.MethodPost, "/runners/tasks/"+task.ID+"/complete", body, map[string]string{"Authorization": "Bearer " + auth})
+			if got.Code != tc.wantStatus {
+				t.Fatalf("completion: %d %s", got.Code, got.Body.String())
+			}
+			saved, _ := f.s.RunnerTask(task.ID)
+			if tc.wantStatus != http.StatusOK {
+				if saved.ProcessTreeExitedAttempt != 0 || saved.LeaseOwner != runnerID || saved.CompletedAt != nil {
+					t.Fatalf("rejected completion changed the task: %+v", saved)
+				}
+				return
+			}
+			if saved.ProcessTreeExitedAttempt != tc.observed || saved.Status != tc.status || saved.LeaseOwner != "" || saved.CompletedAt == nil ||
+				(saved.ExitCode == nil) != (tc.exitCode == nil) || saved.ExitCode != nil && *saved.ExitCode != *tc.exitCode {
+				t.Fatalf("unexpected saved completion: %+v", saved)
+			}
+		})
+	}
+}
+
 func TestRunnerBindCodeRegistersUnderIssuingUser(t *testing.T) {
 	h := newRunnerTestServer(t)
 	t.Setenv("AGENTFLOW_RUNNER_BOOTSTRAP_TOKEN", "")

@@ -162,7 +162,7 @@ func TestDesktopCodexProjection(t *testing.T) {
 	}
 	code := 0
 	for _, out := range []*domain.RunnerTaskOutputs{nil, {Files: map[string]string{"other": "raw"}}, {FileBlobs: map[string]domain.ArtifactBlob{"gate.json": {}}}, {FreshOutputFiles: []string{"other"}}} {
-		if validDesktopCodexResult(i, CompleteRequest{Status: domain.RunnerTaskSuccess, ExitCode: &code, Outputs: out}) {
+		if validDesktopCodexResult(wire, CompleteRequest{Status: domain.RunnerTaskSuccess, ExitCode: &code, Outputs: out}) {
 			t.Error("accepted invalid result")
 		}
 	}
