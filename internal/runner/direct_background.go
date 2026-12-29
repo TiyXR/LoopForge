@@ -286,7 +286,7 @@ func (d *Daemon) dispatchBackground(ctx context.Context, t domain.RunnerTask) Co
 		case result := <-done:
 			flushEvents()
 			if desktop && result.Status == domain.RunnerTaskSuccess && work.Err() != nil {
-				return CompleteRequest{Status: domain.RunnerTaskCanceled}
+				return CompleteRequest{Status: domain.RunnerTaskCanceled, ProcessTreeExitedAttempt: result.ProcessTreeExitedAttempt}
 			}
 			return result
 		case <-stopping:

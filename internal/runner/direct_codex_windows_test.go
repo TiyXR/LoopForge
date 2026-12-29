@@ -4,13 +4,17 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"agentflow/internal/domain"
 )
@@ -109,6 +113,88 @@ func TestDesktopCodexDispatch(t *testing.T) {
 	}
 	if d.dispatchBackground(ctx, task).Status != domain.RunnerTaskCanceled || h.calls.Load() != 3 || bg.calls.Load() != 0 {
 		t.Fatal("cancel or fallback")
+	}
+}
+
+func TestDesktopCodexCancelDuringUploadKeepsProcessTreeExit(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		observedAttempt int
+	}{
+		{"observed", 1},
+		{"legacy", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task := codexFixture()
+			task.Workspace = "runs/run/workspace"
+			task.Invocation.OutputFiles = append(task.Invocation.OutputFiles, "result.txt")
+			ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
+			defer cancel()
+			stopped := make(chan struct{})
+			completed := make(chan CompleteRequest, 1)
+			var uploads atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/runners/tasks/" + task.ID + "/output-file":
+					body, err := io.ReadAll(r.Body)
+					if err != nil || r.Method != http.MethodPut || r.URL.Query().Get("path") != "result.txt" || string(body) != "result" {
+						t.Errorf("unexpected upload: %q, %v", body, err)
+					}
+					if uploads.Add(1) != 1 {
+						t.Error("output upload retried after cancellation")
+						return
+					}
+					cancel()
+					select {
+					case <-r.Context().Done():
+						close(stopped)
+					case <-time.After(3 * time.Second):
+						t.Error("upload request did not stop")
+					}
+					return
+				case "/runners/tasks/" + task.ID + "/complete":
+					var req CompleteRequest
+					if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+						t.Error(err)
+					}
+					completed <- req
+				}
+				w.Write([]byte("{}"))
+			}))
+			defer srv.Close()
+
+			endpoint, _ := localFixture(t, true, testPeer, func(_ context.Context, v domain.RunnerTask, _ func(domain.RunnerTaskEvent) error) (CompleteRequest, error) {
+				if err := os.MkdirAll(v.Workspace, 0700); err != nil {
+					return CompleteRequest{}, err
+				}
+				if err := os.WriteFile(filepath.Join(v.Workspace, "result.txt"), []byte("result"), 0600); err != nil {
+					return CompleteRequest{}, err
+				}
+				code := 0
+				return CompleteRequest{Status: domain.RunnerTaskSuccess, ExitCode: &code, Result: "finished", ProcessTreeExitedAttempt: tc.observedAttempt,
+					Outputs: &domain.RunnerTaskOutputs{Files: map[string]string{"gate.json": "{}"}}}, nil
+			}, codexSource{ready: func() bool { return true }})
+			waitPipeCodex(t, endpoint, true)
+			d := &Daemon{cfg: Config{WindowsService: true, Direct: true, TerminalOnly: true, DefaultWorkspaceRoot: t.TempDir(),
+				DesktopWorker: endpoint, BackgroundWorker: &testBackgroundWorker{ready: true}}, state: daemonState{RunnerID: task.RunnerID},
+				client: NewClient(srv.URL), controls: map[string]chan string{}, pendingControls: map[string]string{}}
+			result := d.dispatchBackground(ctx, task)
+			select {
+			case <-stopped:
+			case <-time.After(time.Second):
+				t.Fatal("no confirmed cancellation during output upload")
+			}
+			d.finishTask(task.ID, result)
+			select {
+			case req := <-completed:
+				want := CompleteRequest{Status: domain.RunnerTaskCanceled, ProcessTreeExitedAttempt: tc.observedAttempt}
+				if !reflect.DeepEqual(req, want) {
+					t.Fatalf("completion = %+v, want %+v", req, want)
+				}
+			default:
+				t.Fatal("no completion for original task")
+			}
+		})
 	}
 }
 
