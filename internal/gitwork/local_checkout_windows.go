@@ -27,16 +27,9 @@ func checkoutLocalGit(ctx context.Context, source, destination, baseRef, baseCom
 		return err
 	}
 	baseBranch, isBranch := strings.CutPrefix(baseRef, "refs/heads/")
-	if !isBranch || !isObjectID(baseCommit) || baseBranch == workBranch {
+	if !isBranch || !isObjectID(baseCommit) || baseBranch == "" || workBranch == "" ||
+		strings.HasPrefix(baseBranch, "-") || strings.HasPrefix(workBranch, "-") || baseBranch == workBranch {
 		return errors.New("invalid local Git baseline or work branch")
-	}
-	for _, name := range []string{baseBranch, workBranch} {
-		if name == "" || strings.HasPrefix(name, "-") {
-			return errors.New("invalid local Git branch")
-		}
-		if _, err := runLocalGit(ctx, "", "check-ref-format", "refs/heads/"+name); err != nil {
-			return errors.New("invalid local Git branch")
-		}
 	}
 	source, err := inspectLocalGitSource(ctx, source)
 	if err != nil {
@@ -55,10 +48,10 @@ func checkoutLocalGit(ctx context.Context, source, destination, baseRef, baseCom
 	watch.Label = "clone registered local Git repository"
 	watch.Redact = func(string) string { return "Git progress" }
 	watch.OnLine = nil
+	args := (CloneOptions{SingleBranch: true}).command(true, "--no-checkout", "--no-tags", "--reject-shallow",
+		"--no-recurse-submodules", "--template=", "--branch", baseBranch, "--", remote, ".")
 	_, err = procwatch.Run(ctx, func(ctx context.Context) *exec.Cmd {
-		return localCheckoutGitCommand(ctx, destination, "file", "clone", "--progress", "--no-local", "--no-checkout",
-			"--single-branch", "--no-tags", "--reject-shallow", "--no-recurse-submodules", "--template=",
-			"--branch", baseBranch, "--", remote, ".")
+		return localCheckoutGitCommand(ctx, destination, "file", args...)
 	}, watch)
 	if err != nil {
 		return fmt.Errorf("clone registered local Git repository: %w", err)
@@ -77,13 +70,7 @@ func checkoutLocalGit(ctx context.Context, source, destination, baseRef, baseCom
 	if _, err := runLocalGit(ctx, destination, "checkout", "--no-track", "-b", workBranch, baseCommit); err != nil {
 		return errors.New("create independent local Git work branch")
 	}
-	baselineContext := WithWorkspaceExecutor(ctx, func(ctx context.Context, directory string, spec WorkspaceCommand) (string, error) {
-		cmd := localCheckoutGitCommand(ctx, directory, "", spec.Args...)
-		cmd.Stdin = spec.Stdin
-		output, err := cmd.Output()
-		return string(output), err
-	})
-	if err := RecordBaselineContext(baselineContext, destination, baseBranch); err != nil {
+	if err := RecordBaselineContext(WithLocalGitCheckoutCommands(ctx), destination, baseBranch); err != nil {
 		return errors.New("record local Git baseline")
 	}
 	return ctx.Err()
@@ -103,12 +90,6 @@ func inspectLocalGitSource(ctx context.Context, path string) (string, error) {
 	if err := checkLocalGitMetadata(metadata); err != nil {
 		return "", err
 	}
-	_, err = runLocalGit(ctx, "", "config", "--file", filepath.Join(metadata, "config"), "--no-includes", "--name-only", "--get-regexp",
-		`^(extensions\.partialclone|remote\..*\.promisor|include\.path|includeif\..*\.path)$`)
-	var exit *exec.ExitError
-	if !errors.As(err, &exit) || exit.ExitCode() != 1 {
-		return "", errors.New("registered local Git source has unsupported object sources or included configuration")
-	}
 	result, err := runLocalGit(ctx, source, "rev-parse", "--absolute-git-dir")
 	if err != nil || !strings.EqualFold(filepath.Clean(result), metadata) {
 		return "", errors.New("registered source is not a self-contained local Git repository")
@@ -117,12 +98,12 @@ func inspectLocalGitSource(ctx context.Context, path string) (string, error) {
 }
 
 func checkLocalGitMetadata(metadata string) error {
-	for _, name := range []string{"", "objects", "refs"} {
+	for _, name := range []string{"", "objects"} {
 		if _, err := fixedGitDirectory(filepath.Join(metadata, name)); err != nil {
 			return errors.New("local Git metadata must be in ordinary directories")
 		}
 	}
-	for _, name := range []string{"commondir", "shallow", "objects/info/alternates", "objects/info/http-alternates"} {
+	for _, name := range []string{"commondir", "objects/info/alternates", "objects/info/http-alternates"} {
 		if _, err := os.Lstat(filepath.Join(metadata, name)); !errors.Is(err, os.ErrNotExist) {
 			return errors.New("local Git metadata refers to an external or incomplete object store")
 		}
@@ -175,6 +156,17 @@ func localGitPathWithin(root, path string) bool {
 func runLocalGit(ctx context.Context, dir string, args ...string) (string, error) {
 	out, err := localCheckoutGitCommand(ctx, dir, "", args...).Output()
 	return strings.TrimSpace(string(out)), err
+}
+
+// WithLocalGitCheckoutCommands keeps Git plumbing after a local checkout
+// confined to its new repository and disables all transports.
+func WithLocalGitCheckoutCommands(ctx context.Context) context.Context {
+	return WithWorkspaceExecutor(ctx, func(ctx context.Context, directory string, spec WorkspaceCommand) (string, error) {
+		cmd := localCheckoutGitCommand(ctx, directory, "", spec.Args...)
+		cmd.Stdin = spec.Stdin
+		output, err := cmd.Output()
+		return string(output), err
+	})
 }
 
 func localCheckoutGitCommand(ctx context.Context, dir, transport string, args ...string) *exec.Cmd {

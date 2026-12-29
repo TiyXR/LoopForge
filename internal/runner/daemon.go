@@ -478,7 +478,8 @@ func (d *Daemon) configuredRuntimes() []domain.RunnerRuntime {
 		if d.cfg.DesktopWorker.Ready() {
 			status = domain.RuntimeStatusOnline
 			if d.desktopCodexReady() {
-				runtimes = append(runtimes, domain.RunnerRuntime{Provider: "codex", Status: status, AuthMode: domain.RuntimeAuthLocal, Capabilities: []string{"non_interactive"}})
+				runtimes = append(runtimes, domain.RunnerRuntime{Provider: "codex", Status: status, AuthMode: domain.RuntimeAuthLocal,
+					Capabilities: []string{"non_interactive", domain.RunnerCapabilityWindowsLocalGitV1}})
 			}
 		}
 		runtimes = append(runtimes, domain.RunnerRuntime{Provider: domain.WindowsDesktopProvider, Status: status})
@@ -1576,6 +1577,9 @@ func checkoutInvocationRepositories(ctx context.Context, workspace string, inv *
 	repos := invocationRepositories(inv)
 	for i := range repos {
 		repo := repos[i]
+		if repo.LocalGit != nil {
+			return errors.New("registered local Git checkout requires the Windows desktop executor")
+		}
 		if strings.TrimSpace(repo.CloneURL) == "" {
 			continue
 		}

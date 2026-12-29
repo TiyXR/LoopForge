@@ -28,6 +28,11 @@ func TestCheckoutLocalGitIndependent(t *testing.T) {
 				localGitTestRun(t, root, "clone", "--no-local", "--bare", "--", source, bareSource)
 				source = bareSource
 			} else {
+				localGitTestWrite(t, filepath.Join(source, ".git", "developer.inc"), "[user]\n\tname = Local Maintainer\n")
+				localGitTestRun(t, source, "config", "--local", "include.path", "developer.inc")
+				if name := localGitTestRun(t, source, "config", "user.name"); name != "Local Maintainer" {
+					t.Fatalf("ordinary fixture did not read the configured include: %q", name)
+				}
 				localGitTestWrite(t, filepath.Join(source, "version.txt"), "uncommitted\n")
 				localGitTestRun(t, source, "add", "version.txt")
 				localGitTestWrite(t, filepath.Join(source, "untracked.txt"), "never fetch\n")

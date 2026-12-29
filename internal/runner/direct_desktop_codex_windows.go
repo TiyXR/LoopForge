@@ -17,15 +17,16 @@ import (
 func NewDesktopExecutor(checkSession func() error, cli *runtime.DesktopCodex, codexReady func() bool) LocalExecute {
 	return desktopExecutor{
 		checkSession: checkSession, cli: cli, codexReady: codexReady,
-		checkout: checkoutInvocationRepositories,
+		checkout: checkoutInvocationRepositories, localGitSource: installedDesktopLocalGitSource,
 	}.execute
 }
 
 type desktopExecutor struct {
-	checkSession func() error
-	cli          *runtime.DesktopCodex
-	codexReady   func() bool
-	checkout     func(context.Context, string, *domain.RunnerInvocation, ...bool) error
+	checkSession   func() error
+	cli            *runtime.DesktopCodex
+	codexReady     func() bool
+	checkout       func(context.Context, string, *domain.RunnerInvocation, ...bool) error
+	localGitSource func(domain.RunnerLocalGitSnapshot) (string, error)
 }
 
 func (d desktopExecutor) execute(ctx context.Context, task domain.RunnerTask, emit func(domain.RunnerTaskEvent) error) (CompleteRequest, error) {
@@ -66,7 +67,12 @@ func (d desktopExecutor) runCodex(ctx context.Context, t domain.RunnerTask, emit
 	}
 	defer sb.Close(context.Background())
 	checkoutCtx := gitwork.WithoutConsole(taskRepositoryContext(ctx, t, sb, inv))
-	if err := d.checkout(checkoutCtx, workspace, inv); err != nil {
+	if inv.Repositories[0].LocalGit != nil {
+		err = d.checkoutLocalGit(checkoutCtx, workspace, inv)
+	} else {
+		err = d.checkout(checkoutCtx, workspace, inv)
+	}
+	if err != nil {
 		return fail("repository checkout", err), nil
 	}
 	if ctx.Err() != nil {

@@ -60,15 +60,26 @@ func ProjectDesktopCodexTask(t domain.RunnerTask) (domain.RunnerTask, error) {
 		return domain.RunnerTask{}, errors.New("desktop Codex requires one repository without supplied credentials")
 	}
 	repo := repos[0]
-	_, _, urlErr := gitwork.GitHTTPRepositoryURL(repo.CloneURL)
-	endpoint, ok := gitwork.GitHTTPRemoteEndpoint(repo.CloneURL)
-	if urlErr != nil || !ok || repo.UseSSH || repo.GitToken != "" {
-		return domain.RunnerTask{}, errors.New("desktop Codex requires an HTTP(S) clone URL without credentials")
-	}
-	// Claims hydrate all supported sites. Match the Git helper's protocol
-	// and authority, then omit the entire snapshot from the desktop task.
-	if _, bound := inv.GitHTTPCredentials[endpoint.Scope()]; bound {
-		return domain.RunnerTask{}, errors.New("desktop Codex does not support credentials for this repository")
+	if local := repo.LocalGit; local != nil {
+		if local.RunnerID != t.RunnerID || local.OwnerUserID <= 0 || local.ProjectID == "" || local.ProjectID != p.ProjectID ||
+			local.RepositoryID == "" || local.RepositoryID != repo.RepositoryID || local.BaseRef != repo.Ref ||
+			!domain.ValidLocalGitBaseRef(local.BaseRef) || !domain.ValidLocalGitCommit(local.BaseCommit) ||
+			!domain.ValidNewWorkBranchName(repo.WorkBranch) || repo.CloneURL != "" || repo.UseSSH || repo.GitToken != "" ||
+			repo.RequireExistingWorkBranch || repo.CreateNewWorkBranch {
+			return domain.RunnerTask{}, errors.New("desktop Codex requires a matching registered local Git source")
+		}
+		frozen := *local
+		repo.LocalGit = &frozen
+	} else {
+		_, _, urlErr := gitwork.GitHTTPRepositoryURL(repo.CloneURL)
+		endpoint, ok := gitwork.GitHTTPRemoteEndpoint(repo.CloneURL)
+		if urlErr != nil || !ok || repo.UseSSH || repo.GitToken != "" {
+			return domain.RunnerTask{}, errors.New("desktop Codex requires an HTTP(S) clone URL without credentials")
+		}
+		// Hydrated credentials for unrelated sites are omitted from the desktop task.
+		if _, bound := inv.GitHTTPCredentials[endpoint.Scope()]; bound {
+			return domain.RunnerTask{}, errors.New("desktop Codex does not support credentials for this repository")
+		}
 	}
 	if repo.PreserveCheckout ||
 		repo.PushIntegrate || repo.IntegrateBranch != "" || repo.SharedPushTarget != "" || repo.DefaultBranch != "" ||
