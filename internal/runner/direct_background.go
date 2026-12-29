@@ -223,12 +223,26 @@ func (d *Daemon) dispatchBackground(ctx context.Context, t domain.RunnerTask) Co
 	done := make(chan CompleteRequest, 1)
 	go func() {
 		execute := d.cfg.BackgroundWorker.Execute
+		executeCtx := work
 		if desktop {
 			if !d.cfg.DesktopWorker.Ready() || (codex && !d.desktopCodexReady()) {
 				done <- backgroundFailure("Windows desktop no longer ready")
 				return
 			}
 			execute = d.cfg.DesktopWorker.Execute
+			if codex && hasDesktopInputs(input.Invocation) {
+				// Keep the transfer authorization and downloads on the Controller.
+				// The Desktop asks only after its checkout, which can require an
+				// empty workspace on first use.
+				inputs := input
+				inputs.Invocation = &domain.RunnerInvocation{Inputs: input.Invocation.Inputs, StaleInputs: input.Invocation.StaleInputs}
+				executeCtx = context.WithValue(work, desktopInputPreparationKey{}, prepareDesktopInputs(func(ctx context.Context) error {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+					return d.prepareTaskInvocation(ctx, inputs.Workspace, inputs)
+				}))
+			}
 		} else if system {
 			// StartTask involved a round trip. A withdrawn capability
 			// must fail here, never redirect this action to the worker.
@@ -238,7 +252,7 @@ func (d *Daemon) dispatchBackground(ctx context.Context, t domain.RunnerTask) Co
 			}
 			execute = executeProjectedScript
 		}
-		result, err := execute(work, input, func(ev domain.RunnerTaskEvent) error {
+		result, err := execute(executeCtx, input, func(ev domain.RunnerTaskEvent) error {
 			if ev.Type != "stdout" && ev.Type != "stderr" {
 				return errors.New("invalid background event")
 			}

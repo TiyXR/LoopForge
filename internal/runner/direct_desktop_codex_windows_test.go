@@ -101,6 +101,14 @@ func init() {
 	if _, err := os.Stat(desktopGate); !os.IsNotExist(err) {
 		os.Exit(18)
 	}
+	if mode == "inputs" {
+		binary, err := os.ReadFile(desktopRefInput)
+		inline, inlineErr := os.ReadFile(desktopInline)
+		if err != nil || inlineErr != nil || string(inline) != "design" ||
+			(!slices.Equal(binary, []byte{0, 0xff, 1}) && !slices.Equal(binary, []byte{0, 0xff, 2})) {
+			os.Exit(28)
+		}
+	}
 	fmt.Fprintln(os.Stderr, "fixture ready")
 	switch mode {
 	case "cancel", "disconnect":

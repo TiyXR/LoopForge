@@ -1,7 +1,10 @@
 package runner
 
 import (
+	"context"
+	"encoding/hex"
 	"errors"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
@@ -51,9 +54,36 @@ func ProjectDesktopCodexTask(t domain.RunnerTask) (domain.RunnerTask, error) {
 	a := inv.Agent
 	if len(t.ProjectCredentialIDs)+len(t.ProjectCredentialEnv)+len(inv.MCPCallServers)+len(inv.Assets.MCPServers)+len(inv.Assets.MCPFiles) != 0 ||
 		a.PlatformMCP || a.KnowledgeBase || len(a.MCPServers)+len(a.Hooks) != 0 || inv.CodexAPIKey != "" || inv.CodexBaseURL != "" ||
-		len(inv.Inputs)+len(inv.StaleInputs)+len(inv.ArchivedFiles)+len(inv.Artifacts)+len(inv.RetainedOutputSHA256) != 0 ||
+		len(inv.ArchivedFiles)+len(inv.Artifacts)+len(inv.RetainedOutputSHA256) != 0 ||
 		inv.ArtifactDirectory != "" || inv.RepositoryPreview != nil || !inv.ReportOutputs || !inv.ArtifactTransfer {
 		return domain.RunnerTask{}, errors.New("unsupported desktop Codex inputs or output mode")
+	}
+	var inputs []domain.RunnerInputFile
+	paths := make(map[string]bool)
+	for _, input := range inv.Inputs {
+		// Legacy archive restoration writes at original output locations. A
+		// Desktop task gets upstream files only at the managed input aliases.
+		if input.Restore {
+			continue
+		}
+		if !validDesktopInputPath(input.Path) || paths[strings.ToLower(input.Path)] {
+			return domain.RunnerTask{}, errors.New("invalid desktop Codex input path")
+		}
+		if input.ArtifactID != "" {
+			if digest, err := hex.DecodeString(input.SHA256); err != nil || len(digest) != 32 || input.SHA256 != strings.ToLower(input.SHA256) || input.Content != "" {
+				return domain.RunnerTask{}, errors.New("invalid desktop Codex artifact reference")
+			}
+		} else if input.SHA256 != "" || len(input.Content) > domain.MaxInlineRunnerArtifactBytes {
+			return domain.RunnerTask{}, errors.New("invalid desktop Codex inline input")
+		}
+		paths[strings.ToLower(input.Path)] = true
+		inputs = append(inputs, input)
+	}
+	for _, path := range inv.StaleInputs {
+		if !validDesktopInputPath(path) || paths[strings.ToLower(path)] {
+			return domain.RunnerTask{}, errors.New("invalid desktop Codex stale input path")
+		}
+		paths[strings.ToLower(path)] = true
 	}
 	repos := invocationRepositories(inv)
 	if len(repos) != 1 || len(inv.GitSSHKeys) != 0 {
@@ -113,9 +143,26 @@ func ProjectDesktopCodexTask(t domain.RunnerTask) (domain.RunnerTask, error) {
 			Repositories: []domain.RunnerRepository{repo}, GitUserName: inv.GitUserName, GitUserEmail: inv.GitUserEmail,
 			GateResultPath: inv.GateResultPath, ReportOutputs: true, ArtifactTransfer: true, RecoverOutputs: inv.RecoverOutputs,
 			OutputFiles: slices.Clone(inv.OutputFiles), FreshOutputFiles: slices.Clone(inv.FreshOutputFiles),
+			Inputs: inputs, StaleInputs: slices.Clone(inv.StaleInputs),
 		},
 	}, nil
 }
+
+func validDesktopInputPath(path string) bool {
+	_, err := filepath.Localize(path)
+	return err == nil && validCodexPath(path) && strings.HasPrefix(path, ".agentflow/inputs/") &&
+		!slices.ContainsFunc(strings.Split(path, "/"), func(part string) bool { return strings.TrimRight(part, " .") != part })
+}
+
+func hasDesktopInputs(inv *domain.RunnerInvocation) bool {
+	return inv != nil && len(inv.Inputs)+len(inv.StaleInputs) != 0
+}
+
+// This callback is local to the task pipe. No platform client or credentials
+// are held by the Desktop process.
+type desktopInputPreparationKey struct{}
+
+type prepareDesktopInputs func(context.Context) error
 
 func validCodexPath(path string) bool {
 	return domain.SafeWorkspaceRelPath(path) && !strings.Contains(path, ":")

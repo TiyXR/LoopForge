@@ -81,7 +81,7 @@ func (d desktopExecutor) runCodex(ctx context.Context, t domain.RunnerTask, emit
 	if err := writeRunnerHumanContext(workspace, inv.HumanContext); err != nil {
 		return fail("write human context", err), nil
 	}
-	if err := prepareInvocationWorkspace(workspace, inv); err != nil {
+	if err := prepareDesktopInvocation(ctx, workspace, inv); err != nil {
 		return fail("prepare workspace", err), nil
 	}
 	// First attempts have no replay list. Track all declared artifacts and
@@ -141,6 +141,17 @@ func (d desktopExecutor) runCodex(ctx context.Context, t domain.RunnerTask, emit
 		result.Outputs = collectTaskOutputs(workspace, inv, baseline)
 	}
 	return result, err
+}
+
+func prepareDesktopInvocation(ctx context.Context, workspace string, inv *domain.RunnerInvocation) error {
+	prepare, _ := ctx.Value(desktopInputPreparationKey{}).(prepareDesktopInputs)
+	if prepare == nil || !hasDesktopInputs(inv) {
+		return prepareInvocationWorkspace(workspace, inv)
+	}
+	if err := prepare(ctx); err != nil {
+		return err
+	}
+	return prepareInvocationWorkspace(workspace, &domain.RunnerInvocation{GateResultPath: inv.GateResultPath})
 }
 
 func executeDesktopCodex(ctx context.Context, sb runtime.Sandbox, cmd runtime.CommandSpec, executor domain.ExecutorDefinition, emit func(domain.RunnerTaskEvent) error) (CompleteRequest, error) {

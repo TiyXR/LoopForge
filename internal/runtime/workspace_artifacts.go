@@ -156,7 +156,7 @@ func RemoveArtifactInputs(workspace string, paths []string) error {
 		if _, err := EnsureControlDirectory(workspace, segments[1:]...); err != nil {
 			return err
 		}
-		if err := base.Remove(rel); err != nil && !os.IsNotExist(err) {
+		if err := mutateArtifactInput(base, rel, info, func() error { return base.Remove(rel) }); err != nil && !os.IsNotExist(err) {
 			return fmt.Errorf("remove stale input %s: %w", rel, err)
 		}
 	}
@@ -180,8 +180,9 @@ func WriteArtifactInput(workspace, rel, digest string, source io.Reader) error {
 		return err
 	}
 	defer base.Close()
-	if st, err := base.Lstat(target); err == nil {
-		if !st.Mode().IsRegular() {
+	info, err := base.Lstat(target)
+	if err == nil {
+		if !info.Mode().IsRegular() {
 			return fmt.Errorf("artifact input path is not a regular file: %s", rel)
 		}
 	} else if !os.IsNotExist(err) {
@@ -193,11 +194,20 @@ func WriteArtifactInput(workspace, rel, digest string, source io.Reader) error {
 	if err != nil {
 		return err
 	}
-	defer base.Remove(temp)
+	defer func() {
+		if temp != "" {
+			_ = base.Chmod(temp, 0600)
+			_ = base.Remove(temp)
+		}
+	}()
 	if err := base.Chmod(temp, 0o444); err != nil {
 		return err
 	}
-	return base.Rename(temp, target)
+	if err := mutateArtifactInput(base, target, info, func() error { return base.Rename(temp, target) }); err != nil {
+		return err
+	}
+	temp = ""
+	return nil
 }
 
 func copyArtifact(out io.Writer, source io.Reader, digest string) error {
