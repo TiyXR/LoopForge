@@ -63,6 +63,9 @@ func TestRunProjectsCompletedWindowsJobObservations(t *testing.T) {
 		if err := store.StartRunnerTask(taskID, runnerID, now); err != nil {
 			t.Fatal(err)
 		}
+		if taskStatus == domain.RunnerTaskRunning {
+			return
+		}
 		body := map[string]any{"status": taskStatus, "result": "private-fixture-result",
 			"outputs": map[string]any{"files": map[string]string{"gate.json": `{"processTreeExitedAttempt":9}`}}}
 		if observation > 0 {
@@ -94,10 +97,8 @@ func TestRunProjectsCompletedWindowsJobObservations(t *testing.T) {
 
 	run := createRun("run-exit", domain.ExecutionModeRunner, "cancelled")
 	complete(run.ID, "rt-first", "check-2-4-1", run.ID, domain.RunnerTaskSuccess, 1, 1)
-	complete(run.ID, "rt-second", "check-2-4-2", run.ID, domain.RunnerTaskCanceled, 2, 2)
+	complete(run.ID, "rt-second", "check-2-4-2", run.ID, domain.RunnerTaskCanceled, 1, 1)
 	complete(run.ID, "rt-historical", "check-2-3-1", run.ID, domain.RunnerTaskSuccess, 1, 1)
-	complete(run.ID, "rt-invalid-id", "check-2-04-1", run.ID, domain.RunnerTaskSuccess, 1, 1)
-	complete(run.ID, "rt-wrong-invocation-run", "check-2-4-3", "different-run", domain.RunnerTaskSuccess, 1, 1)
 	if response := client.call(viewer, http.MethodGet, "/api/runs/"+run.ID, "", ""); response.Code != http.StatusForbidden || strings.Contains(response.Body.String(), "rt-first") {
 		t.Fatalf("outsider response: %d", response.Code)
 	}
@@ -107,22 +108,48 @@ func TestRunProjectsCompletedWindowsJobObservations(t *testing.T) {
 	if err := store.PutProject(project); err != nil {
 		t.Fatal(err)
 	}
+	partial := createRun("run-partial", domain.ExecutionModeRunner, "succeeded")
+	complete(partial.ID, "rt-partial-observed", "check-2-4-1", partial.ID, domain.RunnerTaskSuccess, 1, 1)
+	complete(partial.ID, "rt-partial-unobserved", "check-2-4-2", partial.ID, domain.RunnerTaskSuccess, 1, 0)
+	assertView(partial, nil)
+
 	assertView(run, []domain.RunnerProcessTreeExitObservation{
 		{TaskID: "rt-first", RunnerID: runnerID, NodeID: nodeID, NodeAttempt: 4, ProcessTreeExitedAttempt: 1},
-		{TaskID: "rt-second", RunnerID: runnerID, NodeID: nodeID, NodeAttempt: 4, ProcessTreeExitedAttempt: 2},
+		{TaskID: "rt-historical", RunnerID: runnerID, NodeID: nodeID, NodeAttempt: 3, ProcessTreeExitedAttempt: 1},
+		{TaskID: "rt-second", RunnerID: runnerID, NodeID: nodeID, NodeAttempt: 4, ProcessTreeExitedAttempt: 1},
 	})
-	for _, tc := range []struct{ name, mode string }{
-		{"ambiguous", domain.ExecutionModeRunner}, {"legacy", domain.ExecutionModeRunner}, {"ordinary", domain.ExecutionModeCloud},
+	if err := store.TryAcquireRunLease(run.ID, "fixture-scheduler", 1, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	assertView(run, nil)
+
+	for _, tc := range []struct {
+		name, status, invocation, taskStatus string
+		claim, observed                      int
+	}{
+		{"ambiguous", "succeeded", "check-2-4-1", domain.RunnerTaskSuccess, 1, 1},
+		{"historical-unobserved", "succeeded", "check-2-3-1", domain.RunnerTaskSuccess, 1, 0},
+		{"malformed", "succeeded", "check-2-04-1", domain.RunnerTaskSuccess, 1, 1},
+		{"reclaimed", "succeeded", "check-2-4-2", domain.RunnerTaskSuccess, 2, 2},
+		{"progress", "running", "check-2-4-2", domain.RunnerTaskSuccess, 1, 1},
+		{"active-task", "succeeded", "check-2-4-2", domain.RunnerTaskRunning, 1, 0},
 	} {
-		run := createRun("run-"+tc.name, tc.mode, "succeeded")
-		observation := 1
-		if tc.name == "legacy" {
-			observation = 0
-		}
-		complete(run.ID, "rt-"+tc.name, "check-2-4-1", run.ID, domain.RunnerTaskSuccess, 1, observation)
-		if tc.name == "ambiguous" {
-			complete(run.ID, "rt-duplicate", "check-2-4-1", run.ID, domain.RunnerTaskSuccess, 1, 0)
-		}
+		run := createRun("run-"+tc.name, domain.ExecutionModeRunner, tc.status)
+		complete(run.ID, "rt-"+tc.name+"-first", "check-2-4-1", run.ID, domain.RunnerTaskSuccess, 1, 1)
+		complete(run.ID, "rt-"+tc.name+"-second", tc.invocation, run.ID, tc.taskStatus, tc.claim, tc.observed)
 		assertView(run, nil)
 	}
+
+	other := createRun("run-other-task", domain.ExecutionModeRunner, "succeeded")
+	complete(other.ID, "rt-other-first", "check-2-4-1", other.ID, domain.RunnerTaskSuccess, 1, 1)
+	if err := store.PutRunnerTask(domain.RunnerTask{ID: "rt-other-cleanup", RunID: other.ID, RunnerID: "another-machine",
+		Provider: "terminal", Action: domain.RunnerTaskActionCleanupRun, Status: domain.RunnerTaskQueued}); err != nil {
+		t.Fatal(err)
+	}
+	assertView(other, nil)
+
+	conflict := createRun("run-conflicting-link", domain.ExecutionModeRunner, "succeeded")
+	complete(conflict.ID, "rt-linked-first", "check-2-4-1", conflict.ID, domain.RunnerTaskSuccess, 1, 1)
+	complete("different-run", "rt-linked-second", "check-2-4-2", conflict.ID, domain.RunnerTaskSuccess, 1, 1)
+	assertView(conflict, nil)
 }

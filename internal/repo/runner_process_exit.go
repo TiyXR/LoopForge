@@ -9,11 +9,12 @@ import (
 	"agentflow/internal/domain"
 )
 
-// RunnerProcessTreeExits projects execution facts for the node attempts in this
-// Run view. The caller authorizes access to the Run before asking for them.
+// RunnerProcessTreeExits projects only complete groups of persisted task facts
+// for this terminal Run view. The caller authorizes access to the Run.
 func (r *RunnersRepo) RunnerProcessTreeExits(ctx context.Context, run domain.Run) ([]domain.RunnerProcessTreeExitObservation, error) {
 	frozen, ec := run.WorkflowSnapshot.SandboxSnapshot, run.ExecutionContext
-	if run.ID == "" || run.IsWorkspace() || ec.ProjectID == "" || ec.ProjectID != run.WorkflowSnapshot.ProjectID ||
+	if run.ID == "" || !domain.TerminalRunStatus(run.Status) || run.HasActiveNode() || run.IsWorkspace() ||
+		ec.ProjectID == "" || ec.ProjectID != run.WorkflowSnapshot.ProjectID ||
 		ec.ExecutionMode != domain.ExecutionModeRunner || !ec.WorkflowRunnerPinned || ec.ExecutionRunnerID == "" ||
 		ec.WorkspaceRunID != "" || ec.ParentRunID != "" || frozen == nil ||
 		frozen.Profile.Driver != domain.SandboxDriverWindowsDirect || frozen.Profile.ProjectID != ec.ProjectID ||
@@ -23,7 +24,7 @@ func (r *RunnersRepo) RunnerProcessTreeExits(ctx context.Context, run domain.Run
 
 	// Select only native identity and completion fields. Prompts, output,
 	// workspace paths and the rest of the invocation must stay in storage.
-	fields := []string{"id", "runner_id", "attempt", "status", "lease_owner", "lease_until"}
+	fields := []string{"runner_tasks.id", "runner_id", "provider", "attempt", "max_attempts", "runner_tasks.status", "lease_owner", "runner_tasks.lease_until"}
 	for _, field := range []struct{ path, alias string }{
 		{"runId", "run_id"}, {"nodeId", "node_id"},
 		{"invocation.runId", "invocation_run_id"}, {"invocation.nodeId", "invocation_node_id"},
@@ -35,57 +36,58 @@ func (r *RunnersRepo) RunnerProcessTreeExits(ctx context.Context, run domain.Run
 		fields = append(fields, r.sqlPayloadJSONText(field.path)+" AS "+field.alias)
 	}
 	var rows []struct {
-		ID, RunnerID, Status, LeaseOwner                 string
+		ID, RunnerID, Provider, Status, LeaseOwner       string
 		LeaseUntil                                       *time.Time
-		Attempt, ObservedAttempt                         int
+		Attempt, MaxAttempts, ObservedAttempt            int
 		RunID, NodeID, InvocationRunID, InvocationNodeID string
 		InvocationID, CredentialSource, Action           string
 		Driver, ProjectID, DirectRunnerID                string
 		StartedAt, CompletedAt                           string
 	}
+	// Match the loaded Run with its primary key and revision in this statement.
+	// Do not prefilter by runner, provider, status, or observation. A related
+	// row of any kind can make the group incomplete.
+	runLink := r.sqlJSONText("$.runId")
+	invocationLink := r.sqlJSONText("$.invocation.runId")
 	if err := r.DB.WithContext(ctx).Model(&runnerTaskRow{}).Select(fields).
-		Where("runner_id = ? AND provider = ?", ec.ExecutionRunnerID, "codex").
-		Where(r.sqlJSONText("$.runId")+" = ?", "$.runId", run.ID).
-		Order("id").Scan(&rows).Error; err != nil {
+		Joins("JOIN runs ON runs.id = ? AND runs.status = ? AND runs.revision = ? AND runs.execution_generation = ?",
+			run.ID, run.Status, run.Revision, run.Generation).
+		Where("runs.owner_instance_id = '' AND runs.lease_until IS NULL AND runs.workspace_editor_id = 0 AND runs.workspace_edit_until IS NULL").
+		Where("("+runLink+" = ? OR "+invocationLink+" = ?)", "$.runId", run.ID, "$.invocation.runId", run.ID).
+		Order("runner_tasks.id").Scan(&rows).Error; err != nil {
 		return nil, err
 	}
 
-	type candidate struct {
-		observation  domain.RunnerProcessTreeExitObservation
-		invocationID string
-	}
-	var candidates []candidate
-	invocations := make(map[string]int)
+	var observations []domain.RunnerProcessTreeExitObservation
+	invocations := make(map[string]struct{}, len(rows))
 	for _, row := range rows {
 		node := run.Nodes[row.NodeID]
 		if row.RunID != run.ID || row.InvocationRunID != run.ID || row.InvocationNodeID != row.NodeID ||
 			node == nil || node.NodeID != row.NodeID || row.RunnerID != ec.ExecutionRunnerID || row.DirectRunnerID != row.RunnerID ||
 			row.ProjectID != ec.ProjectID || row.Driver != domain.SandboxDriverWindowsDirect ||
-			row.Action != "" || row.CredentialSource != domain.RuntimeAuthLocal {
-			continue
+			row.Provider != "codex" || row.Action != "" || row.CredentialSource != domain.RuntimeAuthLocal {
+			return nil, nil
 		}
 		attempt := windowsDirectInvocationAttempt(row.NodeID, row.InvocationID)
-		if attempt < 1 || attempt != node.Attempt {
-			continue
+		if _, duplicate := invocations[row.InvocationID]; duplicate || attempt < 1 || attempt > node.Attempt {
+			return nil, nil
 		}
-		invocations[row.InvocationID]++
-		if row.ID == "" || row.ObservedAttempt < 1 || row.ObservedAttempt != row.Attempt ||
+		invocations[row.InvocationID] = struct{}{}
+		// Windows Desktop dispatch permits one claim per task. A row with a
+		// later claim cannot establish the exit of an earlier claim of that row.
+		if row.ID == "" || row.MaxAttempts != 1 || row.Attempt != 1 || row.ObservedAttempt != row.Attempt ||
 			row.LeaseOwner != "" || row.LeaseUntil != nil || row.StartedAt == "" || row.CompletedAt == "" {
-			continue
+			return nil, nil
 		}
 		switch row.Status {
 		case domain.RunnerTaskSuccess, domain.RunnerTaskFailed, domain.RunnerTaskCanceled:
-			candidates = append(candidates, candidate{domain.RunnerProcessTreeExitObservation{
-				TaskID: row.ID, RunnerID: row.RunnerID, NodeID: row.NodeID, NodeAttempt: attempt,
-				ProcessTreeExitedAttempt: row.ObservedAttempt,
-			}, row.InvocationID})
+		default:
+			return nil, nil
 		}
-	}
-	var observations []domain.RunnerProcessTreeExitObservation
-	for _, candidate := range candidates {
-		if invocations[candidate.invocationID] == 1 {
-			observations = append(observations, candidate.observation)
-		}
+		observations = append(observations, domain.RunnerProcessTreeExitObservation{
+			TaskID: row.ID, RunnerID: row.RunnerID, NodeID: row.NodeID, NodeAttempt: attempt,
+			ProcessTreeExitedAttempt: row.ObservedAttempt,
+		})
 	}
 	return observations, nil
 }
