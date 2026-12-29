@@ -153,23 +153,24 @@ func GitOnlyRepositoryProvider(provider string) bool {
 }
 
 type Repository struct {
-	ID                         string    `json:"id"`
-	ProjectID                  string    `json:"projectId"`
-	Provider                   string    `json:"provider"`
-	Name                       string    `json:"name"`
-	GongfengProjectID          string    `json:"gongfengProjectId"`
-	WebURL                     string    `json:"webUrl,omitempty"`
-	CloneURL                   string    `json:"cloneUrl,omitempty"`
-	DefaultBranch              string    `json:"defaultBranch"`
-	LocalPath                  string    `json:"localPath,omitempty"`
-	GitToken                   string    `json:"-"` // deprecated; credentials belong to users
-	GitHubCredentialConfigured bool      `json:"-"`
-	PipelineProjectID          int       `json:"pipelineProjectId,omitempty"`
-	PipelineDefID              int       `json:"pipelineDefId,omitempty"`
-	PipelineURLPattern         string    `json:"pipelineUrlPattern,omitempty"`
-	IntegrateBranch            string    `json:"integrateBranch,omitempty"`
-	CreatedAt                  time.Time `json:"createdAt"`
-	UpdatedAt                  time.Time `json:"updatedAt"`
+	ID                         string                `json:"id"`
+	ProjectID                  string                `json:"projectId"`
+	Provider                   string                `json:"provider"`
+	Name                       string                `json:"name"`
+	GongfengProjectID          string                `json:"gongfengProjectId"`
+	WebURL                     string                `json:"webUrl,omitempty"`
+	CloneURL                   string                `json:"cloneUrl,omitempty"`
+	DefaultBranch              string                `json:"defaultBranch"`
+	LocalPath                  string                `json:"localPath,omitempty"`
+	LocalGit                   *RunnerLocalGitSource `json:"localGit,omitempty"`
+	GitToken                   string                `json:"-"` // deprecated; credentials belong to users
+	GitHubCredentialConfigured bool                  `json:"-"`
+	PipelineProjectID          int                   `json:"pipelineProjectId,omitempty"`
+	PipelineDefID              int                   `json:"pipelineDefId,omitempty"`
+	PipelineURLPattern         string                `json:"pipelineUrlPattern,omitempty"`
+	IntegrateBranch            string                `json:"integrateBranch,omitempty"`
+	CreatedAt                  time.Time             `json:"createdAt"`
+	UpdatedAt                  time.Time             `json:"updatedAt"`
 
 	WorkBranchNaming *WorkBranchNaming `json:"workBranchNaming,omitempty"`
 	// PreferredSandboxID applies to LOOPs that select their sandbox automatically.
@@ -214,15 +215,16 @@ type RepositoryContext struct {
 	WorkBranch        string `json:"workBranch,omitempty"`
 	// RequireExistingWorkBranch resumes the named remote branch and forbids
 	// creating a replacement when that branch is missing.
-	RequireExistingWorkBranch bool   `json:"requireExistingWorkBranch,omitempty"`
-	DefaultBranch             string `json:"defaultBranch,omitempty"`
-	IntegrateBranch           string `json:"integrateBranch,omitempty"`
-	IntegrationReworks        int    `json:"integrationReworks,omitempty"`
-	LocalPath                 string `json:"localPath,omitempty"`
-	PipelineProjectID         int    `json:"pipelineProjectId,omitempty"`
-	PipelineDefID             int    `json:"pipelineDefId,omitempty"`
-	PipelineURLPattern        string `json:"pipelineUrlPattern,omitempty"`
-	AlignOnly                 bool   `json:"alignOnly,omitempty"`
+	RequireExistingWorkBranch bool                    `json:"requireExistingWorkBranch,omitempty"`
+	DefaultBranch             string                  `json:"defaultBranch,omitempty"`
+	IntegrateBranch           string                  `json:"integrateBranch,omitempty"`
+	IntegrationReworks        int                     `json:"integrationReworks,omitempty"`
+	LocalPath                 string                  `json:"localPath,omitempty"`
+	LocalGit                  *RunnerLocalGitSnapshot `json:"localGit,omitempty"`
+	PipelineProjectID         int                     `json:"pipelineProjectId,omitempty"`
+	PipelineDefID             int                     `json:"pipelineDefId,omitempty"`
+	PipelineURLPattern        string                  `json:"pipelineUrlPattern,omitempty"`
+	AlignOnly                 bool                    `json:"alignOnly,omitempty"`
 	// CreateNewWorkBranch creates WorkBranch from the base branch and refuses a
 	// same-named remote branch: the caller asked for a new branch, so an
 	// existing one belongs to other work and must not be resumed silently.
