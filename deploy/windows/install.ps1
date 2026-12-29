@@ -1,6 +1,19 @@
 # Private orchestration for a fresh install. No top-level actions.
 . "$PSScriptRoot\provision.ps1"
 
+function Get-RunnerSiteOrigin([string]$Server) {
+    # Reject aliases before URI normalization can turn them into loopback.
+    if ($Server -cmatch '\Ahttp://127\.0\.0\.1:([1-9][0-9]{0,4})\z' -and [int]$Matches[1] -le 65535) {
+        return $Server
+    }
+    $uri = $null
+    if ($Server -match '\Ahttps://[a-z0-9.\-:\[\]]+/?\z' -and
+        [uri]::TryCreate($Server,[UriKind]::Absolute,[ref]$uri) -and
+        $uri.HostNameType -in 'Dns','IPv4','IPv6' -and $uri.Port -ge 1) {
+        return $uri.GetLeftPart([UriPartial]::Authority)
+    }
+}
+
 function Invoke-RunnerSetup {
     [CmdletBinding()]
     param(
@@ -10,6 +23,7 @@ function Invoke-RunnerSetup {
         [Parameter(Mandatory)][string]$DesktopUserSid,
         [switch]$SystemOperations,
         [string]$DesktopCodexExe,
+        [hashtable]$SiteInteraction,
         [scriptblock]$Step = ${function:Invoke-LocalSetupStep}
     )
     $ErrorActionPreference = 'Stop'
@@ -41,17 +55,8 @@ function Invoke-RunnerSetup {
     # Match desktop.ValidCodexExe without probing the designated user's filesystem.
     if ($PSBoundParameters.ContainsKey('DesktopCodexExe') -and
         $DesktopCodexExe -cnotmatch '\A[A-Za-z]:[\\/][^"\x00\r\n]*(?i:\.exe)\z') { return New-SetupResult 2 }
-    # Match service install and SCM readback before URI normalization can turn
-    # an alias into loopback or remove the explicit default port.
-    if ($Server -cmatch '\Ahttp://127\.0\.0\.1:([1-9][0-9]{0,4})\z' -and [int]$Matches[1] -le 65535) {
-        $origin = $Server
-    } else {
-        $uri = $null
-        if ($Server -notmatch '\Ahttps://[a-z0-9.\-:\[\]]+/?\z' -or
-            ![uri]::TryCreate($Server,[UriKind]::Absolute,[ref]$uri) -or
-            $uri.HostNameType -notin 'Dns','IPv4','IPv6' -or $uri.Port -lt 1) { return New-SetupResult 2 }
-        $origin = $uri.GetLeftPart([UriPartial]::Authority)
-    }
+    $origin = Get-RunnerSiteOrigin $Server
+    if (!$origin) { return New-SetupResult 2 }
     foreach ($root in $ProgramFiles64,$ProgramData) {
         if ($root -notmatch '\A[A-Za-z]:\\[^":*?<>|\x00-\x1f/]+\z' -or
             $root -match '[. ](\\|$)') { return New-SetupResult 2 }
@@ -61,6 +66,7 @@ function Invoke-RunnerSetup {
     if ($bin -eq $data) { return New-SetupResult 2 }
     $layout = @{
         Origin=$origin
+        SiteInteraction=$SiteInteraction
         DesktopUserSid=$sid
         Bin=$bin
         Data=$data
@@ -107,16 +113,20 @@ function Test-RunnerConflicts($Layout, [string[]]$Services, [string[]]$Tasks) {
 }
 
 # Only fixed, validated values enter the Windows command line. Never invoke a shell.
-function Invoke-RunnerCommand([string]$Runner, [string[]]$Arguments) {
+function New-RunnerProcessStartInfo([string]$Executable, [string[]]$Arguments) {
     $info = [Diagnostics.ProcessStartInfo]::new()
-    $info.FileName = $Runner
+    $info.FileName = $Executable
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
     $info.Arguments = ($Arguments | ForEach-Object {
         if ($_ -match '["\r\n]|\\$') { throw 'Invalid argument' }
         '"' + $_ + '"'
     }) -join ' '
-    $process = [Diagnostics.Process]::Start($info)
+    return $info
+}
+
+function Invoke-RunnerCommand([string]$Runner, [string[]]$Arguments) {
+    $process = [Diagnostics.Process]::Start((New-RunnerProcessStartInfo $Runner $Arguments))
     try {
         if (!$process.WaitForExit(100000)) { return 14 }
         return $process.ExitCode
@@ -142,8 +152,14 @@ function New-RunnerRoot($Path) {
 
 function Invoke-RunnerAcl {
     $tool = Join-Path ([Environment]::SystemDirectory) 'icacls.exe'
-    & $tool @args | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw 'Directory permissions failed' }
+    $info = New-RunnerProcessStartInfo $tool $args
+    $info.RedirectStandardOutput = $true
+    $process = [Diagnostics.Process]::Start($info)
+    try {
+        $process.StandardOutput.BaseStream.CopyTo([IO.Stream]::Null)
+        $process.WaitForExit()
+        if ($process.ExitCode -ne 0) { throw 'Directory permissions failed' }
+    } finally { $process.Dispose() }
 }
 
 function Grant-RunnerAccess($Layout, $ControlSid, $WorkerSid) {

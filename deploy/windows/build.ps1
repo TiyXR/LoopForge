@@ -5,7 +5,8 @@ param(
     [Parameter(Mandatory)][string]$Revision,
     [Parameter(Mandatory)][string]$Version,
     [Parameter(Mandatory)][string]$MakeNSIS,
-    [Parameter(Mandatory)][string]$OutputDirectory
+    [Parameter(Mandatory)][string]$OutputDirectory,
+    [string]$DefaultSite
 )
 $ErrorActionPreference = 'Stop'
 if ($Version -cnotmatch '\A(?:0|[1-9][0-9]{0,4})(?:\.(?:0|[1-9][0-9]{0,4})){3}\z' -or
@@ -26,6 +27,14 @@ function Assert-SetupRevision {
     if ($LASTEXITCODE -ne 0 -or $changes) { throw 'Uncommitted setup inputs' }
 }
 Assert-SetupRevision
+$defines = @()
+$origin = $null
+if ($PSBoundParameters.ContainsKey('DefaultSite')) {
+    . "$PSScriptRoot\install.ps1"
+    $origin = Get-RunnerSiteOrigin $DefaultSite
+    if (!$origin -or $origin.Length -gt 320) { throw 'Invalid default site' }
+    $defines += "/DDEFAULT_SITE=$origin"
+}
 
 function Get-PayloadRecord([string]$Name) {
     $file = Get-Item -LiteralPath (Join-Path $Payload $Name)
@@ -58,7 +67,7 @@ if ($LASTEXITCODE -ne 0 -or "$compilerVersion".Trim() -cne 'v3.13') { throw 'Exp
 foreach ($path in $Payload,$output) {
     if ($path -match '[$"]') { throw 'Unsupported NSIS path' }
 }
-& $MakeNSIS /NOCONFIG /WX /V3 "/DVERSION=$Version" "/DPAYLOAD=$Payload" "/DOUTPUT=$output" "$PSScriptRoot\setup.nsi" | Out-Host
+& $MakeNSIS /NOCONFIG /WX /V3 "/DVERSION=$Version" "/DPAYLOAD=$Payload" "/DOUTPUT=$output" @defines "$PSScriptRoot\setup.nsi" | Out-Host
 if ($LASTEXITCODE -ne 0) { throw 'NSIS compile failed' }
 Assert-SetupRevision
 $package = Get-Item -LiteralPath $output
@@ -67,7 +76,7 @@ foreach ($file in $files) {
     if ((Get-PayloadRecord $file.name).sha256 -ne $file.sha256) { throw 'Input changed during build' }
 }
 [ordered]@{
-    version=$Version; revision=$Revision; inputs=$files; compiler='NSIS 3.13'
+    version=$Version; revision=$Revision; inputs=$files; compiler='NSIS 3.13'; defaultSite=$origin
     name=$package.Name; bytes=$package.Length; sha256=(Get-FileHash -LiteralPath $output).Hash
     installable=$true; installationVerified=$false
 } | ConvertTo-Json -Depth 4

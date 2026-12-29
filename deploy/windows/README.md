@@ -1,0 +1,9 @@
+# Windows Runner setup
+
+Build the installer with the complete Unicode NSIS 3.13 distribution. The compiler uses its bundled MUI2, nsDialogs and System components. Supply the existing paired Runner and Gate manifest to `build.ps1`. The optional `-DefaultSite` build argument pre-fills a non-secret HTTPS root or an explicit `http://127.0.0.1:port`. The installer shows the address for confirmation or editing. A build without that argument starts with an empty site field.
+
+Launch the graphical installer and use the Windows administrator approval prompt. The settings page leaves system operations unchecked. The next window preselects the enabled local account detected in the current interactive session if Windows can identify it. Confirm that account or select the required local account. The installer takes the default Windows program and data directories. The existing optional `-desktop-codex-exe <absolute-path>` launch argument applies only to deployments that configure that desktop capability.
+
+Enter the site account in the installer sign-in window and confirm the site and identity displayed before registration. Choose local delivery only when it has been arranged with the authorized site process. The setup window reports the installation stage and readiness. When registration is uncertain, check the original site record before trying again.
+
+The graphical pages require an interactive installation. They follow the same Windows UAC and LoopForge site authentication requirements as the previous installer. Windows-specific dependencies are the [NSIS standard components](https://nsis.sourceforge.io/Docs/) and Windows' [session API](https://learn.microsoft.com/en-us/windows/win32/api/wtsapi32/nf-wtsapi32-wtsquerysessioninformationw), [process creation API](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-createprocessw), and Windows PowerShell 5.1 with WinForms.
