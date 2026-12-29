@@ -6642,7 +6642,7 @@ components:
         processTreeExitObservations:
           type: array
           readOnly: true
-          description: Optional group of observations for all associated persisted task rows of a terminal Windows Direct Run at read time. Omitted if a row lacks a matching completed claim observation, remains active or leased, conflicts, or is unsupported. The group does not cover subsequently queued work or establish workspace quiescence.
+          description: Optional group of Windows Job exit observations for a terminal Windows Direct Run at read time. Verified successful native cleanup for the same Run and runner is accounted for outside the observation list. Omitted if any associated task remains active or leased, lacks evidence, conflicts, or is unsupported. The group does not cover subsequently queued work or establish workspace quiescence.
           items:
             type: object
             required: [taskId, runnerId, nodeId, nodeAttempt, processTreeExitedAttempt]

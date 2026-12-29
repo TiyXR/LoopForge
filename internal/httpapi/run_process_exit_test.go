@@ -113,11 +113,59 @@ func TestRunProjectsCompletedWindowsJobObservations(t *testing.T) {
 	complete(partial.ID, "rt-partial-unobserved", "check-2-4-2", partial.ID, domain.RunnerTaskSuccess, 1, 0)
 	assertView(partial, nil)
 
-	assertView(run, []domain.RunnerProcessTreeExitObservation{
+	want := []domain.RunnerProcessTreeExitObservation{
 		{TaskID: "rt-first", RunnerID: runnerID, NodeID: nodeID, NodeAttempt: 4, ProcessTreeExitedAttempt: 1},
 		{TaskID: "rt-historical", RunnerID: runnerID, NodeID: nodeID, NodeAttempt: 3, ProcessTreeExitedAttempt: 1},
 		{TaskID: "rt-second", RunnerID: runnerID, NodeID: nodeID, NodeAttempt: 4, ProcessTreeExitedAttempt: 1},
-	})
+	}
+	assertView(run, want)
+	// This is the task shape emitted by queueRunnerRunCleanup. Windows service
+	// completion reports its status, without an exit code or a Job observation.
+	cleanup := domain.RunnerTask{ID: "rt-cleanup-" + run.ID, RunnerID: runnerID, Provider: "terminal",
+		RunID: run.ID, Action: domain.RunnerTaskActionCleanupRun, Workspace: "runs/" + run.ID,
+		MaxAttempts: 3, Sandbox: run.WorkflowSnapshot.SandboxSnapshot}
+	if err := store.PutRunnerTask(cleanup); err != nil {
+		t.Fatal(err)
+	}
+	assertView(run, nil)
+	now := time.Now().UTC()
+	claimed, ok, err := store.ClaimRunnerTask(runnerID, []string{"terminal"}, now, time.Minute)
+	if err != nil || !ok || claimed.ID != cleanup.ID {
+		t.Fatalf("cleanup claim: got %q, %v", claimed.ID, err)
+	}
+	if err := store.StartRunnerTask(cleanup.ID, runnerID, now); err != nil {
+		t.Fatal(err)
+	}
+	assertView(run, nil)
+	response := requestWithHeaders(t, client.h, http.MethodPost, "/runners/tasks/"+cleanup.ID+"/complete",
+		map[string]any{"status": domain.RunnerTaskSuccess}, map[string]string{"Authorization": "Bearer " + token})
+	if response.Code != http.StatusOK {
+		t.Fatalf("cleanup completion: %d %s", response.Code, response.Body.String())
+	}
+	assertView(run, want)
+	receipt, found := store.RunnerTask(cleanup.ID)
+	if !found {
+		t.Fatal("cleanup receipt was not persisted")
+	}
+	for _, tc := range []struct {
+		name  string
+		alter func(*domain.RunnerTask)
+	}{
+		{"failed", func(task *domain.RunnerTask) { task.Status = domain.RunnerTaskFailed }},
+		{"wrong-workspace", func(task *domain.RunnerTask) { task.Workspace += "/workspace" }},
+		{"leased", func(task *domain.RunnerTask) { task.LeaseOwner = runnerID }},
+		{"prior-claim-unknown", func(task *domain.RunnerTask) { task.Attempt++ }},
+	} {
+		saved := receipt
+		tc.alter(&saved)
+		if err := store.PutRunnerTask(saved); err != nil {
+			t.Fatal(err)
+		}
+		assertView(run, nil)
+	}
+	if err := store.PutRunnerTask(receipt); err != nil {
+		t.Fatal(err)
+	}
 	if err := store.TryAcquireRunLease(run.ID, "fixture-scheduler", 1, time.Minute); err != nil {
 		t.Fatal(err)
 	}

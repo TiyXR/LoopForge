@@ -116,7 +116,7 @@ curl -u "$AGENTFLOW_USER:$AGENTFLOW_PASS" -X POST \
 - telemetry/logs 不内嵌，应使用独立接口；
 - workflow snapshot 会移除节点 script（以及兼容字段 command）；
 - events 最多返回最近 80 条；部分输出文本会截断。
-- `processTreeExitObservations` 可选。每项包含原 Runner 任务 `taskId`、`runnerId`、`nodeId`、工作流节点 `nodeAttempt` 和实际领取次数 `processTreeExitedAttempt`。只对终态 Windows Direct Run 整组返回读取时可核对的全部关联任务的持久化 Job 归零观测，包括可核对的早期节点尝试。关联任务仍活跃、原租约未归还、类型不支持或观测缺失、冲突时省略整组。该字段不涵盖读取后排入的动作、其他工作区写入或文件持久化。
+- `processTreeExitObservations` 可选。每项包含原 Runner 任务 `taskId`、`runnerId`、`nodeId`、工作流节点 `nodeAttempt` 和实际领取次数 `processTreeExitedAttempt`。只对终态 Windows Direct Run 整组返回读取时已核对的 Job 归零观测，包括可核对的早期节点尝试。同一 Run、同一 Runner 的原生清理任务完成且租约清空后不产生 Job 观察，也不阻挡整组。关联任务仍活跃、租约未归还、类型不支持、缺证或冲突时省略整组。该字段不涵盖读取后排入的动作、其他工作区写入或文件持久化。
 
 ### `DELETE /api/runs/{runId}`
 

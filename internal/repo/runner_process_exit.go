@@ -39,6 +39,7 @@ func (r *RunnersRepo) RunnerProcessTreeExits(ctx context.Context, run domain.Run
 		ID, RunnerID, Provider, Status, LeaseOwner       string
 		LeaseUntil                                       *time.Time
 		Attempt, MaxAttempts, ObservedAttempt            int
+		CleanupShape                                     bool
 		RunID, NodeID, InvocationRunID, InvocationNodeID string
 		InvocationID, CredentialSource, Action           string
 		Driver, ProjectID, DirectRunnerID                string
@@ -49,7 +50,11 @@ func (r *RunnersRepo) RunnerProcessTreeExits(ctx context.Context, run domain.Run
 	// row of any kind can make the group incomplete.
 	runLink := r.sqlJSONText("$.runId")
 	invocationLink := r.sqlJSONText("$.invocation.runId")
-	if err := r.DB.WithContext(ctx).Model(&runnerTaskRow{}).Select(fields).
+	// Match the canonical workspace without returning the stored path. HEX
+	// keeps the match exact with both SQLite and MySQL, regardless of collation.
+	fields = append(fields, "CASE WHEN HEX("+r.sqlPayloadJSONText("workspace")+") = HEX(?) AND "+
+		r.sqlPayloadJSONText("invocation")+" IS NULL AND "+r.sqlPayloadJSONText("command")+" IS NULL THEN 1 ELSE 0 END AS cleanup_shape")
+	if err := r.DB.WithContext(ctx).Model(&runnerTaskRow{}).Select(strings.Join(fields, ", "), "runs/"+run.ID).
 		Joins("JOIN runs ON runs.id = ? AND runs.status = ? AND runs.revision = ? AND runs.execution_generation = ?",
 			run.ID, run.Status, run.Revision, run.Generation).
 		Where("runs.owner_instance_id = '' AND runs.lease_until IS NULL AND runs.workspace_editor_id = 0 AND runs.workspace_edit_until IS NULL").
@@ -61,10 +66,22 @@ func (r *RunnersRepo) RunnerProcessTreeExits(ctx context.Context, run domain.Run
 	var observations []domain.RunnerProcessTreeExitObservation
 	invocations := make(map[string]struct{}, len(rows))
 	for _, row := range rows {
-		node := run.Nodes[row.NodeID]
-		if row.RunID != run.ID || row.InvocationRunID != run.ID || row.InvocationNodeID != row.NodeID ||
-			node == nil || node.NodeID != row.NodeID || row.RunnerID != ec.ExecutionRunnerID || row.DirectRunnerID != row.RunnerID ||
+		if row.RunID != run.ID || row.RunnerID != ec.ExecutionRunnerID || row.DirectRunnerID != row.RunnerID ||
 			row.ProjectID != ec.ProjectID || row.Driver != domain.SandboxDriverWindowsDirect ||
+			row.LeaseOwner != "" || row.LeaseUntil != nil || row.StartedAt == "" || row.CompletedAt == "" {
+			return nil, nil
+		}
+		if row.Action == domain.RunnerTaskActionCleanupRun {
+			// Native cleanup targets this exact Run root. A successful receipt
+			// settles this row, but contributes no process tree observation.
+			if row.ID != "rt-cleanup-"+run.ID || row.Provider != "terminal" || row.NodeID != "" ||
+				!row.CleanupShape || row.Status != domain.RunnerTaskSuccess || row.Attempt != 1 || row.ObservedAttempt != 0 {
+				return nil, nil
+			}
+			continue
+		}
+		node := run.Nodes[row.NodeID]
+		if row.InvocationRunID != run.ID || row.InvocationNodeID != row.NodeID || node == nil || node.NodeID != row.NodeID ||
 			row.Provider != "codex" || row.Action != "" || row.CredentialSource != domain.RuntimeAuthLocal {
 			return nil, nil
 		}
@@ -75,8 +92,7 @@ func (r *RunnersRepo) RunnerProcessTreeExits(ctx context.Context, run domain.Run
 		invocations[row.InvocationID] = struct{}{}
 		// Windows Desktop dispatch permits one claim per task. A row with a
 		// later claim cannot establish the exit of an earlier claim of that row.
-		if row.ID == "" || row.MaxAttempts != 1 || row.Attempt != 1 || row.ObservedAttempt != row.Attempt ||
-			row.LeaseOwner != "" || row.LeaseUntil != nil || row.StartedAt == "" || row.CompletedAt == "" {
+		if row.ID == "" || row.MaxAttempts != 1 || row.Attempt != 1 || row.ObservedAttempt != row.Attempt {
 			return nil, nil
 		}
 		switch row.Status {
