@@ -13,6 +13,7 @@ import (
 var (
 	ErrLocalGitBindingConflict    = errors.New("local Git source does not match the registered repository")
 	ErrLocalGitRepositoryNotFound = errors.New("repository not found in project")
+	ErrLocalGitIntegration        = errors.New("runner-local-git does not support a configured integration branch")
 )
 
 // SetRepositoryRunnerLocalGit changes only the source of an existing repository.
@@ -45,6 +46,9 @@ func (r *CatalogRepo) SetRepositoryRunnerLocalGit(projectID, repositoryID, runne
 		if repository.LocalGit != nil && repository.LocalGit.OwnerUserID != ownerID {
 			return ErrRunnerShareForbidden
 		}
+		if repository.IntegrateBranch != "" {
+			return ErrLocalGitIntegration
+		}
 		if !domain.ValidLocalGitBaseRef("refs/heads/" + repository.DefaultBranch) {
 			return ErrLocalGitBindingConflict
 		}
@@ -55,13 +59,36 @@ func (r *CatalogRepo) SetRepositoryRunnerLocalGit(projectID, repositoryID, runne
 		repository.Provider = domain.RepositoryProviderRunnerLocalGit
 		repository.LocalGit = &source
 		repository.CloneURL, repository.WebURL, repository.LocalPath = "", "", ""
-		repository.GongfengProjectID, repository.GitToken, repository.IntegrateBranch = "", "", ""
+		repository.GongfengProjectID, repository.GitToken = "", ""
 		repository.UpdatedAt = time.Now().UTC()
 		return tx.Model(&row).Updates(map[string]any{
 			"payload": mustJSON(repository), "updated_at": repository.UpdatedAt,
 		}).Error
 	})
 	return repository, err
+}
+
+func preserveRepositoryRunnerLocalGit(edit *domain.Repository, stored domain.Repository) error {
+	if stored.LocalGit == nil || edit.ProjectID != stored.ProjectID ||
+		(edit.Provider != "" && edit.Provider != stored.Provider) ||
+		(edit.LocalGit != nil && *edit.LocalGit != *stored.LocalGit) ||
+		edit.CloneURL != "" || edit.WebURL != "" || edit.LocalPath != "" || edit.GongfengProjectID != "" {
+		return ErrLocalGitBindingConflict
+	}
+	if edit.IntegrateBranch != "" {
+		return ErrLocalGitIntegration
+	}
+	if edit.DefaultBranch == "" {
+		edit.DefaultBranch = stored.DefaultBranch
+	}
+	if !domain.ValidLocalGitBaseRef("refs/heads/" + edit.DefaultBranch) {
+		return ErrLocalGitBindingConflict
+	}
+	if edit.Name == "" {
+		edit.Name = stored.Name
+	}
+	edit.Provider, edit.LocalGit = stored.Provider, stored.LocalGit
+	return nil
 }
 
 // ValidateRunnerLocalGit checks the source selection. Git on the target

@@ -277,6 +277,10 @@ func dispatchIssue(d *deps, req dispatchRequest) (domain.Task, error) {
 			input += "\n\nRepository context (frozen, multi-repository): every repository below is checked out side by side; treat them as equals"
 		}
 		for _, rc := range repositories {
+			if rc.LocalGit != nil {
+				input += fmt.Sprintf("\n- repository: %s\n  - base ref: %s\n  - base commit: %s\n  - local directory: ./%s (code changes for this repository MUST be written inside this directory)", rc.Name, rc.LocalGit.BaseRef, rc.LocalGit.BaseCommit, rc.WorkspaceDir)
+				continue
+			}
 			input += fmt.Sprintf("\n- repository: %s (%s)\n  - provider: %s\n  - base branch: %s\n  - clone URL: %s\n  - local directory: ./%s (code changes for this repository MUST be written inside this directory)", rc.Name, rc.GongfengProjectID, rc.Provider, rc.BaseBranch, domain.StripURLCredentials(rc.CloneURL), rc.WorkspaceDir)
 			input += fmt.Sprintf("\n  - merge request target branch: %s", rc.BaseBranch)
 			if rc.RequireExistingWorkBranch {

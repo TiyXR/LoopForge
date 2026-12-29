@@ -40,7 +40,7 @@ func (h *catalogHandlers) selectRepositoryRunnerLocalGit(c *gin.Context, raw jso
 		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
 	case errors.Is(err, repo.ErrRunnerShareForbidden):
 		c.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
-	case errors.Is(err, repo.ErrLocalGitBindingConflict):
+	case errors.Is(err, repo.ErrLocalGitBindingConflict), errors.Is(err, repo.ErrLocalGitIntegration):
 		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
 	case err != nil:
 		respond(c, err)

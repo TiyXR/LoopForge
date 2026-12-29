@@ -905,9 +905,6 @@ func (r *CatalogRepo) Repository(id string) (domain.Repository, bool) {
 }
 
 func (r *CatalogRepo) PutRepository(v domain.Repository) error {
-	if v.LocalGit != nil || v.Provider == domain.RepositoryProviderRunnerLocalGit {
-		return ErrLocalGitBindingConflict
-	}
 	if _, ok := r.projects.Project(v.ProjectID); !ok {
 		return fmt.Errorf("project not found")
 	}
@@ -921,7 +918,11 @@ func (r *CatalogRepo) PutRepository(v domain.Repository) error {
 			if err := json.Unmarshal(row.Payload, &old); err != nil {
 				return err
 			}
-			if old.LocalGit != nil || old.Provider == domain.RepositoryProviderRunnerLocalGit {
+			if old.Provider == domain.RepositoryProviderRunnerLocalGit {
+				if err := preserveRepositoryRunnerLocalGit(&v, old); err != nil {
+					return err
+				}
+			} else if v.LocalGit != nil || v.Provider == domain.RepositoryProviderRunnerLocalGit {
 				return ErrLocalGitBindingConflict
 			}
 			v.CreatedAt = old.CreatedAt
@@ -932,6 +933,9 @@ func (r *CatalogRepo) PutRepository(v domain.Repository) error {
 		}
 		if !errors.Is(err, gorm.ErrRecordNotFound) {
 			return err
+		}
+		if v.LocalGit != nil || v.Provider == domain.RepositoryProviderRunnerLocalGit {
+			return ErrLocalGitBindingConflict
 		}
 		return tx.Create(&repositoryRow{ID: v.ID, ProjectID: v.ProjectID, Name: v.Name,
 			Payload: mustJSON(v), Created: timePtr(v.CreatedAt), Updated: timePtr(v.UpdatedAt)}).Error

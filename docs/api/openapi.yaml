@@ -5926,6 +5926,9 @@ components:
         - required: [webUrl]
         - required: [cloneUrl]
         - required: [gongfengProjectId]
+        - required: [id, name, provider]
+          properties:
+            provider: {const: runner-local-git}
       properties:
         id: {type: string}
         projectId: {type: string}

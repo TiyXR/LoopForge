@@ -33,10 +33,19 @@ func TestRunnerLocalGitFrozenDispatch(t *testing.T) {
 	}
 	must(s.PutRunner(machine))
 	must(s.SetRunnerSharedProjects(machine.ID, project.OwnerID, []string{project.ID}))
-	must(s.PutRepository(domain.Repository{
+	remoteRepo := domain.Repository{
 		ID: "code", ProjectID: project.ID, Name: "code", DefaultBranch: "main",
-		Provider: domain.RepositoryProviderHTTPS, CloneURL: "https://example.test/code.git",
-	}))
+		Provider: domain.RepositoryProviderHTTPS, CloneURL: "https://example.test/code.git", IntegrateBranch: "integration",
+	}
+	must(s.PutRepository(remoteRepo))
+	if _, err := s.SetRepositoryRunnerLocalGit(project.ID, "code", machine.ID, project.OwnerID); err != repo.ErrLocalGitIntegration {
+		t.Fatalf("expected integration conflict, got %v", err)
+	}
+	if saved, _ := s.Repository("code"); saved.IntegrateBranch != "integration" || saved.LocalGit != nil {
+		t.Fatal("refused selection changed the integration settings")
+	}
+	remoteRepo.IntegrateBranch = ""
+	must(s.PutRepository(remoteRepo))
 	if _, err := s.SetRepositoryRunnerLocalGit(project.ID, "code", machine.ID, project.OwnerID+1); err == nil {
 		t.Fatal("registered another user's machine as a source")
 	}
@@ -46,6 +55,15 @@ func TestRunnerLocalGitFrozenDispatch(t *testing.T) {
 	must(err)
 	if repeated.LocalGit == nil || *repeated.LocalGit != *registered.LocalGit || !repeated.UpdatedAt.Equal(registered.UpdatedAt) {
 		t.Fatal("repeated source selection changed the repository")
+	}
+	must(s.PutRepository(domain.Repository{
+		ID: registered.ID, ProjectID: project.ID, Name: "renamed",
+	}))
+	renamed, ok := s.Repository(registered.ID)
+	if !ok || renamed.Name != "renamed" || renamed.DefaultBranch != "main" ||
+		renamed.Provider != domain.RepositoryProviderRunnerLocalGit ||
+		renamed.LocalGit == nil || *renamed.LocalGit != *registered.LocalGit {
+		t.Fatal("rename did not preserve the local Git source")
 	}
 	remote := registered
 	remote.Provider, remote.CloneURL, remote.LocalGit = domain.RepositoryProviderHTTPS, "https://example.test/code.git", nil
@@ -79,6 +97,13 @@ func TestRunnerLocalGitFrozenDispatch(t *testing.T) {
 	stored, ok := s.RunState(run.ID)
 	if !ok || stored.Repository.LocalGit == nil || *stored.Repository.LocalGit != source || stored.Repository.WorkBranch == "" {
 		t.Fatal("run did not freeze source and new work branch")
+	}
+	stored.ExecutionContext.Language = "en"
+	if hint := existingMRBlurb(nil, stored); !strings.Contains(hint, "Commit the changes") || strings.Contains(hint, "Push") || strings.Contains(hint, "PR/MR") {
+		t.Fatalf("local delivery hint requires a remote: %q", hint)
+	}
+	if hint := promptRepositoryLine(stored); !strings.Contains(hint, source.BaseCommit) || !strings.Contains(hint, stored.Repository.WorkBranch) {
+		t.Fatalf("local repository prompt lost the frozen baseline or work branch: %q", hint)
 	}
 	invocation := &domain.RunnerInvocation{}
 	bindRunnerRepositories(invocation, stored, "", "")
