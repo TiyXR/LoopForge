@@ -150,3 +150,147 @@ func TestDesktopLocalGitExecution(t *testing.T) {
 		t.Fatal("desktop execution changed the source repository")
 	}
 }
+
+func TestDesktopLocalGitReusesRunCheckout(t *testing.T) {
+	root := t.TempDir()
+	source := filepath.Join(root, "source")
+	if err := os.Mkdir(source, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	git := func(dir string, args ...string) string {
+		t.Helper()
+		out, err := gitwork.C(gitwork.WithLocalGitCheckoutCommands(t.Context()), dir, args...)
+		if err != nil {
+			t.Fatalf("git %v: %v", args, err)
+		}
+		return out
+	}
+	write := func(path, content string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	git(source, "init", "--initial-branch=main", "--template=")
+	write(filepath.Join(source, "version.txt"), "base\n")
+	git(source, "add", "version.txt")
+	git(source, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "Baseline")
+	base := git(source, "rev-parse", "HEAD")
+	task := desktopLocalGitFixture(base)
+	task.Workspace = filepath.Join(root, "runs", task.RunID, "workspace")
+	task.Invocation.GitUserName = "Fixture"
+	task.Invocation.GitUserEmail = "fixture@example.invalid"
+	if err := os.MkdirAll(task.Workspace, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	d := desktopExecutor{localGitSource: func(domain.RunnerLocalGitSnapshot) (string, error) { return source, nil }}
+	checkout := func(task domain.RunnerTask) error {
+		checked, err := ProjectDesktopCodexTask(task)
+		if err != nil {
+			return err
+		}
+		return d.checkoutLocalGit(t.Context(), checked.Workspace, checked.Invocation)
+	}
+	if err := checkout(task); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(task.Workspace, "sample")
+	workBranch := task.Invocation.Repository.WorkBranch
+	commit := func(value string) string {
+		write(filepath.Join(target, "version.txt"), value+"\n")
+		git(target, "add", "version.txt")
+		git(target, "commit", "-m", value)
+		return git(target, "rev-parse", "HEAD")
+	}
+	advance := func(next string) {
+		task.NodeID, task.Invocation.NodeID = next, next
+	}
+	verifyHead := func(want string) {
+		t.Helper()
+		if got := git(target, "rev-parse", "HEAD"); got != want {
+			t.Fatalf("HEAD moved from %s to %s", want, got)
+		}
+	}
+	candidate := commit("candidate")
+	advance("review")
+	if err := checkout(task); err != nil {
+		t.Fatalf("review could not reuse the candidate: %v", err)
+	}
+	verifyHead(candidate)
+	repair := commit("repair")
+	advance("verify")
+	sentinel := filepath.Join(target, "untracked.txt")
+	write(sentinel, "keep\n")
+	if err := checkout(task); err != nil {
+		t.Fatalf("verification could not reuse the repair: %v", err)
+	}
+	verifyHead(repair)
+	if git(target, "rev-list", "--count", base+"..HEAD") != "2" {
+		t.Fatal("candidate and repair history was not retained")
+	}
+	if content, err := os.ReadFile(sentinel); err != nil || string(content) != "keep\n" {
+		t.Fatal("untracked work was changed during reuse", err)
+	}
+	assertRejected := func(t *testing.T, task domain.RunnerTask, message string) {
+		t.Helper()
+		if err := checkout(task); err == nil || !strings.Contains(err.Error(), message) {
+			t.Fatalf("expected %q, got %v", message, err)
+		}
+		verifyHead(repair)
+	}
+	t.Run("different frozen owner", func(t *testing.T) {
+		task.Invocation.Repository.LocalGit.OwnerUserID++
+		defer func() { task.Invocation.Repository.LocalGit.OwnerUserID-- }()
+		assertRejected(t, task, "does not match this Run")
+	})
+	t.Run("different registered source", func(t *testing.T) {
+		resolve := d.localGitSource
+		d.localGitSource = func(domain.RunnerLocalGitSnapshot) (string, error) {
+			return filepath.Join(root, "other-source"), nil
+		}
+		defer func() { d.localGitSource = resolve }()
+		assertRejected(t, task, "does not match this Run")
+	})
+	t.Run("different checked-out branch", func(t *testing.T) {
+		git(target, "branch", "-m", "other-branch")
+		defer git(target, "branch", "-m", workBranch)
+		assertRejected(t, task, "not on the expected work branch")
+	})
+	t.Run("different run", func(t *testing.T) {
+		other := task
+		inv := *task.Invocation
+		other.Invocation = &inv
+		other.RunID, inv.RunID = "other-run", "other-run"
+		other.Workspace = filepath.Join(root, "runs", other.RunID, "workspace")
+		originalRun, otherRun := filepath.Dir(task.Workspace), filepath.Dir(other.Workspace)
+		if err := os.Rename(originalRun, otherRun); err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if err := os.Rename(otherRun, originalRun); err != nil {
+				t.Fatal(err)
+			}
+			verifyHead(repair)
+		}()
+		if err := checkout(other); err == nil || !strings.Contains(err.Error(), "does not match this Run") {
+			t.Fatalf("replacement Run accepted an existing checkout and receipt: %v", err)
+		}
+	})
+	t.Run("unrelated populated directory", func(t *testing.T) {
+		other := task
+		other.Workspace = filepath.Join(t.TempDir(), "runs", task.RunID, "workspace")
+		dir := filepath.Join(other.Workspace, "sample")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		unrelated := filepath.Join(dir, "unrelated.txt")
+		write(unrelated, "unrelated\n")
+		assertRejected(t, other, "checkout directory must be empty")
+		if content, err := os.ReadFile(unrelated); err != nil || string(content) != "unrelated\n" {
+			t.Fatal("unrelated directory contents were changed", err)
+		}
+	})
+	if git(source, "rev-parse", "HEAD") != base || git(source, "status", "--porcelain") != "" {
+		t.Fatal("desktop reuse changed the source repository")
+	}
+}

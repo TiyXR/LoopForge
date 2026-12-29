@@ -111,7 +111,52 @@ func checkLocalGitMetadata(metadata string) error {
 	return nil
 }
 
+// InspectLocalGitCheckout verifies that the existing independent checkout
+// still carries the frozen baseline. HEAD may have advanced on the work branch.
+func InspectLocalGitCheckout(ctx context.Context, destination, baseCommit, workBranch string) (string, error) {
+	var worktreeID, metadataID windows.ByHandleFileInformation
+	worktree, err := fixedGitDirectoryInfo(destination, &worktreeID)
+	if err != nil {
+		return "", errors.New("local Git worktree is unavailable")
+	}
+	metadata := filepath.Join(worktree, ".git")
+	if err := checkLocalGitMetadata(metadata); err != nil {
+		return "", err
+	}
+	if _, err := fixedGitDirectoryInfo(metadata, &metadataID); err != nil {
+		return "", errors.New("local Git checkout metadata is unavailable")
+	}
+	layout, err := runLocalGit(ctx, worktree, "rev-parse", "--show-toplevel", "--absolute-git-dir")
+	top, gitDir, found := strings.Cut(layout, "\n")
+	if err != nil || !found || !strings.EqualFold(filepath.Clean(strings.TrimSuffix(top, "\r")), worktree) ||
+		!strings.EqualFold(filepath.Clean(gitDir), metadata) {
+		return "", errors.New("local Git checkout no longer owns its worktree and metadata")
+	}
+	baselinePath := BaselinePath(worktree)
+	f, err := os.Lstat(baselinePath)
+	if err != nil || !f.Mode().IsRegular() || f.Size() != int64(len(baseCommit)) {
+		return "", errors.New("local Git checkout has no valid baseline record")
+	}
+	baseline, err := os.ReadFile(baselinePath)
+	if err != nil || string(baseline) != baseCommit {
+		return "", errors.New("local Git checkout baseline record differs from the frozen commit")
+	}
+	branch, err := runLocalGit(ctx, worktree, "symbolic-ref", "-q", "HEAD")
+	if err != nil || branch != "refs/heads/"+workBranch {
+		return "", errors.New("local Git checkout is not on the expected work branch")
+	}
+	if _, err := runLocalGit(ctx, worktree, "--no-replace-objects", "merge-base", "--is-ancestor", baseCommit, "HEAD"); err != nil {
+		return "", errors.New("local Git checkout HEAD does not descend from the frozen commit")
+	}
+	return fmt.Sprintf("%x:%x:%x/%x:%x:%x", worktreeID.VolumeSerialNumber, worktreeID.FileIndexHigh, worktreeID.FileIndexLow,
+		metadataID.VolumeSerialNumber, metadataID.FileIndexHigh, metadataID.FileIndexLow), nil
+}
+
 func fixedGitDirectory(path string) (string, error) {
+	return fixedGitDirectoryInfo(path, nil)
+}
+
+func fixedGitDirectoryInfo(path string, info *windows.ByHandleFileInformation) (string, error) {
 	volume := filepath.VolumeName(path)
 	if !filepath.IsAbs(path) || len(volume) != 2 || volume[1] != ':' || strings.ContainsAny(path[2:], ":\x00\r\n") {
 		return "", errors.New("local Git requires an absolute drive path")
@@ -144,6 +189,12 @@ func fixedGitDirectory(path string) (string, error) {
 	final := strings.TrimPrefix(windows.UTF16ToString(name[:size]), `\\?\`)
 	if !strings.EqualFold(clean, final) {
 		return "", errors.New("local Git directory does not resolve to its registered path")
+	}
+	if info != nil {
+		if err := windows.GetFileInformationByHandle(handle, info); err != nil ||
+			info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 || info.FileIndexHigh|info.FileIndexLow == 0 {
+			return "", errors.New("local Git directory identity unavailable")
+		}
 	}
 	return final, nil
 }

@@ -2,8 +2,10 @@ package runner
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -15,6 +17,9 @@ import (
 // An installed desktop process can read this sibling of the Runner binary
 // through the existing installation directory ACL. Maintenance owns writes.
 const desktopLocalGitFilename = "runner-local-git.json"
+
+// This receipt lives in the Run directory, outside the model's workspace.
+const desktopLocalGitReceipt = "local-git-checkout-v1"
 
 func installedDesktopLocalGitSource(source domain.RunnerLocalGitSnapshot) (string, error) {
 	self, err := os.Executable()
@@ -72,25 +77,81 @@ func (d desktopExecutor) checkoutLocalGit(ctx context.Context, workspace string,
 	if err != nil {
 		return err
 	}
-	runs := filepath.Dir(filepath.Dir(workspace))
+	runDir := filepath.Dir(workspace)
+	runs := filepath.Dir(runDir)
 	if !filepath.IsAbs(source) || workspacePathWithin(runs, source) || workspacePathWithin(source, runs) {
 		return errors.New("local Git source overlaps or is outside the registered local directory scope")
 	}
+	run, err := os.OpenRoot(runDir)
+	if err != nil {
+		return errors.New("open local Git Run directory")
+	}
+	defer run.Close()
+	dir := safeRunnerRepoDir(repo.Dir)
+	target := filepath.Join(workspace, dir)
+	ctx = gitwork.WithWorkspaceCheckoutRoot(ctx, workspace)
+	if info, err := run.Lstat(desktopLocalGitReceipt); err == nil {
+		if !info.Mode().IsRegular() || info.Size() != 2*sha256.Size {
+			return errors.New("invalid local Git checkout receipt")
+		}
+		recorded, err := run.ReadFile(desktopLocalGitReceipt)
+		if err != nil {
+			return errors.New("read local Git checkout receipt")
+		}
+		current, err := localGitReceipt(ctx, inv.RunID, source, target, repo.WorkBranch, frozen)
+		if err != nil {
+			return err
+		}
+		if string(recorded) != current {
+			return errors.New("local Git checkout does not match this Run's recorded checkout")
+		}
+		return ctx.Err()
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return errors.New("check local Git checkout receipt")
+	}
+
 	root, err := os.OpenRoot(workspace)
 	if err != nil {
 		return errors.New("open local Git task workspace")
 	}
 	defer root.Close()
-	dir := safeRunnerRepoDir(repo.Dir)
 	if dir != "" {
 		if err := root.MkdirAll(dir, 0o755); err != nil {
 			return errors.New("prepare local Git checkout directory")
 		}
 	}
-	target := filepath.Join(workspace, dir)
-	ctx = gitwork.WithWorkspaceCheckoutRoot(ctx, workspace)
 	if err := gitwork.CheckoutLocalGit(ctx, source, target, frozen.BaseRef, frozen.BaseCommit, repo.WorkBranch, runnerCloneWatch(&repo)); err != nil {
 		return err
 	}
-	return configureRepositoryGitIdentity(gitwork.WithLocalGitCheckoutCommands(ctx), target, inv.GitUserName, inv.GitUserEmail)
+	if err := configureRepositoryGitIdentity(gitwork.WithLocalGitCheckoutCommands(ctx), target, inv.GitUserName, inv.GitUserEmail); err != nil {
+		return err
+	}
+	receipt, err := localGitReceipt(ctx, inv.RunID, source, target, repo.WorkBranch, frozen)
+	if err != nil {
+		return err
+	}
+	file, err := run.OpenFile(desktopLocalGitReceipt, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return errors.New("create local Git checkout receipt")
+	}
+	_, writeErr := file.WriteString(receipt)
+	if closeErr := file.Close(); writeErr != nil || closeErr != nil {
+		return errors.New("write local Git checkout receipt")
+	}
+	return nil
+}
+
+func localGitReceipt(ctx context.Context, runID, source, target, branch string, frozen domain.RunnerLocalGitSnapshot) (string, error) {
+	identity, err := gitwork.InspectLocalGitCheckout(ctx, target, frozen.BaseCommit, branch)
+	if err != nil {
+		return "", err
+	}
+	encoded, err := json.Marshal(struct {
+		RunID, Source, Target, Branch, Checkout string
+		Repository                              domain.RunnerLocalGitSnapshot
+	}{runID, filepath.Clean(source), target, branch, identity, frozen})
+	if err != nil {
+		return "", errors.New("encode local Git checkout receipt")
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(encoded)), nil
 }
