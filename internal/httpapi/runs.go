@@ -335,7 +335,15 @@ func (h *runsHandlers) run(c *gin.Context) {
 				c.JSON(404, map[string]string{"error": "run not found"})
 				return
 			}
-			c.JSON(200, publicRun(v, false, locale.Request(c.Request)))
+			observations, err := h.repo.RunnerProcessTreeExits(c.Request.Context(), v)
+			if err != nil {
+				// The observations are optional. A failed lookup confers no fact.
+				observations = nil
+			}
+			c.JSON(200, struct {
+				domain.Run
+				ProcessTreeExitObservations []domain.RunnerProcessTreeExitObservation `json:"processTreeExitObservations,omitempty"`
+			}{publicRun(v, false, locale.Request(c.Request)), observations})
 			return
 		}
 		if err := h.engine.DeleteRun(id); err != nil {

@@ -6639,6 +6639,19 @@ components:
           format: date-time
         revision:
           type: integer
+        processTreeExitObservations:
+          type: array
+          readOnly: true
+          description: Optional observations on GET Run. Each refers to a completed Windows Runner claim for a node attempt in this view. An empty Job does not establish workspace quiescence.
+          items:
+            type: object
+            required: [taskId, runnerId, nodeId, nodeAttempt, processTreeExitedAttempt]
+            properties:
+              taskId: {type: string}
+              runnerId: {type: string}
+              nodeId: {type: string}
+              nodeAttempt: {type: integer, minimum: 1, description: Workflow node attempt.}
+              processTreeExitedAttempt: {type: integer, minimum: 1, description: Runner task claim attempt whose Job was observed empty.}
     RunnerDisplayName:
       type: object
       required: [name]

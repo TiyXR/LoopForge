@@ -116,6 +116,7 @@ curl -u "$AGENTFLOW_USER:$AGENTFLOW_PASS" -X POST \
 - telemetry/logs 不内嵌，应使用独立接口；
 - workflow snapshot 会移除节点 script（以及兼容字段 command）；
 - events 最多返回最近 80 条；部分输出文本会截断。
+- `processTreeExitObservations` 可选。每项包含原 Runner 任务 `taskId`、`runnerId`、`nodeId`、工作流节点 `nodeAttempt` 和实际领取次数 `processTreeExitedAttempt`。只返回本视图当前节点尝试中可以唯一对应的持久化 Windows Job 归零观测。缺项表示无可用观测。该字段不确认工作区停写或文件持久化。
 
 ### `DELETE /api/runs/{runId}`
 

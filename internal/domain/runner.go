@@ -636,6 +636,16 @@ func (t RunnerTask) IsWorkflowNodeTask() bool {
 	return t.NodeID != "" && (t.Action == "" || t.Action == RunnerTaskActionWindowsSystemScript)
 }
 
+// RunnerProcessTreeExitObservation identifies a completed claim whose managed
+// Windows Job was observed empty. It does not cover other workspace writers.
+type RunnerProcessTreeExitObservation struct {
+	TaskID                   string `json:"taskId"`
+	RunnerID                 string `json:"runnerId"`
+	NodeID                   string `json:"nodeId"`
+	NodeAttempt              int    `json:"nodeAttempt"`
+	ProcessTreeExitedAttempt int    `json:"processTreeExitedAttempt"`
+}
+
 // ExitUnconfirmed applies to terminal workflow tasks. Old Docker runners
 // acknowledged cancellation after stopping only the local Docker client.
 func (t RunnerTask) ExitUnconfirmed() bool {
