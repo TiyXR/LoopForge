@@ -4,10 +4,12 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -23,12 +25,23 @@ func TestWindowsProcessTreeCancellation(t *testing.T) {
 
 func testWindowsProcessTreeCancellation(t *testing.T, mode string) {
 	cmd := exec.Command(os.Args[0], "-test.run=^TestWindowsProcessTreeHelper$")
+	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NO_WINDOW}
 	cmd.Env = []string{"LOOPFORGE_PROCESS_TREE_TEST=" + mode}
+	var releaseRoot io.WriteCloser
+	if mode == "parent-exit" {
+		var err error
+		releaseRoot, err = cmd.StdinPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer releaseRoot.Close()
+	}
 	out, err := cmd.StdoutPipe()
 	if err != nil {
 		t.Fatal(err)
 	}
-	cleanup, err := Start(cmd)
+	var exited bool
+	cleanup, err := StartWithExitObservation(cmd, &exited)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,13 +76,26 @@ func testWindowsProcessTreeCancellation(t *testing.T, mode string) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("helper did not start its child")
 	}
+	child, err := windows.OpenProcess(windows.SYNCHRONIZE, false, uint32(childPID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(child)
+	if status, err := windows.WaitForSingleObject(child, 0); err != nil || status != uint32(windows.WAIT_TIMEOUT) {
+		t.Fatalf("child was not live before releasing the Job: %d, %v", status, err)
+	}
 	if mode == "parent" {
-		if !testProcessAlive(childPID) {
-			t.Fatal("child exited before cancellation")
+		processJobs.Lock()
+		job := processJobs.items[cmd.Process.Pid]
+		processJobs.Unlock()
+		if job == 0 || waitForJobExit(job, time.Millisecond) {
+			t.Fatal("an active Job must time out without confirming exit")
 		}
 		if err := Kill(cmd.Process.Pid); err != nil {
 			t.Fatal(err)
 		}
+	} else if err := releaseRoot.Close(); err != nil {
+		t.Fatal(err)
 	}
 	// The child inherits stdout, so this reaches EOF only after the job is reaped.
 	select {
@@ -85,12 +111,21 @@ func testWindowsProcessTreeCancellation(t *testing.T, mode string) {
 	if (err == nil) != (mode == "parent-exit") {
 		t.Fatalf("unexpected parent exit for %s: %v", mode, err)
 	}
-	deadline := time.Now().Add(5 * time.Second)
-	for testProcessAlive(childPID) && time.Now().Before(deadline) {
-		time.Sleep(25 * time.Millisecond)
+	cleanup()
+	if !exited {
+		t.Fatal("the original Job did not confirm all process exits")
 	}
-	if testProcessAlive(childPID) {
-		t.Fatal("job left the child process alive")
+	if status, err := windows.WaitForSingleObject(child, 0); err != nil || status != windows.WAIT_OBJECT_0 {
+		t.Logf("child handle not yet signaled just after Job became empty: %d, %v", status, err)
+		if status, err := windows.WaitForSingleObject(child, 5000); err != nil || status != windows.WAIT_OBJECT_0 {
+			t.Fatalf("Job left the child alive: %d, %v", status, err)
+		}
+	}
+}
+
+func TestWindowsProcessTreeExitUnknownOnInvalidJob(t *testing.T) {
+	if waitForJobExit(windows.InvalidHandle, time.Second) {
+		t.Fatal("an unavailable Job must not confirm exit")
 	}
 }
 
@@ -117,6 +152,7 @@ func TestWindowsProcessTreeHelper(t *testing.T) {
 	switch os.Getenv("LOOPFORGE_PROCESS_TREE_TEST") {
 	case "parent", "parent-exit":
 		child := exec.Command(os.Args[0], "-test.run=^TestWindowsProcessTreeHelper$")
+		child.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NO_WINDOW}
 		child.Env = []string{"LOOPFORGE_PROCESS_TREE_TEST=child"}
 		child.Stdout = os.Stdout
 		if err := child.Start(); err != nil {
@@ -125,6 +161,7 @@ func TestWindowsProcessTreeHelper(t *testing.T) {
 		}
 		fmt.Println(child.Process.Pid)
 		if os.Getenv("LOOPFORGE_PROCESS_TREE_TEST") == "parent-exit" {
+			_, _ = io.Copy(io.Discard, os.Stdin)
 			return
 		}
 		_ = child.Wait()

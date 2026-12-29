@@ -36,6 +36,18 @@ func ExecRunnerCommand(ctx context.Context, sandbox Sandbox, command CommandSpec
 	return
 }
 
+// ExecRunnerCommandWithProcessTreeExit also reports whether the local Windows
+// command's original Job was observed empty. It makes no claim about other
+// writers, file persistence, or execution outside that Job.
+func ExecRunnerCommandWithProcessTreeExit(ctx context.Context, sandbox Sandbox, command CommandSpec, sink EventSink) (output, dockerExit string, processTreeExited bool, err error) {
+	switch sandboxDriver(sandbox) {
+	case domain.SandboxDriverLocal, domain.SandboxDriverWindowsDirect:
+		command.runnerProcessTreeExited = &processTreeExited
+	}
+	output, dockerExit, err = ExecRunnerCommand(ctx, sandbox, command, sink)
+	return
+}
+
 // WithCommandEnvironment adds task-scoped environment values to a prepared
 // command without exposing CommandSpec's internal execution fields.
 func WithCommandEnvironment(command CommandSpec, values map[string]string) CommandSpec {

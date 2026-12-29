@@ -86,7 +86,7 @@ func runCommand(cmd *exec.Cmd, sink EventSink, commands ...CommandSpec) (string,
 	// until process.started is delivered so the sink stays serialized and the
 	// event always precedes the first output line.
 	mu.Lock()
-	cleanup, err := startCommandProcess(cmd)
+	cleanup, err := startCommandProcess(cmd, command.runnerProcessTreeExited)
 	if err == nil && sink != nil {
 		sink(domain.TelemetryEvent{Category: "process", Name: "process.started", Timestamp: time.Now().UTC(), Phase: "start", Message: compactCommand(cmd.Args, command.credentialEnvKeys...), Attributes: map[string]any{"pid": cmd.Process.Pid}})
 	}

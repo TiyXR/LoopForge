@@ -121,6 +121,8 @@ type CommandSpec struct {
 	WindowsNewConsole bool
 	// Only ExecRunnerCommand requests an in-container exit acknowledgement.
 	runnerDockerExit *string
+	// Optional observation of a local Windows command's original Job.
+	runnerProcessTreeExited *bool
 	// NetworkIsolated runs this single command in an ephemeral `--network none`
 	// Docker container mounted to the run workspace (no outbound network).
 	// Non-Docker and privileged sandboxes fail closed.

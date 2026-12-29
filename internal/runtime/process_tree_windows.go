@@ -43,6 +43,6 @@ func configureOwnedProcessGroup(cmd *exec.Cmd, newConsole bool) {
 	}
 }
 
-func startCommandProcess(cmd *exec.Cmd) (func(), error) {
-	return processgroup.Start(cmd)
+func startCommandProcess(cmd *exec.Cmd, exited *bool) (func(), error) {
+	return processgroup.StartWithExitObservation(cmd, exited)
 }

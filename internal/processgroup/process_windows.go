@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -29,6 +30,15 @@ func configure(cmd *exec.Cmd) {
 
 // Start assigns the suspended child to a kill-on-close Job before it can spawn descendants.
 func Start(cmd *exec.Cmd) (func(), error) {
+	return StartWithExitObservation(cmd, nil)
+}
+
+// StartWithExitObservation updates exited during cleanup, after cmd.Wait.
+// True means the original Job reported no active processes before it closed.
+func StartWithExitObservation(cmd *exec.Cmd, exited *bool) (func(), error) {
+	if exited != nil {
+		*exited = false
+	}
 	configure(cmd)
 	job, err := windows.CreateJobObject(nil, nil)
 	if err != nil {
@@ -89,11 +99,41 @@ func Start(cmd *exec.Cmd) (func(), error) {
 	var once sync.Once
 	return func() {
 		once.Do(func() {
+			if exited != nil {
+				// The root watcher handles termination and may need processJobs.
+				// Keep the Job handle, but hold no registry lock while waiting.
+				*exited = waitForJobExit(job, 2*time.Second)
+			}
 			closeJob()
 			<-rootExited
 			windows.CloseHandle(process)
 		})
 	}, nil
+}
+
+func waitForJobExit(job windows.Handle, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for {
+		// JOBOBJECT_BASIC_ACCOUNTING_INFORMATION from the Windows SDK.
+		var counts struct {
+			TotalUserTime, TotalKernelTime                     int64
+			ThisPeriodTotalUserTime, ThisPeriodTotalKernelTime int64
+			TotalPageFaultCount, TotalProcesses                uint32
+			ActiveProcesses, TotalTerminatedProcesses          uint32
+		}
+		if err := windows.QueryInformationJobObject(job, windows.JobObjectBasicAccountingInformation,
+			uintptr(unsafe.Pointer(&counts)), uint32(unsafe.Sizeof(counts)), nil); err != nil {
+			return false
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return false
+		}
+		if counts.ActiveProcesses == 0 {
+			return true
+		}
+		time.Sleep(min(10*time.Millisecond, remaining))
+	}
 }
 
 func resumeInitialThread(pid uint32) error {

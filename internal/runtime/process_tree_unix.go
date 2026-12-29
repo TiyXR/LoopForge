@@ -24,7 +24,7 @@ func configureOwnedProcessGroup(cmd *exec.Cmd, _ bool) {
 	}
 }
 
-func startCommandProcess(cmd *exec.Cmd) (func(), error) {
+func startCommandProcess(cmd *exec.Cmd, _ *bool) (func(), error) {
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
