@@ -43,7 +43,8 @@ func TestRepositoryWritesRequireProjectOwner(t *testing.T) {
 	session("admin")
 	owner, other := session("owner"), session("other")
 	ownerUser, _ := s.UserByLoginName("owner")
-	if err := s.PutProject(domain.Project{ID: "p1", Name: "P1", OwnerID: ownerUser.ID}); err != nil {
+	otherUser, _ := s.UserByLoginName("other")
+	if err := s.PutProject(domain.Project{ID: "p1", Name: "P1", OwnerID: ownerUser.ID, Members: []domain.ProjectMember{{UserID: otherUser.ID, Role: "member"}}}); err != nil {
 		t.Fatal(err)
 	}
 	add := `{"id":"r1","projectId":"p1","repoUrl":"https://github.com/acme/app","defaultBranch":"main","localPath":"/etc"}`
@@ -64,6 +65,31 @@ func TestRepositoryWritesRequireProjectOwner(t *testing.T) {
 	}
 	if _, ok := s.Repository("r1"); !ok {
 		t.Fatal("repository must survive rejected writes")
+	}
+
+	if err := s.PutRunner(domain.Runner{ID: "local-git-runner", OwnerUserID: otherUser.ID, OS: "windows"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetRunnerSharedProjects("local-git-runner", otherUser.ID, []string{"p1"}); err != nil {
+		t.Fatal(err)
+	}
+	source := `{"id":"r1","projectId":"p1","provider":"runner-local-git","localGit":{"runnerId":"local-git-runner"}}`
+	if code := call(owner, "PUT", "/api/repositories", source); code != 403 {
+		t.Fatalf("another runner's source selection: %d", code)
+	}
+	if code := call(other, "PUT", "/api/repositories", source[:len(source)-1]+`,"localPath":"fixture"}`); code != 400 {
+		t.Fatalf("raw path accepted: %d", code)
+	}
+	if code := call(other, "PUT", "/api/repositories", source); code != 200 {
+		t.Fatalf("shared runner owner could not select its source: %d", code)
+	}
+	if saved, _ := s.Repository("r1"); saved.LocalGit == nil || saved.LocalGit.OwnerUserID != otherUser.ID ||
+		saved.LocalGit.RunnerID != "local-git-runner" || saved.CloneURL != "" || saved.LocalPath != "" ||
+		saved.Provider != domain.RepositoryProviderRunnerLocalGit || saved.DefaultBranch != "main" {
+		t.Fatalf("source selection did not preserve the intended repository: %+v", saved)
+	}
+	if code := call(owner, "PUT", "/api/repositories", add); code != 409 {
+		t.Fatalf("regular repository editing restored a remote source: %d", code)
 	}
 	if code := call(owner, "DELETE", "/api/repositories?id=r1", ""); code != 200 {
 		t.Fatalf("owner delete: %d", code)

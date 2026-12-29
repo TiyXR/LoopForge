@@ -212,6 +212,9 @@ func (e *Engine) startWorkflowDefinitionSeeded(ctx context.Context, wf domain.Wo
 	if err := e.requireDirectBinding(wf, executionContext, profile); err != nil {
 		return domain.Run{}, err
 	}
+	if _, err := e.validateLocalGitSource(repositories, executionContext, profile); err != nil {
+		return domain.Run{}, err
+	}
 	sandbox, err := resolveSandbox(profile)
 	if err != nil {
 		return domain.Run{}, err

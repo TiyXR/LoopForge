@@ -145,6 +145,9 @@ func shouldShallowClone(repository domain.RepositoryContext) bool {
 }
 
 func prepareRepository(ctx context.Context, workspace string, repository domain.RepositoryContext) error {
+	if repository.LocalGit != nil || repository.Provider == domain.RepositoryProviderRunnerLocalGit {
+		return fmt.Errorf("local Git source is prepared on its specified Windows runner")
+	}
 	if repository.RepositoryID == "" {
 		return nil
 	}

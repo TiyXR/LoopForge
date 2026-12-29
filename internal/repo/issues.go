@@ -283,6 +283,9 @@ func (r *IssuesRepo) prepareIssueForSave(v domain.Issue, fromSync, existingOnly 
 		if !old.Clarification.StartedAt.IsZero() && (v.Clarification.StartedAt.IsZero() || v.Clarification.StartedAt.After(old.Clarification.StartedAt)) {
 			v.Clarification.StartedAt = old.Clarification.StartedAt
 		}
+		if v.LocalGit == nil {
+			v.LocalGit = old.LocalGit
+		}
 		preserveIssueDeliveryFields(&v, old)
 	} else {
 		v.CreatedAt = now

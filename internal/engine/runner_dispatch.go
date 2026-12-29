@@ -207,6 +207,9 @@ func (e *Engine) runnerSandboxSpec(run domain.Run) (*domain.RunnerSandboxSpec, e
 // task-scoped invocation. The run's repository travels with the task so the
 // sandbox/workspace is created on that machine.
 func (e *Engine) dispatchRunnerTask(ctx context.Context, runnerID string, run domain.Run, generation int, node domain.WorkflowNode, sb *runEnvironment, workspace string, ex domain.ExecutorDefinition, agent domain.AgentDefinition, assets domain.AgentAssetBundle, prompt, invocationID string, options runtime.InvocationOptions, sink runtime.EventSink) (string, error) {
+	if run.Repository.LocalGit != nil && ex.Kind != "codex" {
+		return "", fmt.Errorf("local Git checkout requires desktop Codex")
+	}
 	if err := e.requireRunnerRepositoryCapabilities(runnerID, run.RepositoryContexts()); err != nil {
 		return "", err
 	}
@@ -422,6 +425,15 @@ func bindRunnerRepositories(invocation *domain.RunnerInvocation, run domain.Run,
 	}
 	invocation.GitUserName = strings.TrimSpace(gitUserName)
 	invocation.GitUserEmail = strings.TrimSpace(gitUserEmail)
+	repositories := run.RepositoryContexts()
+	if len(repositories) == 1 && repositories[0].LocalGit != nil {
+		repository := repositories[0]
+		invocation.Repositories = []domain.RunnerRepository{{
+			RepositoryID: repository.RepositoryID, Name: repository.Name, Ref: repository.LocalGit.BaseRef,
+			WorkBranch: repository.WorkBranch, Dir: repository.WorkspaceDir, LocalGit: repository.LocalGit,
+		}}
+		return
+	}
 	invocation.GitHTTPUserID = run.ExecutionContext.ResponsibleUserID
 	if strings.TrimSpace(run.Repository.CloneURL) != "" && len(run.Repositories) == 0 {
 		invocation.Repository = &domain.RunnerRepository{
@@ -437,7 +449,7 @@ func bindRunnerRepositories(invocation *domain.RunnerInvocation, run domain.Run,
 			UseSSH:                    run.Repository.Provider == domain.RepositoryProviderSSH || gitwork.IsSSHReference(run.Repository.CloneURL),
 		}
 	}
-	for _, rc := range run.RepositoryContexts() {
+	for _, rc := range repositories {
 		if strings.TrimSpace(rc.CloneURL) == "" {
 			continue
 		}
@@ -807,6 +819,9 @@ func (e *Engine) gateCommandInvocation(run domain.Run, nodeID string) *domain.Ru
 	assets := e.resolveRunScriptMCPAssets(run)
 	invocation := &domain.RunnerInvocation{
 		RunID: run.ID, NodeID: nodeID, Assets: assets, MCPCallServers: assets.MCPServers}
+	if run.Repository.LocalGit != nil {
+		return invocation
+	}
 	var creds map[string]domain.GitHTTPExecutionCredential
 	if e.repo != nil && run.ExecutionContext.ResponsibleUserID > 0 {
 		creds = e.repo.GitHTTPCredentialSecrets(context.Background(), run.ExecutionContext.ResponsibleUserID)

@@ -146,6 +146,9 @@ func planIssueDispatch(d *deps, req dispatchRequest, issue domain.Issue, respons
 		}
 		boundRepositories = append(boundRepositories, repository)
 	}
+	if issue.LocalGit != nil && len(boundRepositories) != 1 {
+		return issueDispatchPlan{}, HTTPError{http.StatusConflict, "frozen local Git dispatch requires its original repository"}
+	}
 	branchSelection := issue
 	if len(boundRepositories) > 0 && legacyIssueDefaultBranch(branchSelection.BaseBranch, boundRepositories[0]) {
 		branchSelection.BaseBranch = ""
@@ -165,6 +168,16 @@ func planIssueDispatch(d *deps, req dispatchRequest, issue domain.Issue, respons
 				rc.IntegrateBranch = integ
 				rc.BaseBranch = integ
 			}
+		}
+		if repo.Provider == domain.RepositoryProviderRunnerLocalGit {
+			if issue.LocalGit == nil || issue.LocalGit.RepositoryID != repo.ID ||
+				issue.LocalGit.OwnerUserID != req.TriggerUserID || scheduled || issue.AutoDispatch ||
+				len(boundRepositories) != 1 || rc.RequireExistingWorkBranch {
+				return issueDispatchPlan{}, HTTPError{http.StatusConflict, "local Git dispatch requires the original owner and frozen source"}
+			}
+			rc.LocalGit = issue.LocalGit
+		} else if issue.LocalGit != nil {
+			return issueDispatchPlan{}, HTTPError{http.StatusConflict, "frozen local Git source cannot use another repository"}
 		}
 		repositories = append(repositories, rc)
 	}
