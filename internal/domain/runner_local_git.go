@@ -1,6 +1,7 @@
 package domain
 
 import (
+	"slices"
 	"strings"
 )
 
@@ -35,4 +36,17 @@ func ValidLocalGitCommit(commit string) bool {
 		strings.IndexFunc(commit, func(r rune) bool {
 			return !(r >= '0' && r <= '9' || r >= 'a' && r <= 'f')
 		}) == -1
+}
+
+func (r Runner) SupportsWindowsLocalGit() bool {
+	if !r.SupportsWindowsDirect() {
+		return false
+	}
+	for _, runtime := range r.Runtimes {
+		if runtime.Provider == "codex" && runtime.Status == RuntimeStatusOnline &&
+			slices.Contains(runtime.Capabilities, RunnerCapabilityWindowsLocalGitV1) {
+			return true
+		}
+	}
+	return false
 }

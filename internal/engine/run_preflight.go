@@ -16,19 +16,20 @@ import (
 )
 
 type SOPRunPreflight struct {
-	WorkflowID        string                   `json:"workflowId"`
-	ResponsibleUser   string                   `json:"responsibleUser,omitempty"`
-	Steps             []SOPPreflightStep       `json:"steps,omitempty"`
-	Edges             []SOPPreflightEdge       `json:"edges,omitempty"`
-	Target            string                   `json:"target,omitempty"`
-	Machine           string                   `json:"machine,omitempty"`
-	Sandbox           string                   `json:"sandbox,omitempty"`
-	AutoSandbox       bool                     `json:"autoSandbox,omitempty"`
-	Executors         []SOPExecutorRequirement `json:"executors,omitempty"`
-	Repositories      []string                 `json:"repositories"`
-	RequirementChecks []SOPRequirementCheck    `json:"requirementChecks,omitempty"`
-	Warnings          []string                 `json:"warnings,omitempty"`
-	Blocker           string                   `json:"blocker,omitempty"`
+	WorkflowID        string                         `json:"workflowId"`
+	ResponsibleUser   string                         `json:"responsibleUser,omitempty"`
+	Steps             []SOPPreflightStep             `json:"steps,omitempty"`
+	Edges             []SOPPreflightEdge             `json:"edges,omitempty"`
+	Target            string                         `json:"target,omitempty"`
+	Machine           string                         `json:"machine,omitempty"`
+	Sandbox           string                         `json:"sandbox,omitempty"`
+	AutoSandbox       bool                           `json:"autoSandbox,omitempty"`
+	Executors         []SOPExecutorRequirement       `json:"executors,omitempty"`
+	Repositories      []string                       `json:"repositories"`
+	LocalGit          *domain.RunnerLocalGitSnapshot `json:"localGit,omitempty"`
+	RequirementChecks []SOPRequirementCheck          `json:"requirementChecks,omitempty"`
+	Warnings          []string                       `json:"warnings,omitempty"`
+	Blocker           string                         `json:"blocker,omitempty"`
 }
 
 type SOPPreflightStep struct {
@@ -194,6 +195,10 @@ func (e *Engine) PreflightSOPDefinition(ctx context.Context, wf domain.WorkflowD
 	if err := e.requireDirectBinding(wf, ec, profile); err != nil {
 		return out, err
 	}
+	localGit, err := e.validateLocalGitSource(repositories, ec, profile)
+	if err != nil {
+		return out, err
+	}
 	out.AutoSandbox = wf.AutoSelectSandbox
 	out.Sandbox = cmp.Or(profile.Name, profile.ID)
 	if profile.Driver == domain.SandboxDriverWindowsDirect {
@@ -287,6 +292,7 @@ func (e *Engine) PreflightSOPDefinition(ctx context.Context, wf domain.WorkflowD
 		gitTokenStatus = "configured"
 	}
 	out.RequirementChecks = e.preflightSOPRequirements(wf, ec, gitTokenStatus)
+	out.LocalGit = localGit
 	return out, nil
 }
 

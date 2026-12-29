@@ -91,8 +91,24 @@ func (h *catalogHandlers) repositories(c *gin.Context) {
 		RepoURL            string  `json:"repoUrl"`
 		URL                string  `json:"url"`
 		PreferredSandboxID *string `json:"preferredSandboxId"`
+		PipelineProjectID  *int    `json:"pipelineProjectId"`
+		PipelineDefID      *int    `json:"pipelineDefId"`
+		PipelineURLPattern *string `json:"pipelineUrlPattern"`
 	}
-	if !decode(c, &body) {
+	var raw json.RawMessage
+	if !decode(c, &raw) {
+		return
+	}
+	if err := json.Unmarshal(raw, &body); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	if body.Provider == domain.RepositoryProviderRunnerLocalGit && strings.TrimSpace(body.Name) == "" {
+		h.selectRepositoryRunnerLocalGit(c, raw)
+		return
+	}
+	if body.LocalGit != nil && body.Provider != domain.RepositoryProviderRunnerLocalGit {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "localGit requires the runner-local-git provider"})
 		return
 	}
 	v := body.Repository
@@ -135,6 +151,31 @@ func (h *catalogHandlers) repositories(c *gin.Context) {
 		v.WorkBranchNaming = &naming
 	} else if exists {
 		v.WorkBranchNaming = existing.WorkBranchNaming
+	}
+	localEdit := exists && existing.Provider == domain.RepositoryProviderRunnerLocalGit
+	if localEdit {
+		v.PipelineProjectID, v.PipelineDefID, v.PipelineURLPattern = existing.PipelineProjectID, existing.PipelineDefID, existing.PipelineURLPattern
+	}
+	if body.PipelineProjectID != nil {
+		v.PipelineProjectID = *body.PipelineProjectID
+	}
+	if body.PipelineDefID != nil {
+		v.PipelineDefID = *body.PipelineDefID
+	}
+	if body.PipelineURLPattern != nil {
+		v.PipelineURLPattern = *body.PipelineURLPattern
+	}
+	if localEdit {
+		if strings.TrimSpace(body.RepoURL) != "" || strings.TrimSpace(body.URL) != "" {
+			respond(c, HTTPError{http.StatusConflict, repo.ErrLocalGitBindingConflict.Error()})
+			return
+		}
+		h.saveRepository(c, v)
+		return
+	}
+	if v.Provider == domain.RepositoryProviderRunnerLocalGit {
+		respond(c, HTTPError{http.StatusConflict, repo.ErrLocalGitBindingConflict.Error()})
+		return
 	}
 	// localPath copies a directory from the executing host into the task
 	// workspace, so only platform administrators may set it.
@@ -342,6 +383,10 @@ func (h *catalogHandlers) saveRepository(c *gin.Context, v domain.Repository) {
 		return
 	}
 	if err := h.repo.PutRepository(v); err != nil {
+		if errors.Is(err, repo.ErrLocalGitBindingConflict) || errors.Is(err, repo.ErrLocalGitIntegration) {
+			c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+			return
+		}
 		respond(c, err)
 		return
 	}

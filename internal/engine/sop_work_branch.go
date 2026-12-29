@@ -42,7 +42,7 @@ func (e *Engine) assignSOPWorkBranches(ctx context.Context, ec domain.TelemetryC
 	})
 	for i := range repositories {
 		repository := &repositories[i]
-		if repository.ReadOnly || repository.AlignOnly || repository.RequireExistingWorkBranch ||
+		if repository.LocalGit != nil || repository.ReadOnly || repository.AlignOnly || repository.RequireExistingWorkBranch ||
 			repository.CreateNewWorkBranch || strings.TrimSpace(repository.WorkBranch) != "" {
 			continue
 		}

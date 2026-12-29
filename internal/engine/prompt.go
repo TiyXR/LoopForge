@@ -52,7 +52,9 @@ func applyPromptPlaceholders(st *repo.Store, wf domain.WorkflowDefinition, node 
 	}
 	replacements := []string{"{{input}}", run.Input, "{{repository}}", promptRepositoryLine(run)}
 	repositories := run.RepositoryContexts()
-	if run.UsesConversationWorkspace() {
+	if run.Repository.LocalGit != nil {
+		prompt += fmt.Sprintf(lang.Text("\n\n在 %q 的独立检出上使用工作分支 %q。", "\n\nIn the independent checkout at %q, use work branch %q."), run.Repository.WorkspaceDir, run.Repository.WorkBranch)
+	} else if run.UsesConversationWorkspace() {
 		prompt += lang.Text("\n\n## 对话工作区\n\n在交接的工作区内继续，保留已有文件和本地改动。", "\n\n## Conversation workspace\n\nContinue in the handed-off workspace. Preserve existing files and local changes.")
 		for _, repository := range repositories {
 			dir := repository.WorkspaceDir
@@ -161,6 +163,9 @@ func promptRepositoryLine(run domain.Run) string {
 	if run.Repository.RepositoryID == "" {
 		return lang.Text("未绑定代码仓库", "No repository is bound")
 	}
+	if source := run.Repository.LocalGit; source != nil {
+		return fmt.Sprintf(lang.Text("%s，本机 Git 基线 %s (%s)，本次工作分支 %s", "%s, local Git base %s (%s), work branch %s"), run.Repository.Name, source.BaseRef, source.BaseCommit, run.Repository.WorkBranch)
+	}
 	identity := run.Repository.GongfengProjectID
 	if run.Repository.Provider == domain.RepositoryProviderSSH {
 		identity = "Git SSH"
@@ -207,6 +212,9 @@ func sshDeliveryHint(run domain.Run) string {
 }
 
 func existingMRBlurb(st *repo.Store, run domain.Run) string {
+	if run.Repository.LocalGit != nil {
+		return locale.Language(run.ExecutionContext.Language).Text("在独立工作区提交本次工作分支的改动，报告分支名和提交 SHA。", "Commit the changes on the work branch in the independent workspace and report the branch name and commit SHA.")
+	}
 	hint := sshDeliveryHint(run)
 	if hint == "" {
 		return hostedMRBlurb(st, run)

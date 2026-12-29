@@ -331,6 +331,10 @@ func (h issuesHandlers) issues(c *gin.Context) {
 		if !h.bindIssueRunner(c, &v, req.ExecutionRunnerID, existing, found) {
 			return
 		}
+		if err := h.bindIssueLocalGit(c, &v, existing); err != nil {
+			respond(c, err)
+			return
+		}
 		if found {
 			h.invalidateIssueClarifySessionOnRepositoryChange(&v, existing)
 		}
@@ -409,6 +413,9 @@ func (h issuesHandlers) issues(c *gin.Context) {
 					stored, found = other, true
 					break
 				}
+			}
+			if stored.LocalGit != nil && (v.LocalGit == nil || *v.LocalGit != *stored.LocalGit) {
+				return HTTPError{http.StatusConflict, "local Git source is frozen on this issue"}
 			}
 			applyIssueRelationEdit(v, req, stored, found)
 			invalid = domain.ValidateIssueRelations(*v, projectIssues, locale.Request(c.Request))

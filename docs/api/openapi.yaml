@@ -2184,7 +2184,13 @@ paths:
       tags: [Repositories]
       operationId: upsertRepository
       requestBody:
-        $ref: "#/components/requestBodies/Repository"
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - $ref: "#/components/schemas/RepositoryInput"
+                - $ref: "#/components/schemas/RunnerLocalGitSelection"
       responses:
         "200":
           $ref: "#/components/responses/Repository"
@@ -2192,6 +2198,12 @@ paths:
           $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Local source selection requires ownership of the specified runner and project write access.
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: The source selection conflicts with the repository settings.
     delete:
       tags: [Repositories]
       operationId: deleteRepository
@@ -5413,6 +5425,8 @@ components:
             properties:
               workflowId:
                 type: string
+              localGit:
+                $ref: "#/components/schemas/RunnerLocalGitSnapshot"
               steps:
                 type: array
                 items:
@@ -5912,6 +5926,9 @@ components:
         - required: [webUrl]
         - required: [cloneUrl]
         - required: [gongfengProjectId]
+        - required: [id, name, provider]
+          properties:
+            provider: {const: runner-local-git}
       properties:
         id: {type: string}
         projectId: {type: string}
@@ -5937,8 +5954,16 @@ components:
           type: string
         provider:
           type: string
-          description: "Inferred from the repository URL: github, gongfeng, https, or ssh. Unknown HTTPS hosts use Git transport without a hosting API adapter."
+          description: Inferred from a remote URL or set to runner-local-git by the source selection form.
           example: github
+        localGit:
+          type: object
+          description: Runner-owned source selection. The repository path stays on that machine.
+          readOnly: true
+          required: [runnerId, ownerUserId]
+          properties:
+            runnerId: {type: string}
+            ownerUserId: {type: integer, format: int64}
         name:
           type: string
         gongfengProjectId:
@@ -5972,6 +5997,30 @@ components:
           type: string
           format: date-time
           readOnly: true
+    RunnerLocalGitSelection:
+      type: object
+      additionalProperties: false
+      required: [id, projectId, provider, localGit]
+      properties:
+        id: {type: string}
+        projectId: {type: string}
+        provider: {type: string, enum: [runner-local-git]}
+        localGit:
+          type: object
+          additionalProperties: false
+          required: [runnerId]
+          properties:
+            runnerId: {type: string}
+    RunnerLocalGitSnapshot:
+      type: object
+      required: [runnerId, ownerUserId, projectId, repositoryId, baseRef, baseCommit]
+      properties:
+        runnerId: {type: string}
+        ownerUserId: {type: integer, format: int64}
+        projectId: {type: string}
+        repositoryId: {type: string}
+        baseRef: {type: string, example: refs/heads/main}
+        baseCommit: {type: string, description: Full Git commit ID to verify on the runner.}
     WorkBranchNaming:
       type: object
       description: Naming settings for newly created SOP work branches. Repositories without settings use the feature/ prefix.
@@ -6016,6 +6065,8 @@ components:
       type: object
       required: [projectId, title]
       properties:
+        localGit:
+          $ref: "#/components/schemas/RunnerLocalGitSnapshot"
         closureAllowed:
           type: boolean
           readOnly: true
@@ -6271,6 +6322,8 @@ components:
           type: string
         provider:
           type: string
+        localGit:
+          $ref: "#/components/schemas/RunnerLocalGitSnapshot"
         name:
           type: string
         baseBranch:

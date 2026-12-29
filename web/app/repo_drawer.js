@@ -121,7 +121,12 @@ function openRepoDrawer(repoId=''){
   const parsedName=parseGongfengRepoURL(repoAddress)?.name||'';
   Object.assign(repoDrawerState,{projectId,repoId:repo?.id||'',nameTouched:!!repo&&!!repo.name&&repo.name!==parsedName,saving:false,returnFocus:document.activeElement});
   f.elements.id.value=repo?.id||'';
+  const localGit=repo?.provider==='runner-local-git';
   f.elements.repoUrl.value=repoAddress;
+  f.elements.repoUrl.disabled=localGit;
+  f.elements.repoUrl.parentElement.hidden=localGit;
+  f.elements.integrateBranch.disabled=localGit;
+  f.elements.localPath.disabled=localGit;
   f.elements.webUrl.value=repo?.provider==='ssh'?repo.webUrl||'':'';
   f.elements.name.value=repo?.name||'';
   f.elements.defaultBranch.value=repo?.defaultBranch||'main';
@@ -135,7 +140,7 @@ function openRepoDrawer(repoId=''){
   fillRepoBranchNaming(f,repo?.workBranchNaming);
   f.elements.localPath.value=repo?.localPath||'';
   $('#repoDrawerAdvanced').open=!!repo?.localPath;
-  $('#repoDrawerNameField').hidden=!repoDrawerState.nameTouched;
+  $('#repoDrawerNameField').hidden=!localGit&&!repoDrawerState.nameTouched;
   $('#repoDrawerTitle').textContent=repo?'编辑代码仓库':'添加代码仓库';
   $('#repoDrawerSave').disabled=false;
   setRepoDrawerSwitch(repo?project.defaultRepositoryId===repo.id:!hasDefault);
@@ -145,12 +150,15 @@ function openRepoDrawer(repoId=''){
   drawer.inert=false;drawer.setAttribute('aria-hidden','false');
   setRepoDrawerCaptions();
   drawer.classList.add('open');$('#repoDrawerScrim').classList.add('open');
-  if(typeof mountGitHubRepoPicker==='function')mountGitHubRepoPicker(drawer.querySelector('[data-github-repositories]'),repository=>{
+  const picker=drawer.querySelector('[data-github-repositories]');
+  picker.hidden=localGit;
+  if(!localGit&&typeof mountGitHubRepoPicker==='function')mountGitHubRepoPicker(picker,repository=>{
+    if(f.elements.repoUrl.disabled)return;
     f.elements.repoUrl.value=repository.html_url;
     f.elements.defaultBranch.value=repository.default_branch||'main';
     syncRepoDrawerDetect();
   });
-  setTimeout(()=>f.elements.repoUrl.focus(),120);
+  setTimeout(()=>(localGit?f.elements.name:f.elements.repoUrl).focus(),120);
 }
 function closeRepoDrawer(opt){
   const drawer=$('#repoDrawer');if(!drawer||!drawer.classList.contains('open'))return;
@@ -182,7 +190,10 @@ async function saveProjectDefaultRepository(project,repoId){
 async function saveRepoDrawer(e){
   e.preventDefault();
   if(repoDrawerState.saving)return;
-  const f=e.currentTarget,info=parseGongfengRepoURL(f.elements.repoUrl.value);
+  const f=e.currentTarget;
+  const existing=(state.data.repositories||[]).find(r=>r.id===repoDrawerState.repoId);
+  const localGit=existing?.provider==='runner-local-git';
+  const info=localGit?{provider:existing.provider,name:existing.name,project:''}:parseGongfengRepoURL(f.elements.repoUrl.value);
   if(!info){repoDrawerError(true);f.elements.repoUrl.focus();return}
   const projectId=repoDrawerState.projectId,project=(state.data.projects||[]).find(p=>p.id===projectId);
   if(!project)return toast('请先保存项目','warn');

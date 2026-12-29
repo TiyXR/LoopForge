@@ -21,6 +21,26 @@ func (e *Engine) ValidateDirectClaim(task domain.RunnerTask, runnerID string) er
 	if err := e.requireDirectBinding(run.WorkflowSnapshot, run.ExecutionContext, frozen.Profile); err != nil {
 		return err
 	}
+	if run.Repository.LocalGit != nil && task.IsWorkflowNodeTask() {
+		if task.Provider == "codex" {
+			source, err := e.validateLocalGitSource(run.RepositoryContexts(), run.ExecutionContext, frozen.Profile)
+			if err != nil {
+				return err
+			}
+			inv := task.Invocation
+			if source == nil || inv == nil || inv.Repository != nil || len(inv.Repositories) != 1 {
+				return fmt.Errorf("local Git task does not match its frozen repository")
+			}
+			checkout := inv.Repositories[0]
+			if checkout.LocalGit == nil || *checkout.LocalGit != *source || checkout.RepositoryID != source.RepositoryID ||
+				checkout.Ref != source.BaseRef || checkout.WorkBranch != run.Repository.WorkBranch || checkout.Dir != run.Repository.WorkspaceDir ||
+				checkout.CloneURL != "" {
+				return fmt.Errorf("local Git task does not match its frozen checkout")
+			}
+		} else if task.Invocation != nil && (task.Invocation.Repository != nil || len(task.Invocation.Repositories) != 0) {
+			return fmt.Errorf("local Git checkout requires desktop Codex")
+		}
+	}
 	if task.Provider == domain.WindowsDesktopProvider {
 		r, _ := e.repo.Runner(runnerID)
 		if r.WindowsDesktopStatus() != domain.RuntimeStatusOnline {

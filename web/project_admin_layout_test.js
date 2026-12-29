@@ -373,6 +373,20 @@ assert.equal(ctx.projectDraftDirty({...draft,tapdClear:true},base),true);
   assert.equal(dom["#repoDrawerUrlError"].hidden,false);
   assert.equal(dom["#repoDrawer"].classList.contains("open"),true);
 
+  // A registered local source can be renamed from the same drawer without a URL.
+  const local=ctx.state.data.repositories.find(r=>r.id==="r3");
+  Object.assign(local,{provider:"runner-local-git",cloneUrl:"",webUrl:"",gongfengProjectId:"",
+    localGit:{runnerId:"runner-fixture",ownerUserId:8},integrateBranch:""});
+  requests.length=0;
+  Object.assign(form.elements,{repoUrl:el({value:""}),name:el({value:"Local rename"}),integrateBranch:el({value:""})});
+  await ctx.saveRepoDrawer({preventDefault(){},currentTarget:form});
+  assert.equal(requests[0]?.method,"PUT");
+  assert.equal(requests[0].body.id,"r3");
+  assert.equal(requests[0].body.name,"Local rename");
+  assert.equal(requests[0].body.provider,"runner-local-git");
+  assert.equal(requests[0].body.repoUrl,"");
+  same(requests[0].body.localGit,{runnerId:"runner-fixture",ownerUserId:8});
+
   // Removing the default repository clears it from the draft and baseline only when it matched.
   ctx.state.projectDraft.defaultRepositoryId="r9";
   ctx.syncProjectDraftDefaultRepo("web-console","","r9");

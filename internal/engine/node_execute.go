@@ -767,7 +767,7 @@ func (e *Engine) executeNode(ctx context.Context, runID string, wf domain.Workfl
 	// control-plane clone, so none is made.
 	stagingCheckout := true
 	if runnerID != "" {
-		stagingCheckout = !current.UsesConversationWorkspace() && !runner.SupportsIntegrate()
+		stagingCheckout = current.Repository.LocalGit == nil && !current.UsesConversationWorkspace() && !runner.SupportsIntegrate()
 	}
 	checkoutCtx := runtime.WithRepositoryCacheIn(ctx, sb.Unwrap())
 	if current.UsesConversationWorkspace() {
